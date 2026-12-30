@@ -15,9 +15,12 @@ pub const REACH_CENTER_HEIGHT: f32 = 1.5;
 pub const VIEW_HALF_W: i32 = 30;
 pub const VIEW_HALF_H: i32 = 18;
 
+use core_gen::inventory::HOTBAR_SLOTS;
 use core_gen::save::{spawn_position, PlayerSave, Streamer};
 use core_gen::GenConfig;
 pub mod drop;
+pub mod hud;
+pub mod inventory;
 
 use core_slice::{Facing, SliceCamera, SliceMode};
 use core_world::{BlockId, VoxelWorld};
@@ -25,18 +28,13 @@ use drop::{DropItem, PICKUP_RADIUS};
 use platform::{Action, InputState};
 use std::path::Path;
 
-/// 玩家背包：快捷栏 9 格 + 当前选中，M1/M2 承载挖/放物品。
-#[derive(Clone, Copy, Debug)]
-pub struct ItemSlot {
-    pub block: BlockId,
-    pub count: u16,
-}
+pub use inventory::{
+    Inventory, ItemStack, SlotArea, BACKPACK_SLOTS as INVENTORY_BACKPACK_SLOTS,
+    HOTBAR_SLOTS as INVENTORY_HOTBAR_SLOTS, STACK_LIMIT,
+};
 
-impl Default for ItemSlot {
-    fn default() -> Self {
-        Self { block: BlockId::Air, count: 0 }
-    }
-}
+/// 兼容旧接口：`ItemSlot` 现等价于 `ItemStack`。
+pub type ItemSlot = ItemStack;
 
 /// 玩家方块操作被拒绝的原因；`OutOfReach` 表示超出半径 3 格。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,8 +57,8 @@ pub struct Game {
     pub vel_y: f32,
     pub on_ground: bool,
     pub climbing: bool,
-    pub hotbar: [ItemSlot; 9],
-    pub selected: usize,
+    /// 玩家背包（快捷栏 9 格 + 背包 27 格 + 选中 + 面板状态）
+    pub inventory: Inventory,
     /// 水平模式俯视搜索高度上限偏移（相对玩家足底+2，用于上下楼层浏览），
     /// 垂面模式切片深度偏移
     pub slice_offset: i32,
@@ -91,12 +89,6 @@ impl Game {
         let cell = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
         // 初始加载玩家周边 5x5 区块（水平视距 25 格 + 垂面视距 40 格）
         streamer.load_around(&mut world, gen, cell);
-        let mut hotbar = [ItemSlot::default(); 9];
-        hotbar[0] = ItemSlot { block: BlockId::Dirt, count: 64 };
-        hotbar[1] = ItemSlot { block: BlockId::Plank, count: 64 };
-        hotbar[2] = ItemSlot { block: BlockId::Wood, count: 64 };
-        hotbar[3] = ItemSlot { block: BlockId::Cobble, count: 64 };
-        hotbar[4] = ItemSlot { block: BlockId::Ladder, count: 64 };
         Self {
             world,
             camera: SliceCamera::new(SliceMode::Horizontal, cell),
@@ -107,8 +99,7 @@ impl Game {
             vel_y: 0.0,
             on_ground: false,
             climbing: false,
-            hotbar,
-            selected: 0,
+            inventory: Inventory::starting(),
             slice_offset: 0,
             last_target: None,
             last_action_rejected: false,
@@ -119,6 +110,26 @@ impl Game {
             last_stream_chunk: (cell[0].div_euclid(16), cell[2].div_euclid(16)),
             elapsed: 0.0,
         }
+    }
+
+    /// 快捷栏只读切片（兼容原 `Game.hotbar` 访问）。
+    pub fn hotbar(&self) -> &[ItemStack; HOTBAR_SLOTS] {
+        &self.inventory.hotbar
+    }
+
+    /// 当前选中快捷栏索引。
+    pub fn selected(&self) -> usize {
+        self.inventory.selected
+    }
+
+    /// 背包面板是否打开。
+    pub fn inventory_open(&self) -> bool {
+        self.inventory.open
+    }
+
+    /// 切换背包面板开/关。
+    pub fn toggle_inventory(&mut self) -> bool {
+        self.inventory.toggle_open()
     }
 
     /// 玩家操作中心：足底中心 + 1.5 格身高。
@@ -166,8 +177,9 @@ impl Game {
     pub fn player_save(&self) -> PlayerSave {
         PlayerSave {
             pos: self.pos,
-            selected: self.selected as u8,
+            selected: self.inventory.selected as u8,
             slice_mode: if self.camera.mode == SliceMode::Vertical { 1 } else { 0 },
+            inventory: Some(self.inventory.to_save()),
         }
     }
 
@@ -185,7 +197,15 @@ impl Game {
         g.gen = gen;
         g.world = world;
         g.pos = player.pos;
-        g.selected = player.selected as usize % 9;
+        g.inventory = match player.inventory {
+            Some(save) => Inventory::from_save(save, player.selected as usize),
+            None => {
+                // VXSL0001/VXSL0002 旧存档没有背包段：按默认初始背包填充并沿用选中格。
+                let mut inv = Inventory::starting();
+                inv.select(player.selected as usize);
+                inv
+            }
+        };
         g.drops = drop_saves.into_iter().map(DropItem::from_save).collect();
         g.camera = SliceCamera::new(
             if player.slice_mode == 1 { SliceMode::Vertical } else { SliceMode::Horizontal },
@@ -379,11 +399,12 @@ impl Game {
             self.slice_offset = (self.slice_offset - 1).max(-12);
         }
         if self.input.just_pressed(Action::SelectPrev) {
-            self.selected = (self.selected + 8) % 9;
+            self.inventory.select_prev();
         }
         if self.input.just_pressed(Action::SelectNext) {
-            self.selected = (self.selected + 1) % 9;
+            self.inventory.select_next();
         }
+        // Action::Inventory 的开关在 main.rs 按键上升沿立即执行；这里不重复切换。
 
         let horizontal = self.camera.mode == SliceMode::Horizontal;
         let ix = (self.input.is_down(Action::MoveRight) as i32)
@@ -452,7 +473,7 @@ impl Game {
         self.input.pressed = 0;
     }
 
-    /// 推进掉落物物理，并在玩家距离 <= 2 格时拾取进快捷栏（背包满则保留在地上）。
+    /// 推进掉落物物理，并在玩家距离 <= 2 格时拾取进背包（快捷栏优先、背包兜底；全满则留在地上）。
     pub fn update_drops(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.1);
         for d in &mut self.drops {
@@ -460,44 +481,26 @@ impl Game {
         }
         let drops = std::mem::take(&mut self.drops);
         let mut remaining = Vec::with_capacity(drops.len());
-        for d in drops {
-            if d.distance_to_player(self.pos) <= PICKUP_RADIUS && self.add_to_hotbar(d.block, d.count) {
-                // 拾取成功：不推回 remaining
-            } else {
-                remaining.push(d);
+        for mut d in drops {
+            if d.distance_to_player(self.pos) <= PICKUP_RADIUS {
+                let left = self.inventory.add_item(d.block, d.count);
+                if left == 0 {
+                    // 拾取成功：不推回 remaining
+                    continue;
+                }
+                d.count = left;
             }
+            remaining.push(d);
         }
         self.drops = remaining;
     }
 
-    /// 同物品优先堆叠（上限 999），其次空格；返回实际放入的数量。
+    /// 兼容旧接口：尝试把物品放入背包（快捷栏优先、背包兜底），返回是否全部放入。
     pub fn add_to_hotbar(&mut self, block: BlockId, count: u16) -> bool {
         if block == BlockId::Air || count == 0 {
             return false;
         }
-        let mut left = count;
-        for s in &mut self.hotbar {
-            if s.block == block && s.count < 999 {
-                let add = left.min(999 - s.count);
-                s.count += add;
-                left -= add;
-                if left == 0 {
-                    return true;
-                }
-            }
-        }
-        for s in &mut self.hotbar {
-            if s.count == 0 {
-                s.block = block;
-                let add = left.min(999);
-                s.count = add;
-                left -= add;
-                if left == 0 {
-                    return true;
-                }
-            }
-        }
-        false
+        self.inventory.add_item(block, count) == 0
     }
 
     /// 在相机同步到玩家后，按当前 slice_offset 调整俯视搜索上限（水平）或切片深度（垂面）。
@@ -638,14 +641,9 @@ impl Game {
             self.reject_action(ActionRejectReason::PlayerOverlap);
             return false;
         }
-        let slot = self.hotbar.get_mut(self.selected).filter(|s| s.block == block && s.count > 0);
-        let Some(s) = slot else {
+        if !self.inventory.consume_selected(block, 1) {
             self.reject_action(ActionRejectReason::NoItem);
             return false;
-        };
-        s.count -= 1;
-        if s.count == 0 {
-            s.block = BlockId::Air;
         }
         self.world.set_block(pos[0], pos[1], pos[2], block);
         self.refresh_ground_after_edit(platform::SIM_DT_NS as f32 / 1_000_000_000.0);
@@ -682,7 +680,8 @@ impl Game {
         } else {
             above_base
         };
-        let block = self.hotbar[self.selected].block;
+        self.inventory.refill_selected_from_backpack();
+        let block = self.inventory.selected_block();
         self.place_at(place, block)
     }
 }
@@ -804,20 +803,20 @@ mod tests {
         g.pos = [2.5, 6.0, 2.5];
         g.update_drops(1.0 / 60.0);
         assert!(g.drops.is_empty(), "nearby drop should be picked up");
-        assert_eq!(g.hotbar.iter().filter(|s| s.block == BlockId::Stone).count(), 1);
-        let old = g.selected;
-        g.selected = g.hotbar.iter().position(|s| s.block == BlockId::Stone).unwrap();
+        assert_eq!(g.inventory.hotbar.iter().filter(|s| s.block == BlockId::Stone).count(), 1);
+        let old = g.inventory.selected;
+        g.inventory.selected = g.inventory.hotbar.iter().position(|s| s.block == BlockId::Stone).unwrap();
         assert!(g.place_at([2, 5, 2], BlockId::Stone));
         assert_eq!(g.world.get_block(2, 5, 2), BlockId::Stone);
-        g.selected = old;
+        g.inventory.selected = old;
     }
 
     #[test]
     fn mine_creates_drop_not_instant_hotbar() {
         let mut g = ground_game();
-        let before: Vec<_> = g.hotbar.iter().map(|s| (s.block, s.count)).collect();
+        let before: Vec<_> = g.inventory.hotbar.iter().map(|s| (s.block, s.count)).collect();
         assert_eq!(g.mine_at([2, 5, 2]), BlockId::Stone);
-        let after: Vec<_> = g.hotbar.iter().map(|s| (s.block, s.count)).collect();
+        let after: Vec<_> = g.inventory.hotbar.iter().map(|s| (s.block, s.count)).collect();
         assert_eq!(before, after, "hotbar must not change until pickup");
         assert_eq!(g.drops.len(), 1);
         assert_eq!(g.drops[0].block, BlockId::Stone);
@@ -838,7 +837,7 @@ mod tests {
             g.tick_dt(1.0 / 60.0);
         }
         assert_eq!(g.drops.len(), 1, "far drop must stay on ground");
-        assert_eq!(g.hotbar.iter().map(|s| s.count).sum::<u16>(), 320, "hotbar unchanged");
+        assert_eq!(g.inventory.hotbar.iter().map(|s| s.count).sum::<u16>(), 320, "hotbar unchanged");
     }
 
     #[test]
@@ -858,7 +857,7 @@ mod tests {
         }
         assert!(g.drops.is_empty(), "drop should be picked up once within 2 blocks");
         assert_eq!(
-            g.hotbar.iter().filter(|s| s.block == BlockId::Stone).map(|s| s.count).sum::<u16>(),
+            g.inventory.hotbar.iter().filter(|s| s.block == BlockId::Stone).map(|s| s.count).sum::<u16>(),
             1
         );
     }
@@ -866,7 +865,7 @@ mod tests {
     #[test]
     fn full_hotbar_keeps_drop_on_ground() {
         let mut g = ground_game();
-        for s in &mut g.hotbar {
+        for s in g.inventory.hotbar.iter_mut().chain(g.inventory.backpack.iter_mut()) {
             s.block = BlockId::Cobble;
             s.count = 999;
         }
@@ -874,14 +873,14 @@ mod tests {
         for _ in 0..120 {
             g.tick_dt(1.0 / 60.0);
         }
-        assert_eq!(g.drops.len(), 1, "full hotbar must not discard drop");
+        assert_eq!(g.drops.len(), 1, "full inventory must not discard drop");
         assert_eq!(g.drops[0].block, BlockId::Stone);
     }
 
     #[test]
     fn stacked_drop_restores_after_freeing_slot() {
         let mut g = ground_game();
-        for s in &mut g.hotbar {
+        for s in g.inventory.hotbar.iter_mut().chain(g.inventory.backpack.iter_mut()) {
             s.block = BlockId::Cobble;
             s.count = 999;
         }
@@ -890,11 +889,11 @@ mod tests {
             g.tick_dt(1.0 / 60.0);
         }
         assert_eq!(g.drops.len(), 1);
-        g.hotbar[0] = ItemSlot::default();
+        g.inventory.hotbar[0] = ItemStack::default();
         g.tick_dt(1.0 / 60.0);
         assert!(g.drops.is_empty());
-        assert_eq!(g.hotbar[0].block, BlockId::Stone);
-        assert_eq!(g.hotbar[0].count, 1);
+        assert_eq!(g.inventory.hotbar[0].block, BlockId::Stone);
+        assert_eq!(g.inventory.hotbar[0].count, 1);
     }
 
     #[test]
@@ -1142,10 +1141,10 @@ mod tests {
                         g.world.set_block(bx, expected_place[1], bz, BlockId::Air);
                     }
                 }
-                g.hotbar[g.selected] = crate::ItemSlot { block: BlockId::Stone, count: 1 };
+                g.inventory.hotbar[g.inventory.selected] = ItemStack::new(BlockId::Stone, 1);
                 let placed = g.place_screen_cell(sx, sy, HW, HH);
                 assert!(placed, "{mode:?} {facing:?}: target={target:?} expected_place={expected_place:?} after_target={:?} hotbar={:?}",
-                    g.target_from_screen_cell(sx, sy, HW, HH), g.hotbar[g.selected]);
+                    g.target_from_screen_cell(sx, sy, HW, HH), g.inventory.hotbar[g.inventory.selected]);
                 assert_eq!(
                     g.world.get_block(expected_place[0], expected_place[1], expected_place[2]),
                     BlockId::Stone,
@@ -1193,7 +1192,7 @@ mod tests {
     }
 
     fn hotbar_snapshot(g: &Game) -> Vec<(BlockId, u16)> {
-        g.hotbar.iter().map(|s| (s.block, s.count)).collect()
+        g.inventory.hotbar.iter().map(|s| (s.block, s.count)).collect()
     }
 
     #[test]

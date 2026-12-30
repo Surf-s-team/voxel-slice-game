@@ -1,17 +1,23 @@
 //! 存档与区块流式加载（M2）：
 //! - 只把「种子 + 玩家改动过的区块」写盘，未改动区块读档时按种子重新生成 → 无限世界、小存档；
 //! - 流式加载/卸载：以玩家为中心按区块半径加载，走远后卸载（已改动的区块保留在内存中直到存档）。
+//! - VXSL0003：在 VXSL0002 基础上，玩家状态后增加固定 144 字节背包段（9 快捷栏 + 27 背包）；
+//!   改动区块列表之后可附带 "DROP" 掉落物扩展段（旧版解析器忽略尾部扩展段）。
 
+use crate::inventory::InventorySave;
 use crate::{generate_chunk, surface_height, GenConfig};
 use core_world::{Chunk, ChunkPos, VoxelWorld, CHUNK_SIZE, CHUNK_VOLUME};
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
-pub const SAVE_MAGIC: &[u8; 8] = b"VXSL0002";
-/// M1 旧版存档魔数（无生存状态），仍可读取。
+/// 当前存档魔数：含玩家背包段（快捷栏 9 + 背包 27）。
+pub const SAVE_MAGIC: &[u8; 8] = b"VXSL0003";
+/// M2 旧版存档魔数（无背包段、无掉落物段），仍可读取。
+pub const SAVE_MAGIC_V2: &[u8; 8] = b"VXSL0002";
+/// M1 旧版存档魔数，仍可读取。
 pub const SAVE_MAGIC_V1: &[u8; 8] = b"VXSL0001";
-/// 带掉落物扩展段的新版存档魔数；旧版读取器会忽略尾部扩展段。
+/// 带掉落物扩展段的存档魔数（与 SAVE_MAGIC 相同，扩展段由尾部 "DROP" 标记识别）。
 pub const SAVE_MAGIC_V3: &[u8; 8] = b"VXSL0003";
 /// 掉落物扩展段魔数 "DROP"。
 const DROP_EXT_MAGIC: u32 = u32::from_le_bytes(*b"DROP");
@@ -32,6 +38,9 @@ pub struct PlayerSave {
     pub pos: [f32; 3],
     pub selected: u8,
     pub slice_mode: u8,
+    /// VXSL0003 存档携带的完整背包；旧版存档（VXSL0001/VXSL0002）为 None，
+    /// 由 `Game::load_from` 按默认初始背包填充。
+    pub inventory: Option<InventorySave>,
 }
 
 /// 区块流式管理器：决定加载哪些区块、何时卸载。
@@ -145,6 +154,8 @@ pub fn encode_save(world: &VoxelWorld, cfg: GenConfig, player: PlayerSave) -> Ve
     push_f32(&mut buf, player.pos[2]);
     buf.push(player.selected);
     buf.push(player.slice_mode);
+    // VXSL0003：玩家背包段（9 + 27 格，固定 144 字节）写在改动区块之前。
+    player.inventory.unwrap_or_default().encode_into(&mut buf);
     // 只写 modified 区块；每个区块只存非零方块，用稀疏列表压缩
     let modified: Vec<&Chunk> = world.modified_chunks().collect();
     push_u32(&mut buf, modified.len() as u32);
@@ -177,7 +188,6 @@ pub fn encode_save_with_drops(
     drops: &[DropSave],
 ) -> Vec<u8> {
     let mut buf = encode_save(world, cfg, player);
-    buf[..8].copy_from_slice(SAVE_MAGIC_V3);
     if !drops.is_empty() {
         push_u32(&mut buf, DROP_EXT_MAGIC);
         push_u32(&mut buf, drops.len() as u32);
@@ -201,11 +211,12 @@ pub fn encode_save_with_drops(
 fn decode_save_inner(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave, usize)> {
     if data.len() < 8
         || (&data[..8] != SAVE_MAGIC
-            && &data[..8] != SAVE_MAGIC_V1
-            && &data[..8] != SAVE_MAGIC_V3)
+            && &data[..8] != SAVE_MAGIC_V2
+            && &data[..8] != SAVE_MAGIC_V1)
     {
         return None;
     }
+    let has_inventory = &data[..8] == SAVE_MAGIC;
     let mut off = 8usize;
     let seed = read_u32(data, &mut off)?;
     let sea_level = read_i32(data, &mut off)?;
@@ -217,6 +228,11 @@ fn decode_save_inner(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave, 
     off += 1;
     let slice_mode = *data.get(off)?;
     off += 1;
+    let inventory = if has_inventory {
+        Some(InventorySave::decode_from(data, &mut off)?)
+    } else {
+        None
+    };
     let count = read_u32(data, &mut off)?;
     let mut world = VoxelWorld::new();
     for _ in 0..count {
@@ -228,10 +244,8 @@ fn decode_save_inner(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave, 
         chunk.modified = true;
         chunk.dirty = true;
         for _ in 0..n {
-            let i = u16::from_le_bytes(data.get(off..off + 2)?.try_into().ok()?);
-            off += 2;
-            let b = u16::from_le_bytes(data.get(off..off + 2)?.try_into().ok()?);
-            off += 2;
+            let i = read_u16(data, &mut off)?;
+            let b = read_u16(data, &mut off)?;
             if (i as usize) < CHUNK_VOLUME {
                 chunk.blocks[i as usize] = b;
             }
@@ -250,6 +264,7 @@ fn decode_save_inner(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave, 
             pos: [px, py, pz],
             selected,
             slice_mode,
+            inventory,
         },
         off,
     ))
@@ -351,8 +366,8 @@ pub fn verify_chunk_matches_generator(world: &VoxelWorld, cfg: GenConfig, pos: C
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use core_world::BlockId;
+    use super::*;
 
     #[test]
     fn streamer_loads_and_unloads_by_radius() {
@@ -396,6 +411,7 @@ mod tests {
             pos: [12.5, 9.0, -3.25],
             selected: 4,
             slice_mode: 1,
+            inventory: Some(InventorySave::starting()),
         };
         let data = encode_save(&world, cfg, player);
         let (w2, cfg2, p2) = decode_save(&data).expect("decode");
@@ -422,6 +438,50 @@ mod tests {
     }
 
     #[test]
+    fn save_preserves_modified_inventory_and_legacy_saves_decode() {
+        use crate::inventory::{ItemStack, BACKPACK_SLOTS, HOTBAR_SLOTS};
+
+        let cfg = GenConfig::default();
+        let world = VoxelWorld::new();
+        let mut inv = InventorySave::starting();
+        inv.hotbar[0] = ItemStack::new(BlockId::OreIron, 999);
+        inv.hotbar[8] = ItemStack::new(BlockId::Stone, 12);
+        inv.backpack[BACKPACK_SLOTS - 1] = ItemStack::new(BlockId::OreCoal, 37);
+        let player = PlayerSave {
+            pos: [1.5, 9.0, 2.5],
+            selected: 8,
+            slice_mode: 0,
+            inventory: Some(inv),
+        };
+        let data = encode_save(&world, cfg, player);
+        assert_eq!(&data[..8], SAVE_MAGIC);
+        let (_, _, decoded) = decode_save(&data).expect("decode v3");
+        assert_eq!(decoded.inventory, Some(inv));
+        assert_eq!(decoded.inventory.unwrap().hotbar.len(), HOTBAR_SLOTS);
+
+        // 旧版 VXSL0001 / VXSL0002 存档：头部之后直接是 u32 改动区块数，无背包段。
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(SAVE_MAGIC_V2);
+        legacy.extend_from_slice(&cfg.seed.to_le_bytes());
+        legacy.extend_from_slice(&cfg.sea_level.to_le_bytes());
+        legacy.extend_from_slice(&cfg.base_height.to_le_bytes());
+        legacy.extend_from_slice(&player.pos[0].to_le_bytes());
+        legacy.extend_from_slice(&player.pos[1].to_le_bytes());
+        legacy.extend_from_slice(&player.pos[2].to_le_bytes());
+        legacy.push(player.selected);
+        legacy.push(player.slice_mode);
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        let (_, _, old) = decode_save(&legacy).expect("decode v2");
+        assert_eq!(old.inventory, None);
+        assert_eq!(old.selected, 8);
+        assert_eq!(old.pos, player.pos);
+
+        legacy[..8].copy_from_slice(SAVE_MAGIC_V1);
+        let (_, _, old1) = decode_save(&legacy).expect("decode v1");
+        assert_eq!(old1.inventory, None);
+    }
+
+    #[test]
     fn drop_extension_roundtrip_and_old_save_compat() {
         let cfg = GenConfig::default();
         let mut world = VoxelWorld::new();
@@ -431,6 +491,7 @@ mod tests {
             pos: [0.5, 9.0, 0.5],
             selected: 2,
             slice_mode: 0,
+            inventory: Some(InventorySave::starting()),
         };
         let drops = vec![
             DropSave {
@@ -450,8 +511,8 @@ mod tests {
         ];
         let data = encode_save_with_drops(&world, cfg, player, &drops);
         assert_eq!(&data[..8], SAVE_MAGIC_V3);
-        // 旧版读取器忽略尾部扩展段，仍可读出主体
-        let (mut w_old, cfg_old, p_old) = decode_save(&data).expect("old reader should decode v3");
+        // 只读主体的解析器忽略尾部扩展段，仍可读出主体（含背包）
+        let (mut w_old, cfg_old, p_old) = decode_save(&data).expect("body reader should decode v3");
         assert_eq!(p_old, player);
         assert_eq!(cfg_old.seed, cfg.seed);
         s.load_around(&mut w_old, cfg, [0, 8, 0]);
@@ -459,9 +520,9 @@ mod tests {
         let (_, _, p_new, d_new) = decode_save_with_drops(&data).expect("decode v3 drops");
         assert_eq!(p_new, player);
         assert_eq!(d_new, drops);
-        // 旧版存档返回空掉落物列表
+        // 不带掉落物扩展段的 v3 存档返回空掉落物列表
         let old_data = encode_save(&world, cfg, player);
-        let (_, _, _, d_empty) = decode_save_with_drops(&old_data).expect("decode v2");
+        let (_, _, _, d_empty) = decode_save_with_drops(&old_data).expect("decode v3 without drops");
         assert!(d_empty.is_empty());
         // 截断的扩展段不应导致 panic
         let truncated = &data[..data.len() - 3];

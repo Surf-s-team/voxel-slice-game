@@ -3,6 +3,7 @@
 
 use core_world::{BlockId, Chunk, ChunkPos, CHUNK_SIZE};
 
+pub mod inventory;
 pub mod save;
 
 #[derive(Clone, Copy, Debug)]
