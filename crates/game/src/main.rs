@@ -94,6 +94,7 @@ fn main() {
                         position.x as i32 / TILE_PX as i32,
                         position.y as i32 / TILE_PX as i32,
                     ));
+                    g.mouse_cell = mouse_cell;
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     if state.is_pressed() {
@@ -130,7 +131,10 @@ fn main() {
                         Some(g.camera.player),
                     );
                     if let Some((sx, sy)) = mouse_cell {
-                        buffer.draw_outline(sx, sy, [255, 255, 255]);
+                        let target = g.target_from_screen_cell(sx, sy, HALF_W, HALF_H);
+                        // 仅在范围内的目标格显示白色可操作轮廓；超范围用红色提示
+                        let color = if g.in_reach(target) { [255, 255, 255] } else { [255, 72, 72] };
+                        buffer.draw_outline(sx, sy, color);
                     }
                     let (bw, bh) = (buffer.width, buffer.height);
                     // softbuffer 像素为 0x00RRGGBB（Win32 BI_BITFIELDS）
@@ -174,14 +178,6 @@ fn main() {
                 let mut steps = 0;
                 while acc_ns >= platform::SIM_DT_NS && steps < 6 {
                     g.apply_input(&down);
-                    if down.contains(&platform::Action::Mine) {
-                        let (sx, sy) = mouse_cell.unwrap_or((HALF_W, HALF_H));
-                        g.mine_screen_cell(sx, sy, HALF_W, HALF_H);
-                    }
-                    if down.contains(&platform::Action::Place) {
-                        let (sx, sy) = mouse_cell.unwrap_or((HALF_W, HALF_H));
-                        g.place_screen_cell(sx, sy, HALF_W, HALF_H);
-                    }
                     g.tick();
                     acc_ns -= platform::SIM_DT_NS;
                     steps += 1;
