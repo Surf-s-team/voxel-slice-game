@@ -7,6 +7,13 @@ pub const GRAVITY: f32 = 14.0;   // 格/秒²
 pub const JUMP_SPEED: f32 = 8.0; // 格/秒
 pub const TERMINAL_VY: f32 = -24.0;
 pub const STEP_HEIGHT: f32 = 1.25; // 自动跨 1 格台阶的最大抬升高度
+/// 玩家可操作方块的半径（格）：操作中心到目标方块 AABB 最近点的 3D 距离 <= REACH_RADIUS。
+pub const REACH_RADIUS: f32 = 3.0;
+/// 操作中心相对足底的高度（格）。
+pub const REACH_CENTER_HEIGHT: f32 = 1.5;
+/// 默认 2D 切片视口半宽/半高（格），与 main.rs 的 VIEW_W/VIEW_H/TILE_PX 一致。
+pub const VIEW_HALF_W: i32 = 30;
+pub const VIEW_HALF_H: i32 = 18;
 
 use core_gen::save::{spawn_position, PlayerSave, Streamer};
 use core_gen::GenConfig;
@@ -28,6 +35,16 @@ impl Default for ItemSlot {
     }
 }
 
+/// 玩家方块操作被拒绝的原因；`OutOfReach` 表示超出半径 3 格。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionRejectReason {
+    OutOfReach,
+    InvalidBlock,
+    Occupied,
+    PlayerOverlap,
+    NoItem,
+}
+
 pub struct Game {
     pub world: VoxelWorld,
     pub camera: SliceCamera,
@@ -46,6 +63,12 @@ pub struct Game {
     pub slice_offset: i32,
     /// 最近一次挖掘/放置的目标，供 UI 与测试观测
     pub last_target: Option<[i32; 3]>,
+    /// 最近一次玩家挖掘/放置是否被拒绝（超范围或其他非法条件）
+    pub last_action_rejected: bool,
+    /// 最近一次拒绝的具体原因，供 UI 提示与测试断言
+    pub last_reject_reason: Option<ActionRejectReason>,
+    /// 鼠标当前指向的屏幕格，供 F/G 键挖放复用（None 时取屏幕中心）
+    pub mouse_cell: Option<(i32, i32)>,
     /// 区块流式管理器（M2）
     pub streamer: Streamer,
     /// 玩家上次所在区块，用于检测跨区块触发流式加载
@@ -83,10 +106,54 @@ impl Game {
             selected: 0,
             slice_offset: 0,
             last_target: None,
+            last_action_rejected: false,
+            last_reject_reason: None,
+            mouse_cell: None,
             streamer,
             last_stream_chunk: (cell[0].div_euclid(16), cell[2].div_euclid(16)),
             elapsed: 0.0,
         }
+    }
+
+    /// 玩家操作中心：足底中心 + 1.5 格身高。
+    #[inline]
+    pub fn reach_origin(&self) -> [f32; 3] {
+        [self.pos[0], self.pos[1] + REACH_CENTER_HEIGHT, self.pos[2]]
+    }
+
+    /// 操作中心到目标方块单位 AABB `[pos, pos + 1]` 最近点的 3D 欧氏距离（格）。
+    pub fn reach_distance(&self, target: [i32; 3]) -> f32 {
+        let origin = self.reach_origin();
+        let mut sq = 0.0f32;
+        for axis in 0..3 {
+            let lo = target[axis] as f32;
+            let hi = lo + 1.0;
+            let d = if origin[axis] < lo {
+                lo - origin[axis]
+            } else if origin[axis] > hi {
+                origin[axis] - hi
+            } else {
+                0.0
+            };
+            sq += d * d;
+        }
+        sq.sqrt()
+    }
+
+    /// 目标方块是否在可操作半径内；边界 `distance == REACH_RADIUS` 视为可达。
+    #[inline]
+    pub fn in_reach(&self, target: [i32; 3]) -> bool {
+        self.reach_distance(target) <= REACH_RADIUS
+    }
+
+    fn begin_action(&mut self) {
+        self.last_action_rejected = false;
+        self.last_reject_reason = None;
+    }
+
+    fn reject_action(&mut self, reason: ActionRejectReason) {
+        self.last_action_rejected = true;
+        self.last_reject_reason = Some(reason);
     }
 
     /// 当前玩家存档快照（M2 存档）。
@@ -361,6 +428,15 @@ impl Game {
         self.apply_slice_offset();
         // 每帧根据头顶遮挡刷新洞穴模式，避免移动/挖掘/切换后状态滞留
         self.camera.update_cave_mode(&self.world);
+        // F/G 键挖放与鼠标点击走同一条 reach 检查路径
+        if self.input.is_down(Action::Mine) {
+            let (sx, sy) = self.mouse_cell.unwrap_or((VIEW_HALF_W, VIEW_HALF_H));
+            self.mine_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H);
+        }
+        if self.input.is_down(Action::Place) {
+            let (sx, sy) = self.mouse_cell.unwrap_or((VIEW_HALF_W, VIEW_HALF_H));
+            self.place_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H);
+        }
         // just_pressed 在本 tick 已被消费，清掉上升沿
         self.input.pressed = 0;
     }
@@ -452,7 +528,13 @@ impl Game {
     }
 
     /// 挖掘指定 3D 方块，掉落进快捷栏（同物品堆叠）。返回被挖掉的方块。
+    /// 超出半径 3 格时直接拒绝：世界与背包均不变，并置 `last_action_rejected`。
     pub fn mine_at(&mut self, pos: [i32; 3]) -> BlockId {
+        self.begin_action();
+        if !self.in_reach(pos) {
+            self.reject_action(ActionRejectReason::OutOfReach);
+            return BlockId::Air;
+        }
         let id = self.world.get_block(pos[0], pos[1], pos[2]);
         if id == BlockId::Air || id == BlockId::Bedrock {
             self.last_target = Some(pos);
@@ -476,12 +558,20 @@ impl Game {
     }
 
     /// 放置当前选中快捷栏方块（不能与玩家 AABB 重叠）。
+    /// 超出半径 3 格时直接拒绝：世界与背包均不变，并置 `last_action_rejected`。
     pub fn place_at(&mut self, pos: [i32; 3], block: BlockId) -> bool {
+        self.begin_action();
+        if !self.in_reach(pos) {
+            self.reject_action(ActionRejectReason::OutOfReach);
+            return false;
+        }
         if block == BlockId::Air || block == BlockId::Bedrock {
+            self.reject_action(ActionRejectReason::InvalidBlock);
             return false;
         }
         let existing = self.world.get_block(pos[0], pos[1], pos[2]);
         if existing != BlockId::Air && existing != BlockId::Water {
+            self.reject_action(ActionRejectReason::Occupied);
             return false;
         }
         // AABB 碰撞检测：不允许把自己埋进实心方块
@@ -493,14 +583,17 @@ impl Game {
             && ((pos[1] + 1) as f32 > self.pos[1])
             && ((pos[1] as f32) < self.pos[1] + PLAYER_HEIGHT);
         if block.is_solid() && overlap {
+            self.reject_action(ActionRejectReason::PlayerOverlap);
             return false;
         }
         let slot = self.hotbar.get_mut(self.selected).filter(|s| s.block == block && s.count > 0);
-        if let Some(s) = slot {
-            s.count -= 1;
-            if s.count == 0 {
-                s.block = BlockId::Air;
-            }
+        let Some(s) = slot else {
+            self.reject_action(ActionRejectReason::NoItem);
+            return false;
+        };
+        s.count -= 1;
+        if s.count == 0 {
+            s.block = BlockId::Air;
         }
         self.world.set_block(pos[0], pos[1], pos[2], block);
         self.refresh_ground_after_edit(platform::SIM_DT_NS as f32 / 1_000_000_000.0);
@@ -848,9 +941,10 @@ mod tests {
                 assert_eq!(g.camera.cutaway_y, 8, "{mode:?} {facing:?}");
                 // 选一个在两种模式下都落在 y=5 实体地面、且远离玩家脚下 AABB 的屏幕格
                 // 垂面 v=-y，屏幕中心对齐 headroom(y+2)，因此 y=5 位于 sy=HH+2
+                // 目标须在玩家 3 格操作半径内：水平取 (2,5,2)，垂面取 (2,5,0)/(0,5,2) 等
                 let (sx, sy) = match mode {
-                    SliceMode::Horizontal => (HW + 12, HH + 12),
-                    SliceMode::Vertical => (HW + 12, HH + 3),
+                    SliceMode::Horizontal => (HW + 2, HH + 2),
+                    SliceMode::Vertical => (HW + 2, HH + 3),
                 };
                 let target = g.target_from_screen_cell(sx, sy, HW, HH);
                 assert_eq!(target[1], 5, "{mode:?} {facing:?}: target should be y=5 ground, screen=({sx},{sy}), got {target:?}, center={:?}", g.camera.center);
@@ -925,5 +1019,155 @@ mod tests {
         let sx = g2.camera.plane_to_screen_cell(3, -7, HW, HH)[0];
         let sy = g2.camera.plane_to_screen_cell(3, -7, HW, HH)[1];
         assert_eq!(g2.target_from_screen_cell(sx, sy, HW, HH), [3, 7, -1]);
+    }
+
+    fn hotbar_snapshot(g: &Game) -> Vec<(BlockId, u16)> {
+        g.hotbar.iter().map(|s| (s.block, s.count)).collect()
+    }
+
+    #[test]
+    fn reach_distance_uses_aabb_nearest_point() {
+        let mut g = ground_game();
+        // 足底 [0.5,6.0,0.5]，操作中心 [0.5,7.5,0.5]
+        assert_eq!(g.reach_origin(), [0.5, 7.5, 0.5]);
+        // 正下方地面块 [0,5,0] 的 AABB 最近点 [0.5,6.0,0.5] -> 1.5 格
+        assert!((g.reach_distance([0, 5, 0]) - 1.5).abs() < 1e-5);
+        // 相邻块 [1,6,0] 的 AABB 最近点 [1,7,0.5]，到操作中心 [0.5,7.5,0.5] 距离 sqrt(0.5^2+0.5^2)
+        assert!((g.reach_distance([1, 6, 0]) - 0.5f32.sqrt()).abs() < 1e-5);
+        // 对角 2 格：AABB 最近点距离 sqrt(1^2+1^2+0.5^2) ≈ 1.50 < 3
+        assert!(g.in_reach([2, 6, 2]));
+        assert!(g.reach_distance([2, 6, 2]) < REACH_RADIUS);
+        // 边界内：X 端点距 2.5，Y/Z 区间重叠
+        let boundary = [3, 7, 0];
+        assert!((g.reach_distance(boundary) - 2.5).abs() < 1e-5);
+        assert!(g.in_reach(boundary));
+        // 刚好越界：X 端点距 3.5 > 3.0
+        let beyond = [4, 7, 0];
+        assert!((g.reach_distance(beyond) - 3.5).abs() < 1e-5);
+        assert!(!g.in_reach(beyond));
+        // 垂面对角越界：sqrt(3.5^2 + 0.5^2) > 3.0
+        let far_vert = [4, 9, 1];
+        assert!(g.reach_distance(far_vert) > REACH_RADIUS);
+        assert!(!g.in_reach(far_vert));
+    }
+
+    #[test]
+    fn mine_at_rejects_out_of_reach_without_mutating_world_or_inventory() {
+        let mut g = ground_game();
+        let target = [3, 7, 0]; // 距离 2.5，在范围内
+        g.world.set_block(target[0], target[1], target[2], BlockId::Stone);
+        assert!(g.in_reach(target));
+        assert_eq!(g.mine_at(target), BlockId::Stone);
+        assert_eq!(g.world.get_block(target[0], target[1], target[2]), BlockId::Air);
+        assert!(!g.last_action_rejected);
+        assert_eq!(g.last_reject_reason, None);
+
+        let far = [4, 7, 0]; // 距离 3.5 > 3.0
+        g.world.set_block(far[0], far[1], far[2], BlockId::Stone);
+        let inv = hotbar_snapshot(&g);
+        assert_eq!(g.mine_at(far), BlockId::Air);
+        assert_eq!(g.world.get_block(far[0], far[1], far[2]), BlockId::Stone);
+        assert_eq!(hotbar_snapshot(&g), inv);
+        assert!(g.last_action_rejected);
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
+    }
+
+    #[test]
+    fn place_at_rejects_out_of_reach_without_mutating_world_or_inventory() {
+        let mut g = ground_game();
+        let near = [3, 7, 0]; // 距离 2.5，在范围内
+        assert!(g.place_at(near, BlockId::Dirt));
+        assert_eq!(g.world.get_block(near[0], near[1], near[2]), BlockId::Dirt);
+        assert!(!g.last_action_rejected);
+
+        let far = [4, 7, 0]; // 距离 3.5 > 3.0
+        let inv = hotbar_snapshot(&g);
+        assert!(!g.place_at(far, BlockId::Dirt));
+        assert_eq!(g.world.get_block(far[0], far[1], far[2]), BlockId::Air);
+        assert_eq!(hotbar_snapshot(&g), inv);
+        assert!(g.last_action_rejected);
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
+    }
+
+    #[test]
+    fn reach_applies_in_both_slice_modes_for_screen_cells_and_keys() {
+        for mode in [SliceMode::Horizontal, SliceMode::Vertical] {
+            let mut g = ground_game();
+            g.camera.set_mode(mode);
+            g.camera.sync_to_player();
+            // 屏幕中心格（玩家头附近）：在范围内可挖
+            let center_pos = g.target_from_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
+            g.world.set_block(center_pos[0], center_pos[1], center_pos[2], BlockId::Stone);
+            assert!(g.in_reach(center_pos), "{mode:?} center should be in reach");
+            assert_eq!(g.mine_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), BlockId::Stone);
+            assert!(!g.last_action_rejected);
+
+            // 偏移 6 格（屏幕半宽 30）：目标远超 3 格，挖/放均拒绝
+            let far_sx = VIEW_HALF_W + 6;
+            let far_pos = g.target_from_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
+            assert!(!g.in_reach(far_pos), "{mode:?} far cell should be out of reach");
+            g.world.set_block(far_pos[0], far_pos[1], far_pos[2], BlockId::Stone);
+            let inv = hotbar_snapshot(&g);
+            assert_eq!(g.mine_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), BlockId::Air);
+            assert_eq!(g.world.get_block(far_pos[0], far_pos[1], far_pos[2]), BlockId::Stone);
+            assert_eq!(hotbar_snapshot(&g), inv);
+            assert!(g.last_action_rejected);
+            assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
+            assert!(!g.place_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H));
+            assert_eq!(hotbar_snapshot(&g), inv);
+            assert!(g.last_action_rejected);
+            assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
+        }
+    }
+
+    #[test]
+    fn tick_mine_and_place_keys_obey_reach_radius() {
+        let mut g = ground_game();
+        g.mouse_cell = Some((VIEW_HALF_W + 6, VIEW_HALF_H)); // 超范围格
+        let far_pos = g.target_from_screen_cell(VIEW_HALF_W + 6, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
+        g.world.set_block(far_pos[0], far_pos[1], far_pos[2], BlockId::Stone);
+        let inv = hotbar_snapshot(&g);
+        g.apply_input(&[Action::Mine]);
+        g.tick();
+        assert_eq!(g.world.get_block(far_pos[0], far_pos[1], far_pos[2]), BlockId::Stone);
+        assert_eq!(hotbar_snapshot(&g), inv);
+        assert!(g.last_action_rejected);
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
+        g.apply_input(&[Action::Place]);
+        g.tick();
+        assert_eq!(hotbar_snapshot(&g), inv);
+        assert!(g.last_action_rejected);
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
+
+        // 切到近距离格，F 键可正常挖掘
+        g.mouse_cell = Some((VIEW_HALF_W, VIEW_HALF_H));
+        let near_pos = g.target_from_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
+        g.world.set_block(near_pos[0], near_pos[1], near_pos[2], BlockId::Stone);
+        g.apply_input(&[Action::Mine]);
+        g.tick();
+        assert_eq!(g.world.get_block(near_pos[0], near_pos[1], near_pos[2]), BlockId::Air);
+        assert!(!g.last_action_rejected);
+    }
+
+    #[test]
+    fn tick_keys_obey_reach_radius_in_vertical_mode() {
+        let mut g = ground_game();
+        g.camera.set_mode(SliceMode::Vertical);
+        g.camera.sync_to_player();
+        g.mouse_cell = Some((VIEW_HALF_W + 6, VIEW_HALF_H));
+        let far_pos = g.target_from_screen_cell(VIEW_HALF_W + 6, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
+        g.world.set_block(far_pos[0], far_pos[1], far_pos[2], BlockId::Stone);
+        let inv = hotbar_snapshot(&g);
+        g.apply_input(&[Action::Mine]);
+        g.tick();
+        assert_eq!(g.world.get_block(far_pos[0], far_pos[1], far_pos[2]), BlockId::Stone);
+        assert_eq!(hotbar_snapshot(&g), inv);
+        assert!(g.last_action_rejected);
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
+        g.apply_input(&[Action::Place]);
+        g.tick();
+        assert_eq!(hotbar_snapshot(&g), inv);
+        assert!(g.last_action_rejected);
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
     }
 }

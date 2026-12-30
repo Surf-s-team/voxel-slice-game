@@ -145,6 +145,7 @@ fn main() {
                 WindowEvent::CursorMoved { position, .. } => {
                     // CursorMoved 是物理像素；渲染缓冲是逻辑像素，需按 DPI 缩放换算。
                     mouse_pos = Some(logical_cursor(position, scale_factor));
+                    g.mouse_cell = Some(pointer_cell(mouse_pos, tile_px, &buffer));
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let steps = match delta {
@@ -260,15 +261,8 @@ fn main() {
                 let mut steps = 0;
                 while acc_ns >= platform::SIM_DT_NS && steps < 6 {
                     g.apply_input(&down);
-                    if let Some((half_w, half_h)) = view_half_extents(&buffer) {
-                        let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
-                        if down.contains(&platform::Action::Mine) {
-                            g.mine_screen_cell(sx, sy, half_w, half_h);
-                        }
-                        if down.contains(&platform::Action::Place) {
-                            g.place_screen_cell(sx, sy, half_w, half_h);
-                        }
-                    }
+                    g.mouse_cell = Some(pointer_cell(mouse_pos, tile_px, &buffer));
+                    // F/G 键的挖/放由 tick_dt 内统一按 reach 半径处理，避免重复触发
                     g.tick();
                     acc_ns -= platform::SIM_DT_NS;
                     steps += 1;
