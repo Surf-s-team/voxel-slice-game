@@ -1,0 +1,7 @@
+[target.x86_64-pc-windows-gnu]
+linker = "D:\\Apps\\llvm-mingw\\llvm-mingw-20261215-msvcrt-x86_64\\bin\\x86_64-w64-mingw32-gcc.exe"
+rustflags = ["-C", "link-arg=-LD:\\Apps\\mingw\\mingw64\\lib\\gcc\\x86_64-w64-mingw32\\14.2.0"]
+
+[alias]
+test-core = "test -p core_world -p core_slice -p core_sim -p core_gen"
+

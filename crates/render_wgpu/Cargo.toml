@@ -1,0 +1,10 @@
+[package]
+name = "render_wgpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+wgpu.workspace = true
+core_world = { path = "../core_world" }
+core_slice = { path = "../core_slice" }

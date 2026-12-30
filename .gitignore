@@ -1,0 +1,11 @@
+/target
+/.worktrees
+*.ppm
+*.png
+*.exe
+*.pdb
+*.log
+.env
+.env.*
+*.key
+*.pem

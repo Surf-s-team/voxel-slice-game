@@ -1,0 +1,8 @@
+[package]
+name = "core_slice"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core_world = { path = "../core_world" }
+

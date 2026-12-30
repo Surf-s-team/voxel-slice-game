@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core_world",
+    "crates/core_slice",
+    "crates/core_gen",
+    "crates/render_wgpu",
+    "crates/platform",
+    "crates/ui",
+    "crates/game",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+wgpu = "24"
+winit = "0.29"
+rayon = "1"
+rkyv = "0.8"
+softbuffer = "0.4"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace.metadata]
+sim_hz = 60
+chunk_size = 16

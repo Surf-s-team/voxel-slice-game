@@ -1,0 +1,14 @@
+[package]
+name = "game"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core_world = { path = "../core_world" }
+core_slice = { path = "../core_slice" }
+core_gen = { path = "../core_gen" }
+render_wgpu = { path = "../render_wgpu" }
+platform = { path = "../platform" }
+ui = { path = "../ui" }
+winit.workspace = true
+softbuffer.workspace = true
