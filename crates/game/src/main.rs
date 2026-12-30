@@ -208,6 +208,39 @@ fn main() {
                         Some(g.camera.player),
                         Some((tile_px, half_w, half_h)),
                     );
+                    // 掉落物以缩小像素图标叠加在两种切片视图中
+                    let horizontal = g.camera.mode == core_slice::SliceMode::Horizontal;
+                    for d in &g.drops {
+                        let [x, y, z] = [
+                            d.pos[0].floor() as i32,
+                            d.pos[1].floor() as i32,
+                            d.pos[2].floor() as i32,
+                        ];
+                        let plane = match g.camera.mode {
+                            core_slice::SliceMode::Horizontal => {
+                                let cell = g.camera.world_to_plane(x, y, z);
+                                cell.map(|[u, v]| [u, v - 1])
+                            }
+                            core_slice::SliceMode::Vertical => {
+                                let bob = (d.age * 3.0).sin() * 0.18 + 0.18;
+                                g.camera.world_to_plane(x, (d.pos[1] + bob).floor() as i32, z)
+                                    .or_else(|| g.camera.world_to_plane(x, y, z))
+                            }
+                        };
+                        let Some([u, v]) = plane else { continue };
+                        let [sx, sy] = g.camera.plane_to_screen_cell(u, v, half_w, half_h);
+                        if sx < 0 || sy < 0 || sx >= half_w * 2 || sy >= half_h * 2 {
+                            continue;
+                        }
+                        buffer.draw_drop_icon_px(
+                            sx,
+                            sy,
+                            d.block.atlas_tile(horizontal),
+                            &atlas,
+                            horizontal,
+                            tile_px as i32,
+                        );
+                    }
                     if mouse_pos.is_some() {
                         let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
                         buffer.draw_outline(sx, sy, [255, 255, 255]);
