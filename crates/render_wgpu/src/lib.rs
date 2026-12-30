@@ -1,8 +1,14 @@
 //! 单 atlas + 单次 instanced draw call 的 2D 投影渲染器（wgpu）。
 //! 32 字节/实例；10 万可见格 ≈ 3.2MB 上传，SVG 风格像素贴图图集由 game 侧提供。
 //! CPU 侧 `FrameBuffer` 与 GPU 管线共用同一套 atlas 与 `core_slice::SliceCamera::sample`
-//! 投影规则：水平 = 从天空向 -Y 俯视的顶层可见块；垂直 = 从屏幕外侧向世界内部看的
-//! 第一命中块（详见 `core_slice` 模块文档）。
+//! 投影规则：投影平面以玩家为起点——水平 = 从玩家头部层向下（−Y）到 y=0 的第一命中；
+//! 垂直 = 从玩家深度层向世界内部的第一命中（详见 `core_slice` 模块文档）。
+//!
+//! `FrameBuffer` 的绘制流程（第四轮「以玩家平面为起点的投影、雾化与剖开面」）：
+//! 1. 平面层上的命中块（depth == 0）被剖开：内部纯黑，稍后只画朝向非剖开邻居的暴露边线；
+//! 2. 平面层之后的命中块（depth > 0）按纵深 d 做对数雾化（颜色向浅灰白淡出）；
+//! 3. 只对雾化地形做高斯模糊（σ 随 d 增大，可分离两遍），剖开格、玩家标记、选中框、背包不参与；
+//! 4. 玩家碰撞体恒为亮黄色实心投影；选中框/斜线填充由 `draw_outline_hatched` 叠加。
 
 use bytemuck::{Pod, Zeroable};
 
@@ -22,6 +28,54 @@ pub const PLAYER_HEIGHT: f32 = 1.7;
 pub const PLAYER_WIDTH: f32 = 0.6;
 /// 碰撞高度判定的容差（格），与 `game` 侧 `y + PLAYER_HEIGHT - 0.25` 的取整规则一致。
 pub const PLAYER_HEIGHT_EPS: f32 = 0.25;
+
+// ───────────────────────── 第四轮：雾化 / 剖开面 / 斜线填充 常量 ─────────────────────────
+/// 雾色近端（α→0）：浅灰白。
+pub const FOG_NEAR: [f32; 3] = [170.0, 170.0, 170.0];
+/// 雾色远端（α→1）：更白。
+pub const FOG_FAR: [f32; 3] = [245.0, 245.0, 245.0];
+/// 对数雾曲线的最大纵深：d ≥ FOG_D_MAX 时 α = 1。
+pub const FOG_D_MAX: f32 = 24.0;
+/// 高斯模糊的最大标准差（像素，默认 16px 档位下）；σ(d) = FOG_SIGMA_MAX * α(d)。
+pub const FOG_SIGMA_MAX: f32 = 2.5;
+/// 剖开面线框的提亮倍数（tile 平均色 × 该值，clamp 到 255）。
+pub const CUTOUT_LINE_GAIN: f32 = 1.45;
+/// 不可操作斜线的颜色（与红框同色）。
+pub const HATCH_COLOR: [u8; 3] = [240, 70, 70];
+
+/// 纵深 d 的对数雾化系数：α(d) = ln(1+d)/ln(1+D_MAX)，d ≥ D_MAX 取 1，d ≤ 0 取 0。
+#[inline]
+pub fn fog_alpha(depth: i32) -> f32 {
+    if depth <= 0 {
+        return 0.0;
+    }
+    let d = (depth as f32).min(FOG_D_MAX);
+    (1.0 + d).ln() / (1.0 + FOG_D_MAX).ln()
+}
+
+/// 纵深 d 对应的高斯标准差（像素）：σ(d) = FOG_SIGMA_MAX * α(d)。d = 0 时为 0（不模糊）。
+#[inline]
+pub fn fog_sigma(depth: i32) -> f32 {
+    FOG_SIGMA_MAX * fog_alpha(depth)
+}
+
+/// 剖开面线框宽度（像素）：max(1, tile_px / 8)，随缩放加粗。
+#[inline]
+pub fn cutout_line_width(tile_px: u32) -> usize {
+    ((tile_px / 8) as usize).max(1)
+}
+
+/// 不可操作斜线的间距（像素）：max(4, tile_px / 3)。
+#[inline]
+pub fn hatch_spacing(tile_px: u32) -> usize {
+    ((tile_px / 3) as usize).max(4)
+}
+
+/// 不可操作斜线的线宽（像素）：max(1, tile_px / 16)。
+#[inline]
+pub fn hatch_width(tile_px: u32) -> usize {
+    ((tile_px / 16) as usize).max(1)
+}
 
 /// 32 字节 GPU 实例，#[repr(C)] 对齐安全。
 #[repr(C)]
@@ -330,12 +384,14 @@ impl FrameBuffer {
     /// `half_w/half_h` 为相机中心格半径（与 `camera.screen_cell_to_plane` 一致），
     /// `zoom.1/zoom.2` 为当前视口与缩放对应的可见格半径。
     ///
-    /// 绘制的体积与物理碰撞一致：玩家占足底所在列 `(floor(px), floor(pz))`，
-    /// 高度 `[py, py + PLAYER_HEIGHT]`（1.7 格），宽 `PLAYER_WIDTH`（0.6 格）。
-    /// 屏幕上画的是该碰撞体的正交投影：
-    /// * 水平俯视 → 列中心 0.6×0.6 格的实心小方块；
-    /// * 垂直侧视 → 宽 0.6 格、高 1.7 格的竖矩形（脚底到头顶）。
-    /// 未被遮挡 → 亮黄色实心；被更近的方块挡住 → 橙色描边（仅描边，中间保留地形像素）。
+    /// 绘制流程（第四轮「以玩家平面为起点的投影、雾化与剖开面」）：
+    /// 1. 每格取 `camera.sample` 的命中块。`depth == 0` 的平面层命中块被剖开：
+    ///    内部纯黑，随后只画它真正邻接空气（平面内四邻居不是剖开块）的暴露边线（方块本色提亮，
+    ///    线宽 `cutout_line_width(tile_px)` 随缩放加粗）；`depth > 0` 的命中块按纵深做对数雾化
+    ///    （颜色向浅灰白淡出），并只对这些像素做可分离高斯模糊（σ 随 d 增大）。
+    /// 2. 玩家碰撞体与物理同源（足底所在列、高 1.7 格、宽 0.6 格），恒为亮黄色实心正交投影：
+    ///    水平 0.6×0.6 格小方块、垂直 0.6×1.7 格竖矩形；不再画遮挡态。
+    /// 3. 选中框/斜线填充/掉落物/背包由调用方在其后叠加，不参与模糊。
     /// 视口外的部分自动裁剪，不 panic。
     pub fn draw_slice_with_marker(
         &mut self,
@@ -350,47 +406,279 @@ impl FrameBuffer {
         let (tile_px, view_half_w, view_half_h) = zoom.unwrap_or((TILE_PX, half_w, half_h));
         let tile_px = clamp_tile_px(tile_px);
         let stride = (ATLAS_SIZE * 4) as usize;
-        for sy in 0..view_half_h * 2 {
-            for sx in 0..view_half_w * 2 {
-                let [u, v] = camera.screen_cell_to_plane(sx, sy, half_w, half_h);
-                let Some(s) = camera.sample(world, u, v) else { continue };
-                let tile = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
-                let px = (tile % ATLAS_COLS) as usize * TILE_PX as usize;
-                let py = (tile / ATLAS_COLS) as usize * TILE_PX as usize;
-                let shade = if s.dim {
-                    match s.depth {
-                        0 => 0.72,
-                        1 => 0.62,
-                        _ => 0.52,
-                    }
-                } else {
-                    1.0
-                };
-                for dy in 0..tile_px as usize {
-                    let oy = sy as usize * tile_px as usize + dy;
-                    if oy >= self.height as usize {
-                        continue;
-                    }
-                    for dx in 0..tile_px as usize {
-                        let ox = sx as usize * tile_px as usize + dx;
-                        if ox >= self.width as usize {
-                            continue;
+        let tile = tile_px as usize;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let cols = (view_half_w * 2).max(0) as usize;
+        let rows = (view_half_h * 2).max(0) as usize;
+        if cols == 0 || rows == 0 || w == 0 || h == 0 {
+            return;
+        }
+
+        // 第 1 步：逐屏幕格采样，收集命中块（图集 tile、纵深 d、是否平面层剖开块）。
+        // 像素画布只覆盖可见格区域；视口比 tile 网格大/小的边距像素保持 clear 的黑色。
+        let cw = cols * tile;
+        let ch = rows * tile;
+        let mut layer_tile: Vec<u16> = vec![0; cols * rows];
+        let mut layer_depth: Vec<i32> = vec![-1; cols * rows]; // -1 = 该列无命中
+        let mut hits: Vec<Option<core_slice::Sample>> = Vec::with_capacity(cols * rows);
+        for sy in 0..rows {
+            for sx in 0..cols {
+                let [u, v] = camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
+                let s = camera.sample(world, u, v);
+                let idx = sy * cols + sx;
+                if let Some(s) = s {
+                    layer_tile[idx] = s.tile;
+                    layer_depth[idx] = s.depth;
+                }
+                hits.push(s);
+            }
+        }
+
+        // 第 2 步：按纵深做对数雾化。平面层（d=0）命中块被剖开：内部纯黑。
+        // 雾化后的颜色先写入 `fogged`（只含 d>0 的像素；其余保持 0）。
+        let mut fogged: Vec<f32> = vec![0.0; cw * ch * 3];
+        let mut blurred_mask: Vec<bool> = vec![false; cols * rows];
+        for sy in 0..rows {
+            for sx in 0..cols {
+                let idx = sy * cols + sx;
+                let Some(s) = hits[idx] else { continue };
+                if s.depth <= 0 {
+                    continue; // 平面层：剖开，内部纯黑
+                }
+                blurred_mask[idx] = true;
+                let alpha = fog_alpha(s.depth);
+                let t = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
+                let px = (t % ATLAS_COLS) as usize * TILE_PX as usize;
+                let py = (t / ATLAS_COLS) as usize * TILE_PX as usize;
+                for dy in 0..tile {
+                    for dx in 0..tile {
+                        let ai = (py + dy * TILE_PX as usize / tile) * stride
+                            + (px + dx * TILE_PX as usize / tile) * 4;
+                        let ox = sx * tile + dx;
+                        let oy = sy * tile + dy;
+                        let o = (oy * cw + ox) * 3;
+                        for c in 0..3 {
+                            let base = atlas[ai + c] as f32;
+                            let fog_c = FOG_NEAR[c] + (FOG_FAR[c] - FOG_NEAR[c]) * alpha;
+                            fogged[o + c] = base + (fog_c - base) * alpha;
                         }
-                        let ai = (py + dy * TILE_PX as usize / tile_px as usize) * stride
-                            + (px + dx * TILE_PX as usize / tile_px as usize) * 4;
-                        let o = (oy * self.width as usize + ox) * 3;
-                        self.rgb[o] = (atlas[ai] as f32 * shade) as u8;
-                        self.rgb[o + 1] = (atlas[ai + 1] as f32 * shade) as u8;
-                        self.rgb[o + 2] = (atlas[ai + 2] as f32 * shade) as u8;
                     }
                 }
             }
         }
-        // 玩家碰撞体积：与 game::Game 的占格碰撞同源——占足底所在列 (floor(px), floor(pz))，
-        // 高度 [py, py + PLAYER_HEIGHT]。在屏幕上绘制的是这个碰撞体的正交投影（不是整格标记）：
+
+        // 第 3 步：只对雾化地形做高斯模糊。σ 随该格纵深 d 增大（按像素权重），
+        // 可分离两遍：先水平、后垂直。邻域采样源是第 2 步的 `fogged`（剖开格/无命中格为黑 0）。
+        // 只处理存在 d>0 命中的屏幕格；剖开格（d=0）与玩家/选中框不参与。
+        let sigma_max = FOG_SIGMA_MAX * ((tile as f32) / (TILE_PX as f32)); // 随缩放加粗 σ
+        let any_blur = blurred_mask.iter().any(|&b| b);
+        if any_blur {
+            let mut tmp: Vec<f32> = vec![0.0; cw * ch * 3];
+            // 水平遍：每个屏幕格按其纵深 d 对应的 σ 生成归一化 kernel，邻域可跨格取 `fogged`。
+            for sy in 0..rows {
+                for sx in 0..cols {
+                    let idx = sy * cols + sx;
+                    let Some(s) = hits[idx] else { continue };
+                    if s.depth <= 0 {
+                        continue;
+                    }
+                    let alpha = fog_alpha(s.depth);
+                    let sigma = (sigma_max * alpha).max(0.0);
+                    if sigma <= 0.0 {
+                        for dy in 0..tile {
+                            let oy = sy * tile + dy;
+                            for dx in 0..tile {
+                                let ox = sx * tile + dx;
+                                let o = (oy * cw + ox) * 3;
+                                tmp[o..o + 3].copy_from_slice(&fogged[o..o + 3]);
+                            }
+                        }
+                        continue;
+                    }
+                    let rr = (3.0 * sigma).ceil() as i32;
+                    let mut kern: Vec<f32> = Vec::with_capacity((2 * rr + 1) as usize);
+                    let mut ks = 0.0f32;
+                    for k in -rr..=rr {
+                        let v = (-(k * k) as f32 / (2.0 * sigma * sigma)).exp();
+                        kern.push(v);
+                        ks += v;
+                    }
+                    for v in kern.iter_mut() {
+                        *v /= ks;
+                    }
+                    for dy in 0..tile {
+                        let oy = sy * tile + dy;
+                        for dx in 0..tile {
+                            let ox = sx * tile + dx;
+                            let mut acc = [0.0f32; 3];
+                            for (ki, &kv) in kern.iter().enumerate() {
+                                let k = ki as i32 - rr;
+                                let nx = (ox as i32 + k).clamp(0, cw as i32 - 1) as usize;
+                                let no = (oy * cw + nx) * 3;
+                                for c in 0..3 {
+                                    acc[c] += fogged[no + c] * kv;
+                                }
+                            }
+                            let o = (oy * cw + ox) * 3;
+                            tmp[o..o + 3].copy_from_slice(&acc);
+                        }
+                    }
+                }
+            }
+            // 垂直遍：对 `tmp` 做同样处理，写回 `fogged` 后统一落盘。
+            for sy in 0..rows {
+                for sx in 0..cols {
+                    let idx = sy * cols + sx;
+                    let Some(s) = hits[idx] else { continue };
+                    if s.depth <= 0 {
+                        continue;
+                    }
+                    let alpha = fog_alpha(s.depth);
+                    let sigma = (sigma_max * alpha).max(0.0);
+                    if sigma <= 0.0 {
+                        continue;
+                    }
+                    let rr = (3.0 * sigma).ceil() as i32;
+                    let mut kern: Vec<f32> = Vec::with_capacity((2 * rr + 1) as usize);
+                    let mut ks = 0.0f32;
+                    for k in -rr..=rr {
+                        let v = (-(k * k) as f32 / (2.0 * sigma * sigma)).exp();
+                        kern.push(v);
+                        ks += v;
+                    }
+                    for v in kern.iter_mut() {
+                        *v /= ks;
+                    }
+                    for dy in 0..tile {
+                        let oy = sy * tile + dy;
+                        for dx in 0..tile {
+                            let ox = sx * tile + dx;
+                            let mut acc = [0.0f32; 3];
+                            for (ki, &kv) in kern.iter().enumerate() {
+                                let k = ki as i32 - rr;
+                                let ny = (oy as i32 + k).clamp(0, ch as i32 - 1) as usize;
+                                let no = (ny * cw + ox) * 3;
+                                for c in 0..3 {
+                                    acc[c] += tmp[no + c] * kv;
+                                }
+                            }
+                            let o = (oy * cw + ox) * 3;
+                            fogged[o..o + 3].copy_from_slice(&acc);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 第 4 步：把雾化+模糊后的地形写入 RGB 缓冲（只写有 d>0 命中的屏幕格；剖开格与无命中格保持黑色）。
+        for sy in 0..rows {
+            for sx in 0..cols {
+                let idx = sy * cols + sx;
+                if !blurred_mask[idx] {
+                    continue;
+                }
+                for dy in 0..tile {
+                    let oy = sy * tile + dy;
+                    if oy >= h {
+                        continue;
+                    }
+                    for dx in 0..tile {
+                        let ox = sx * tile + dx;
+                        if ox >= w {
+                            continue;
+                        }
+                        let o = (oy * cw + ox) * 3;
+                        let d = (oy * w + ox) * 3;
+                        self.rgb[d] = fogged[o].round().clamp(0.0, 255.0) as u8;
+                        self.rgb[d + 1] = fogged[o + 1].round().clamp(0.0, 255.0) as u8;
+                        self.rgb[d + 2] = fogged[o + 2].round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        // 第 5 步：平面层（d=0）剖开块的暴露面线框。
+        // 内部已经是黑色（clear/未写）。某边暴露 = 平面内该方向邻居不是剖开块
+        // （空气/水/梯子/树苗/越界，或该列无命中）。线色 = 该方块图集 tile 平均色 × 1.45。
+        let line_w = cutout_line_width(tile_px);
+        let is_cutout = |u: i32, v: i32| -> bool {
+            let [mu, mv] = camera.screen_cell_to_plane(u, v, half_w, half_h);
+            // 屏幕格 (u,v) 处的采样是否为 depth==0 的平面层剖开块。
+            matches!(camera.sample(world, mu, mv), Some(s) if s.depth == 0)
+        };
+        for sy in 0..rows {
+            for sx in 0..cols {
+                let idx = sy * cols + sx;
+                if layer_depth[idx] != 0 {
+                    continue;
+                }
+                let tile_id = layer_tile[idx] as u32 % (ATLAS_COLS * ATLAS_ROWS);
+                let px = (tile_id % ATLAS_COLS) as usize * TILE_PX as usize;
+                let py = (tile_id / ATLAS_COLS) as usize * TILE_PX as usize;
+                let mut sum = [0u32; 3];
+                for ty in 0..TILE_PX as usize {
+                    for tx in 0..TILE_PX as usize {
+                        let ai = ((py + ty) * stride) + (px + tx) * 4;
+                        for c in 0..3 {
+                            sum[c] += atlas[ai + c] as u32;
+                        }
+                    }
+                }
+                let n = (TILE_PX * TILE_PX) as f32;
+                let line_color: [u8; 3] = [
+                    ((sum[0] as f32 / n) * CUTOUT_LINE_GAIN).round().clamp(0.0, 255.0) as u8,
+                    ((sum[1] as f32 / n) * CUTOUT_LINE_GAIN).round().clamp(0.0, 255.0) as u8,
+                    ((sum[2] as f32 / n) * CUTOUT_LINE_GAIN).round().clamp(0.0, 255.0) as u8,
+                ];
+                let left_open = !is_cutout(sx as i32 - 1, sy as i32);
+                let right_open = !is_cutout(sx as i32 + 1, sy as i32);
+                let top_open = !is_cutout(sx as i32, sy as i32 - 1);
+                let bottom_open = !is_cutout(sx as i32, sy as i32 + 1);
+                let x0 = sx * tile;
+                let y0 = sy * tile;
+                let put = |fb: &mut FrameBuffer, x: usize, y: usize| {
+                    if x < w && y < h {
+                        let o = (y * w + x) * 3;
+                        fb.rgb[o..o + 3].copy_from_slice(&line_color);
+                    }
+                };
+                if left_open {
+                    for k in 0..line_w {
+                        for yy in 0..tile {
+                            put(self, x0 + k, y0 + yy);
+                        }
+                    }
+                }
+                if right_open {
+                    for k in 0..line_w {
+                        for yy in 0..tile {
+                            put(self, x0 + tile - 1 - k, y0 + yy);
+                        }
+                    }
+                }
+                if top_open {
+                    for k in 0..line_w {
+                        for xx in 0..tile {
+                            put(self, x0 + xx, y0 + k);
+                        }
+                    }
+                }
+                if bottom_open {
+                    for k in 0..line_w {
+                        for xx in 0..tile {
+                            put(self, x0 + xx, y0 + tile - 1 - k);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 第 6 步：玩家碰撞体积。与 game::Game 的占格碰撞同源——占足底所在列 (floor(px), floor(pz))，
+        // 高度 [py, py + PLAYER_HEIGHT]。绘制的是该碰撞体的正交投影：
         // * 水平俯视：该列中心、边长 PLAYER_WIDTH=0.6 的方块（0.6×0.6 格）；
         // * 垂直侧视：宽 0.6 格、高 1.7 格的竖矩形（脚底到头顶）。
-        // 未被地形遮挡 → 亮黄色实心；被更近的方块挡住 → 只画橙色描边。
+        // 玩家永远在最前层：恒为亮黄色实心，不再画遮挡态（橙色描边已移除）。
         if let Some(p) = player {
             let half = PLAYER_WIDTH * 0.5;
             let tile = tile_px as f32;
@@ -425,30 +713,9 @@ impl FrameBuffer {
                     v_to_px(v_bot),
                 ),
             };
-            let foot_y = py.floor() as i32;
-            let head_y = (py + PLAYER_HEIGHT - PLAYER_HEIGHT_EPS).floor() as i32;
-            let occluded = match camera.mode {
-                core_slice::SliceMode::Horizontal => {
-                    // 玩家列上方（更靠近天空相机）存在可见块。
-                    match camera.visible_block_in_column(world, cx, cz) {
-                        Some((hit_y, _)) => hit_y > foot_y,
-                        None => false,
-                    }
-                }
-                core_slice::SliceMode::Vertical => {
-                    // 脚格或头格的射线第一命中在玩家这一格深度之前（更靠近相机）。
-                    (foot_y..=head_y).any(|wy| {
-                        camera
-                            .world_to_plane(cx, wy, cz)
-                            .and_then(|[mu, mv]| camera.sample(world, mu, mv))
-                            .is_some_and(|s| s.depth < camera.ray_depth([cx, wy, cz]))
-                    })
-                }
-            };
-            let color = if occluded { [255, 120, 60] } else { [255, 220, 80] };
+            let color = [255, 220, 80];
             let (ix0, iy0) = (x0.round() as i32, y0.round() as i32);
             let (ix1, iy1) = (x1.round() as i32, y1.round() as i32);
-            let edge_w = (tile_px / 4).max(1) as i32;
             for oy in iy0..iy1 {
                 if oy < 0 || oy >= self.height as i32 {
                     continue;
@@ -456,15 +723,6 @@ impl FrameBuffer {
                 for ox in ix0..ix1 {
                     if ox < 0 || ox >= self.width as i32 {
                         continue;
-                    }
-                    if occluded {
-                        let edge = ox - ix0 < edge_w
-                            || ix1 - ox <= edge_w
-                            || oy - iy0 < edge_w
-                            || iy1 - oy <= edge_w;
-                        if !edge {
-                            continue;
-                        }
                     }
                     let o = (oy as usize * self.width as usize + ox as usize) * 3;
                     self.rgb[o..o + 3].copy_from_slice(&color);
@@ -475,15 +733,39 @@ impl FrameBuffer {
 
     /// 在屏幕格 (sx,sy) 画一圈高亮边框，用于鼠标拾取反馈。
     pub fn draw_outline(&mut self, sx: i32, sy: i32, color: [u8; 3]) {
+        self.draw_outline_hatched(sx, sy, color, false);
+    }
+
+    /// 在屏幕格 (sx,sy) 画选中框；`hatched = true` 时边框内叠加 45° 斜线填充，
+    /// 表示不可操作（超距 / 被实体方块阻挡 / 无投影命中）。斜线与红框同色，不参与地形模糊。
+    pub fn draw_outline_hatched(&mut self, sx: i32, sy: i32, color: [u8; 3], hatched: bool) {
         let tile_px = self.tile_px;
         let x0 = sx as usize * tile_px as usize;
         let y0 = sy as usize * tile_px as usize;
+        let edge = tile_px as usize - 1;
+        let spacing = hatch_spacing(tile_px);
+        let width = hatch_width(tile_px);
         for k in 0..tile_px as usize {
             for &(ox, oy) in &[(k, 0), (k, tile_px as usize - 1), (0, k), (tile_px as usize - 1, k)] {
                 let (x, y) = (x0 + ox, y0 + oy);
                 if x < self.width as usize && y < self.height as usize {
                     let o = (y * self.width as usize + x) * 3;
                     self.rgb[o..o + 3].copy_from_slice(&color);
+                }
+            }
+        }
+        if hatched {
+            // 45° 斜线：(dx + dy) % spacing < width，只画边框内部。
+            for dy in 1..edge {
+                for dx in 1..edge {
+                    if (dx + dy) % spacing >= width {
+                        continue;
+                    }
+                    let (x, y) = (x0 + dx, y0 + dy);
+                    if x < self.width as usize && y < self.height as usize {
+                        let o = (y * self.width as usize + x) * 3;
+                        self.rgb[o..o + 3].copy_from_slice(&color);
+                    }
                 }
             }
         }
@@ -689,8 +971,78 @@ mod tests {
         [fb.rgb[o], fb.rgb[o + 1], fb.rgb[o + 2]]
     }
 
+    /// 与 `FrameBuffer::draw_slice_with_marker` 第 5 步同源的剖开面线色。
+    fn expected_line_color(atlas: &[u8], tile: u16) -> [u8; 3] {
+        let t = tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
+        let px = (t % ATLAS_COLS) as usize * TILE_PX as usize;
+        let py = (t / ATLAS_COLS) as usize * TILE_PX as usize;
+        let stride = (ATLAS_SIZE * 4) as usize;
+        let mut sum = [0u32; 3];
+        for ty in 0..TILE_PX as usize {
+            for tx in 0..TILE_PX as usize {
+                let ai = (py + ty) * stride + (px + tx) * 4;
+                for c in 0..3 {
+                    sum[c] += atlas[ai + c] as u32;
+                }
+            }
+        }
+        let n = (TILE_PX * TILE_PX) as f32;
+        [
+            ((sum[0] as f32 / n) * CUTOUT_LINE_GAIN).round().clamp(0.0, 255.0) as u8,
+            ((sum[1] as f32 / n) * CUTOUT_LINE_GAIN).round().clamp(0.0, 255.0) as u8,
+            ((sum[2] as f32 / n) * CUTOUT_LINE_GAIN).round().clamp(0.0, 255.0) as u8,
+        ]
+    }
+
+    /// 与第 2 步同源的雾化像素（不含高斯模糊；测试取大片均匀区域中心，边界影响可忽略）。
+    fn fogged_pixel(base: [u8; 3], depth: i32) -> [u8; 3] {
+        let a = fog_alpha(depth);
+        let fog_c = [
+            FOG_NEAR[0] + (FOG_FAR[0] - FOG_NEAR[0]) * a,
+            FOG_NEAR[1] + (FOG_FAR[1] - FOG_NEAR[1]) * a,
+            FOG_NEAR[2] + (FOG_FAR[2] - FOG_NEAR[2]) * a,
+        ];
+        [
+            (base[0] as f32 + (fog_c[0] - base[0] as f32) * a).round().clamp(0.0, 255.0) as u8,
+            (base[1] as f32 + (fog_c[1] - base[1] as f32) * a).round().clamp(0.0, 255.0) as u8,
+            (base[2] as f32 + (fog_c[2] - base[2] as f32) * a).round().clamp(0.0, 255.0) as u8,
+        ]
+    }
+
+    fn assert_near(actual: [u8; 3], expected: [u8; 3], tol: i32, ctx: &str) {
+        for c in 0..3 {
+            assert!(
+                (actual[c] as i32 - expected[c] as i32).abs() <= tol,
+                "{ctx}: channel {c} actual {} expected {} ±{tol}",
+                actual[c],
+                expected[c]
+            );
+        }
+    }
+
     #[test]
-    fn draw_horizontal_is_true_top_down_regardless_of_player_height() {
+    fn fog_curve_is_logarithmic_and_sigma_scales_with_depth() {
+        assert_eq!(fog_alpha(0), 0.0);
+        assert!((fog_alpha(1) - 2.0_f32.ln() / 25.0_f32.ln()).abs() < 1e-6);
+        assert!((fog_alpha(12) - 13.0_f32.ln() / 25.0_f32.ln()).abs() < 1e-6);
+        assert_eq!(fog_alpha(24), 1.0);
+        assert_eq!(fog_alpha(100), 1.0);
+        assert_eq!(fog_sigma(0), 0.0);
+        assert!((fog_sigma(24) - FOG_SIGMA_MAX).abs() < 1e-6);
+        let mut prev = 0.0;
+        for d in 1..=24 {
+            let a = fog_alpha(d);
+            assert!(a > prev);
+            prev = a;
+        }
+        assert_eq!(cutout_line_width(16), 2);
+        assert_eq!(cutout_line_width(32), 4);
+        assert_eq!(hatch_spacing(16), 5);
+        assert_eq!(hatch_width(16), 1);
+    }
+
+    #[test]
+    fn draw_horizontal_starts_at_head_layer_with_fog_and_cutout() {
         use core_slice::{Facing, SliceCamera, SliceMode};
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
@@ -700,55 +1052,56 @@ mod tests {
                 world.set_block(x, 3, z, BlockId::Stone);
             }
         }
-        // 远处高柱：只有从天空俯视才会看到柱顶树叶，而不是玩家层或地面
+        // 远处高柱：顶部树叶在 y=21（玩家头顶层之上，不显示）；y=11 正好在平面层。
         for y in 4..=20 {
             world.set_block(3, y, 0, BlockId::Wood);
         }
         world.set_block(3, 21, 0, BlockId::Leaves);
-        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 1, 0]); // 玩家埋在地下
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 10, 0]); // y_plane = 11
         let mut fb = FrameBuffer::new(256, 192); // half_w=8, half_h=6 @ 16px
         fb.draw_slice(&world, &cam, 8, 6, &atlas);
-        // 柱顶格 (u=3, v=0) -> 屏幕 (11, 6)，显示顶面树叶、全亮（无剖面/洞穴压暗）
-        let cell = cam.plane_to_screen_cell(3, 0, 8, 6);
-        assert_eq!(cell, [11, 6]);
-        for (dx, dy) in [(0, 0), (8, 8), (15, 15)] {
-            assert_eq!(
-                fb_px(&fb, 11 * 16 + dx, 6 * 16 + dy),
-                atlas_px(&atlas, BlockId::Leaves.atlas_tile(true), dx, dy),
-                "pillar top at ({dx},{dy})"
-            );
-        }
-        // 地面格 (u=-4, v=0) -> 屏幕 (4, 6)：即使玩家在地下也显示顶面石头且不压暗
-        for (dx, dy) in [(0, 0), (7, 9), (15, 15)] {
-            assert_eq!(
-                fb_px(&fb, 4 * 16 + dx, 6 * 16 + dy),
-                atlas_px(&atlas, BlockId::Stone.atlas_tile(true), dx, dy),
-                "ground top at ({dx},{dy})"
-            );
-        }
-        // 玩家抬到高空：画面逐像素不变
+        // 柱格 (3,0) -> 屏幕 (11,6)，depth=0 剖开：内部纯黑，四边暴露面提亮线框
+        assert_eq!(cam.plane_to_screen_cell(3, 0, 8, 6), [11, 6]);
+        let wood_line = expected_line_color(&atlas, BlockId::Wood.atlas_tile(true));
+        assert_eq!(fb_px(&fb, 11 * 16 + 8, 6 * 16 + 8), [0, 0, 0], "cutout interior is black");
+        assert_eq!(fb_px(&fb, 11 * 16, 6 * 16 + 8), wood_line, "left exposed edge");
+        assert_eq!(fb_px(&fb, 11 * 16 + 8, 6 * 16), wood_line, "top exposed edge");
+        assert_ne!(
+            fb_px(&fb, 11 * 16 + 8, 6 * 16 + 8),
+            atlas_px(&atlas, BlockId::Leaves.atlas_tile(true), 8, 8),
+            "leaves above head layer must be invisible"
+        );
+        // 地面格 (-4,0) -> 屏幕 (4,6)，命中 y=3，depth=8：向浅灰白雾化
+        let gcell = cam.plane_to_screen_cell(-4, 0, 8, 6);
+        assert_eq!(gcell, [4, 6]);
+        let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8);
+        assert_near(
+            fb_px(&fb, gcell[0] as usize * 16 + 8, gcell[1] as usize * 16 + 8),
+            fogged_pixel(stone, 8),
+            3,
+            "fogged ground at depth 8",
+        );
+        // 朝向不影响俯视画面（仅 cave_mode 提示）
         let before = fb.rgb.clone();
-        cam.player = [0, 40, 0];
-        cam.sync_to_player();
-        cam.update_cave_mode(&world);
         for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
             cam.facing = facing;
             cam.sync_to_player();
             fb.draw_slice(&world, &cam, 8, 6, &atlas);
-            assert_eq!(fb.rgb, before, "top-down picture must not depend on player y/facing ({facing:?})");
+            assert_eq!(fb.rgb, before, "top-down picture must not depend on facing ({facing:?})");
         }
     }
 
     #[test]
-    fn draw_vertical_shows_nearest_hit_full_brightness() {
+    fn draw_vertical_starts_at_player_depth_with_fog_and_cutout() {
         use core_slice::{SliceCamera, SliceMode};
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
-        // 朝南（相机在 +Z）：近处 z=3 的木板墙（x∈[-3,3]）挡住 z=-3 更宽的石墙（x∈[-5,5]）
+        // 朝南（相机在 +Z），玩家 z=0 → 平面层 z=0，向 -Z 扫视。
+        // z=0 的木板墙在平面层（depth=0，被剖开）；z=-3 的石墙 depth=3（雾化）。
         for x in -3..=3 {
             for y in 4..=9 {
-                world.set_block(x, y, 3, BlockId::Plank);
+                world.set_block(x, y, 0, BlockId::Plank);
             }
         }
         for x in -5..=5 {
@@ -759,30 +1112,34 @@ mod tests {
         let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
         let mut fb = FrameBuffer::new(256, 192);
         fb.draw_slice(&world, &cam, 8, 6, &atlas);
-        // 世界格 (0,6,3) -> 平面 [0,-6] -> 屏幕 (8, 8)：第一命中是近墙木板，侧面图集，全亮
-        let cell = cam.world_to_plane(0, 6, 3).unwrap();
-        assert_eq!(cam.plane_to_screen_cell(cell[0], cell[1], 8, 6), [8, 8]);
-        for (dx, dy) in [(0, 0), (8, 8), (15, 15)] {
-            assert_eq!(
-                fb_px(&fb, 8 * 16 + dx, 8 * 16 + dy),
-                atlas_px(&atlas, BlockId::Plank.atlas_tile(false), dx, dy),
-                "near wall at ({dx},{dy}) must be full-brightness side tile"
-            );
-        }
-        // 近墙的列范围之外 (x=5, y=6)：射线穿过空气，命中远处 z=-3 的石墙
+        // 墙内部格 (0,6,0) -> 屏幕 (8,8)：四邻都是剖开块，整格全黑
+        assert_eq!(cam.plane_to_screen_cell(0, -6, 8, 6), [8, 8]);
+        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 + 8), [0, 0, 0], "interior cutout is black");
+        // 右边缘格 (3,6,0) -> 屏幕 (11,8)：右侧邻接非剖开列 → 右边暴露、画提亮线
+        assert_eq!(cam.plane_to_screen_cell(3, -6, 8, 6), [11, 8]);
+        let plank_line = expected_line_color(&atlas, BlockId::Plank.atlas_tile(false));
+        assert_eq!(fb_px(&fb, 11 * 16 + 8, 8 * 16 + 8), [0, 0, 0]);
+        assert_eq!(fb_px(&fb, 11 * 16 + 15, 8 * 16 + 8), plank_line, "right exposed edge");
+        // 近墙之外 (x=5, y=6)：射线向 -Z 命中 z=-3 石墙，depth=3 → 雾化
         let [u, v] = cam.world_to_plane(5, 6, -3).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
-        assert_eq!(fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8), atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8));
-        // 两道墙都没有覆盖的列 (x=7, y=6)：射线无命中 → 保持背景色
+        assert_eq!(cell, [13, 8]);
+        let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8);
+        assert_near(
+            fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
+            fogged_pixel(stone, 3),
+            3,
+            "fogged stone at depth 3",
+        );
+        // 完全没有命中的列 (x=7, y=6)：保持黑色
         let [u, v] = cam.world_to_plane(7, 6, -3).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
         assert_eq!(fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8), [0, 0, 0]);
-        // 完全没有命中：保持背景色
         assert_eq!(fb_px(&fb, 1, 1), [0, 0, 0]);
     }
 
     #[test]
-    fn draw_marker_yellow_when_visible_orange_outline_when_occluded() {
+    fn draw_marker_is_always_yellow_solid_without_occluded_state() {
         use core_slice::{SliceCamera, SliceMode};
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
@@ -792,43 +1149,63 @@ mod tests {
                 world.set_block(x, 3, z, BlockId::Stone);
             }
         }
-        // 水平：玩家脚下地面之上 → 未被遮挡，黄色实心标记
-        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
+        // 水平：玩家无论头顶层是否命中，碰撞体都是亮黄实心 0.6×0.6 格
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]); // y_plane=7
         let mut fb = FrameBuffer::new(256, 192);
         fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
         let c = cam.plane_to_screen_cell(0, 0, 8, 6);
         assert_eq!(fb_px(&fb, c[0] as usize * 16 + 8, c[1] as usize * 16 + 8), [255, 220, 80]);
-        // 玩家钻到石头下面（y=1 < 命中 y=3）→ 被遮挡，只画橙色描边，中间保留地形像素
+        // 玩家在地面之下（y=1，y_plane=2，地面 y=3 在头顶层之上）仍画黄色实心，无橙色描边
         cam.player = [0, 1, 0];
         cam.sync_to_player();
         fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 1.0, 0.5]), None);
-        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 8, c[1] as usize * 16 + 8), atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8));
-        // 0.6 格宽的碰撞体投影：格中心 ±4.8px，即 131..141；描边宽 4px
-        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 4, c[1] as usize * 16 + 4), [255, 120, 60]);
+        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 8, c[1] as usize * 16 + 8), [255, 220, 80]);
+        // 0.6 格宽：中心 ±4.8px → 格内 x=3..12 为碰撞体，x=2 在外侧，不应是黄色
+        assert_ne!(fb_px(&fb, c[0] as usize * 16 + 2, c[1] as usize * 16 + 8), [255, 220, 80]);
 
-        // 垂直：玩家 (0,6,0)，朝南；z=3 的墙挡在相机与玩家之间 → 橙色描边
+        // 垂直：玩家 (0,6,0) 朝南，z=0 的墙在平面层被剖开；玩家仍恒为黄色实心竖矩形
         let mut vworld = VoxelWorld::new();
         for x in -3..=3 {
             for y in 4..=9 {
-                vworld.set_block(x, y, 3, BlockId::Plank);
-                vworld.set_block(x, y, -3, BlockId::Stone);
+                vworld.set_block(x, y, 0, BlockId::Plank);
             }
         }
         let vcam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
         let cell = vcam.plane_to_screen_cell(0, -6, 8, 6);
         assert_eq!(cell, [8, 8]);
         fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
-        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 + 8), atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 8, 8));
-        // 侧视碰撞体：宽 0.6 格（131..141px）、高 1.7 格（y 101..128px），描边 4px
-        assert_eq!(fb_px(&fb, 8 * 16 + 4, 8 * 16 - 24), [255, 120, 60], "hidden player gets orange outline");
-        // 移走近墙：玩家所在格的第一命中变为身后的石块（在玩家深度之后）→ 玩家可见，黄色实心
-        for x in -3..=3 {
-            for y in 4..=9 {
-                vworld.set_block(x, y, 3, BlockId::Air);
+        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 - 20), [255, 220, 80]);
+        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 - 8), [255, 220, 80], "player body extends up to head");
+        // 竖矩形宽度 0.6 格（格内 x=3..12）：x=8*16+2 在碰撞体外
+        assert_ne!(fb_px(&fb, 8 * 16 + 2, 8 * 16 - 20), [255, 220, 80]);
+    }
+
+    #[test]
+    fn draw_outline_hatched_paints_45_degree_lines_only_when_requested() {
+        let red = HATCH_COLOR;
+        let mut plain = FrameBuffer::new(64, 32);
+        plain.draw_outline(2, 1, red);
+        let mut hatched = FrameBuffer::new(64, 32);
+        hatched.draw_outline_hatched(2, 1, red, true);
+        let spacing = hatch_spacing(16);
+        let width = hatch_width(16);
+        let mut hatch_px = 0;
+        for dy in 1..15 {
+            for dx in 1..15 {
+                let p = fb_px(&hatched, 32 + dx, 16 + dy);
+                let q = fb_px(&plain, 32 + dx, 16 + dy);
+                if (dx + dy) % spacing < width {
+                    assert_eq!(p, red, "hatch at ({dx},{dy})");
+                    assert_eq!(q, [0, 0, 0], "plain outline has no hatch at ({dx},{dy})");
+                    hatch_px += 1;
+                } else {
+                    assert_eq!(p, [0, 0, 0], "no hatch at ({dx},{dy})");
+                }
             }
         }
-        fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
-        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 - 20), [255, 220, 80]);
+        assert!(hatch_px > 0);
+        assert_eq!(fb_px(&hatched, 32, 16), red, "border top-left");
+        assert_eq!(fb_px(&hatched, 47, 31), red, "border bottom-right");
     }
 
     #[test]

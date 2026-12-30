@@ -16,11 +16,11 @@
 |---|---|
 | 世界数据 | 16×16×16 区块、`VoxelWorld`、确定性整数噪声地形（高度图 / 生物群系 / 洞穴 / 矿脉 / 树木与浆果丛） |
 | 流式加载 | `Streamer` 按玩家水平半径 2 加载/卸载区块；已修改区块保留待存档 |
-| 投影视图 | `core_slice::SliceCamera`：水平面自上而下扫描可见顶层方块；垂面从相机一侧向世界内扫描首个可见方块，按朝向（北/南/东/西）选择投影轴 |
+| 投影视图 | `core_slice::SliceCamera`：水平面从玩家头所在层 `y_plane = player[1] + 1` 向下（至 y=0）扫描首个实体块；垂面从玩家深度层向世界内最多 64 层扫描首个实体块，按朝向（北/南/东/西）选择投影轴；离玩家平面越远越雾化、越模糊 |
 | 玩家物理 | 碰撞体宽 `0.6`、高 `1.7`，单列占格（只与足底所在列 `(floor(x), floor(z))` 交互，不再被相邻列「吸住」）、60Hz 固定步长、重力 `-Y`、自动跨 1 格台阶、梯子攀爬、移除脚下支撑当 tick 立即下落、落地吸附 |
-| 挖放与交互 | 鼠标左键挖掘 / 右键放置，`F` / `G` 对鼠标指向格操作；操作中心 `pos + [0, 1.5, 0]`，到方块 AABB 最近点距离 ≤ 3.0 格；超距或非法操作被拒绝并记录 `ActionRejectReason` |
-| 选中框 | 鼠标指向的可见方块：在 3 格操作半径内画绿色边框 `[90,230,120]`，超出画红色边框 `[240,70,70]`；由 `Game::selection_color(target)` 与 `in_reach` 同源计算 |
-| 玩家体积显示 | 渲染层把碰撞体按正交投影画在玩家位置：俯视是列中心 `0.6×0.6` 格的小方块，侧视是宽 `0.6`、高 `1.7` 格的竖矩形；未被地形遮挡为亮黄实心，被更近方块挡住只画橙色描边 |
+| 挖放与交互 | 鼠标左键挖掘 / 右键放置，`F` / `G` 对鼠标指向格操作；操作中心 `pos + [0, 1.5, 0]`，到方块 AABB 最近点距离 ≤ 3.0 格；超距、无命中或平面内有实体阻挡时全部拒绝并记录 `ActionRejectReason`（`OutOfReach` / `Blocked`） |
+| 选中框 | 鼠标指向的可见方块：`Game::operable` 判定可操作画绿色边框 `[90,230,120]`；阻挡、超距或无命中画红色边框 `[240,70,70]` 并在框内叠 45° 斜线填充；与挖放按键同源 |
+| 玩家体积显示 | 渲染层把碰撞体按正交投影画在玩家位置：俯视是列中心 `0.6×0.6` 格的小方块，侧视是宽 `0.6`、高 `1.7` 格的竖矩形；恒为亮黄实心 `[255,220,80]`，不再画遮挡态 |
 | 掉落物 | 挖掉的方块变成掉落物（受重力、碰撞、地面静止），玩家 2 格内自动拾取进背包，满则留地；随存档持久化 |
 | 背包 | 快捷栏 9 格 + 背包 27 格，单格堆叠上限 999；`I` / `Esc` 打开面板，左键拾取/放置/交换，右键拆半或放 1 个 |
 | 缩放 | `+` / `-` / 小键盘加减小键盘 / 滚轮缩放，`F10` 重置；`tile_px` 范围 8–48，以鼠标所在格为锚点，窗口标题实时显示倍率 |
@@ -71,15 +71,15 @@ cargo test --workspace
 | `Tab` | 切换水平面 / 垂面模式 |
 | `R` | 垂面模式下旋转朝向（北 → 东 → 南 → 西） |
 | 鼠标左键 / `F` | 挖掘鼠标指向的可见方块 |
-| 鼠标右键 / `G` | 在鼠标指向的格放置当前选中的方块（即高亮格本身；目标被占用或与玩家重叠则拒绝） |
+| 鼠标右键 / `G` | 在鼠标指向命中块朝相机一侧的邻格放置当前选中的方块（新方块落在高亮格；命中块在平面层本身、目标被占用或与玩家重叠则拒绝） |
 | `Q` / `E` | 切换快捷栏选中格 |
 | `I` / `Esc` | 打开/关闭背包面板（打开时屏蔽挖放） |
 | `+` `=` / `-` `_` / 小键盘 `+` `-` / 滚轮 | 缩放（以鼠标所在格为锚点） |
 | `F10` | 重置缩放 |
 | `F5` / `F9` | 存档 / 读档（`world.sav`） |
-| `[` `]` / `PageUp` `PageDown` | 已移除：投影不再有剖面层/深度偏移，俯视始终从天空向下扫描，垂面始终从相机侧向内扫描 |
+| `[` `]` / `PageUp` `PageDown` | 已移除：投影不再有剖面层/深度偏移，俯视始终从玩家头层向下扫描，垂面始终从玩家深度层向内扫描 |
 
-> 选中框颜色 = 当前指向方块是否在 3 格操作半径内（绿色 = 可操作，红色 = 超距）。
+> 选中框颜色 = `Game::operable`（3 格半径内 + 投影平面内玩家格到目标格 Bresenham 直线无实体阻挡）：绿色 = 可操作，红色 + 斜线 = 不可操作。
 
 ---
 
@@ -91,7 +91,8 @@ voxel-slice-game/
 ├── .cargo/config.toml             # 本机 GNU 链接器路径 + 别名（跨平台见上）
 ├── docs/
 │   ├── 00-实现路线.md              # 机制、坐标与投影、里程碑、踩坑
-│   └── 01-全平台极致性能架构.md      # 跨平台矩阵、性能硬规则、长期架构
+│   ├── 01-全平台极致性能架构.md      # 跨平台矩阵、性能硬规则、长期架构
+│   └── decisions-render-fog.md      # 玩家平面投影、雾化、剖开面、阻挡决策记录
 └── crates/
     ├── core_world/                # BlockId、Chunk、VoxelWorld（纯逻辑，零依赖）
     ├── core_slice/                # SliceCamera、投影/反投影、俯视扫描（纯逻辑）
@@ -107,9 +108,9 @@ voxel-slice-game/
 ### 各 crate 要点
 
 - **core_world**：`BlockId`（Air/Dirt/Grass/Stone/Wood/Plank/Cobble/Sand/Water/矿/基岩/梯子/树苗/树叶/浆果丛）、`Chunk`（16³ 稠密数组，`local_index = y*256 + z*16 + x`，含 `modified` 标记）、`VoxelWorld`（`HashMap<ChunkPos, Chunk>`，未加载区块返回 Air）。
-- **core_slice**：`SliceCamera { mode, facing, player, center, cave_mode }`、`plane_to_world` / `world_to_plane` / `plane_to_screen_cell` / `sample` / `visible_block_in_column` / `ray_depth` / `toward_camera_step`。水平模式从 `TOP_DOWN_SEARCH_TOP = 48` 向下找第一个 `is_visible_from_above` 的方块（不透明或水）；垂面模式沿朝向反方向、在玩家深度两侧各 `VERTICAL_SCAN_DEPTH = 64` 格内扫描首个可见方块。`cave_mode` 仅作「玩家头顶是否被遮挡」的提示，不改变采样与着色。
+- **core_slice**：`SliceCamera { mode, facing, player, center, cave_mode }`、`horizontal_plane_y` / `vertical_plane_t` / `plane_to_world` / `world_to_plane` / `plane_to_screen_cell` / `sample` / `visible_block_in_column` / `ray_depth` / `toward_camera_step`。命中条件统一为 `is_solid()`（水、梯子、树苗、浆果丛视作空气）；水平模式从 `y_plane = player[1] + 1` 向下到 y=0 找首个实体块；垂面模式从 `t_plane`（玩家深度层）向世界内扫 `VERTICAL_SCAN_DEPTH = 64` 层。`Sample.depth` 为距玩家平面的层数，驱动雾化与 `dim`；`TOP_DOWN_SEARCH_TOP = 48` 与 `cave_mode` 仅作「玩家头顶是否被遮挡」的提示，不改变采样与着色。
 - **core_gen**：`GenConfig { seed, sea_level, base_height }`、`generate_chunk`、`surface_height`、`biome_at`；`save.rs` 提供 `encode_save_with_drops` / `decode_save_with_drops` / `save_to_file_with_drops` / `load_from_file_with_drops`；`inventory.rs` 提供 `InventorySave` / `ItemStack` / 堆叠上限。
-- **render_wgpu**：`FrameBuffer`（CPU 像素缓冲 + `softbuffer` 呈现）与 `TileInstance`（32 字节实例，面向后续 wgpu instanced 绘制）；`build_atlas_rgba` 生成 128×64 图集；`clamp_tile_px` / `zoom_step` / `viewport_half_extents` / `screen_pixel_to_cell` / `center_for_zoom_anchor` 等缩放换算；`draw_slice_with_marker` 画地形与玩家碰撞体投影（`player: Option<[f32; 3]>` 为足底中心世界坐标），`draw_outline` 画选中框，`draw_drop_icon_px` 画掉落物。
+- **render_wgpu**：`FrameBuffer`（CPU 像素缓冲 + `softbuffer` 呈现）与 `TileInstance`（32 字节实例，面向后续 wgpu instanced 绘制）；`build_atlas_rgba` 生成 128×64 图集；`clamp_tile_px` / `zoom_step` / `viewport_half_extents` / `screen_pixel_to_cell` / `center_for_zoom_anchor` 等缩放换算；`draw_slice_with_marker` 画地形对数雾化 + 可分离高斯模糊 + 平面层剖开黑底提亮暴露边线 + 玩家碰撞体恒黄实心（`player: Option<[f32; 3]>` 为足底中心世界坐标），`draw_outline_hatched` 画选中框与不可操作斜线，`draw_drop_icon_px` 画掉落物。参数与决策见 `docs/decisions-render-fog.md`。
 - **platform**：`Action` 枚举（移动/跳跃/挖放/切模式/旋转/缩放选格/背包/暂停）、`merge_input`（上升沿检测）、`FrameClock`（60Hz 累加，最多追 5 步）。
 - **ui**：`compute_hud(w, h, touch)` 给出快捷栏、模式指示与触控区的布局矩形。
 - **game**：`Game` 持有世界、相机、物理、背包、掉落物、流式管理器；`tick_dt` 为固定步进主循环；`drop.rs` 掉落物物理与拾取；`hud.rs` 快捷栏/背包像素绘制与命中检测；`inventory.rs` 槽位操作；`main.rs` 是 winit 事件循环、输入映射与 softbuffer 呈现。
@@ -118,9 +119,9 @@ voxel-slice-game/
 
 ## 5. 关键机制备忘
 
-- **投影语义**：水平面 = 从天空 `-Y` 方向正交俯视，每个 `(x, z)` 列取最上方可见方块；垂面 = 相机在命名方位那一侧（`Facing::South` 在 `+Z` 看向 `-Z`，`u=+x`；North 在 `-Z` 看向 `+Z`，`u=-x`；East 在 `+X` 看向 `-X`，`u=-z`；West 在 `-X` 看向 `+X`，`u=+z`；两种朝向 `v=-y`），取首个可见方块。不存在「固定高度的剖面」，也没有后方剪影压暗；`[` `]` 不再切换剖面层。
-- **挖放坐标**：鼠标屏幕格 → 平面格 → 世界坐标统一走 `SliceCamera`；左键挖 `sample(world,u,v).world_pos`，右键放 `place_target_from_screen_cell` = 同一命中块再沿 `toward_camera_step`（水平 `+Y`、垂直朝相机一侧一步）退一格，因此新方块在屏幕上正好落在鼠标高亮格，再左键点它又挖回同一格。目标被占用（已有实心块）或与玩家重叠则拒绝。
-- **操作半径**：`reach_origin = pos + [0, 1.5, 0]`，到目标方块 AABB 最近点的 3D 距离 ≤ `REACH_RADIUS = 3.0`；`in_reach(target)` 同时驱动挖放判定与选中框颜色。
+- **投影语义**：水平面 = 从玩家头所在层 `y_plane = floor(player.y + 1.7)`（`player[1]+1`）沿 `-Y` 正交俯视，每个 `(x, z)` 列取该层及以下首个实体块；垂面 = 相机在命名方位那一侧（`Facing::South` 在 `+Z` 看向 `-Z`，`u=+x`；North 在 `-Z` 看向 `+Z`，`u=-x`；East 在 `+X` 看向 `-X`，`u=-z`；West 在 `-X` 看向 `+X`，`u=+z`；两种朝向 `v=-y`），从玩家深度层向世界内最多 64 层取首个实体块。水/梯子/树苗/浆果丛视作空气直接透过去。不存在「固定高度的剖面」，也没有后方剪影压暗；`[` `]` 不再切换剖面层。剖开层（平面层）方块内部为黑，只画平面内四邻暴露边的提亮线框；离平面越远按 `α(d)=ln(1+d)/ln(25)`（d≥24 取 1）向浅灰白雾化并做 σ=2.5px·α(d) 高斯模糊（只对地形，不碰玩家标记/选中框/背包）。
+- **挖放坐标**：鼠标屏幕格 → 平面格 → 世界坐标统一走 `SliceCamera`；左键挖 `sample(world,u,v).world_pos`，右键放 `place_target_from_screen_cell` = 同一命中块再沿 `toward_camera_step`（水平 `+Y`、垂直朝相机一侧一步）退一格，因此新方块在屏幕上正好落在鼠标高亮格，再左键点它又挖回同一格。命中块在平面层本身时目标即该格，`Occupied` 拒绝（先挖掉才能放回）；目标被占用或与玩家重叠同样拒绝。
+- **操作半径与阻挡**：`reach_origin = pos + [0, 1.5, 0]`，到目标方块 AABB 最近点的 3D 距离 ≤ `REACH_RADIUS = 3.0`；此外在投影平面内从玩家格到目标格做 Bresenham 直线（不含两端），路径上任一平面层方块为实体即阻挡。`Game::can_operate` / `Game::operable` 同时驱动左键、右键、F/G 与选中框绿/红斜线。
 - **物理**：`tick_dt` 中先处理水平移动/攀爬/跳跃，再做竖直重力积分；`collides` / `has_foot_support` / `apply_gravity` / `place_at` 统一使用单列占格：列 `(floor(x), floor(z))`，高度 `floor(y)..=floor(y + 1.7 - 0.25)`。`refresh_ground_after_edit` 在挖放后只重算脚下支撑，不再把玩家自动顶到相邻块上，因此只挖脚下一格就会当 tick 失地并下落；`place_at` 会拒绝与玩家占格重叠的放置。
 - **存档**：`VXSL0003`；旧档缺少背包/掉落物段时用默认值补齐。
 

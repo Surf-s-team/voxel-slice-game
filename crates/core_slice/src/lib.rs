@@ -1,13 +1,13 @@
 //! 切片投影：3D 世界坐标 <-> 2D 屏幕格坐标的唯一换算层。
 //! 重力恒为 -Y，不随模式改变。
 //!
-//! 两种视图都是从世界外侧向内看的「有向正交投影」，不再有穿过玩家的剖切面：
+//! 两种视图都是从世界外侧向内看的「有向正交投影」，投影平面**以玩家为起点**：
 //!
-//! * 水平模式（俯视）：相机在天空顶 `y = TOP_DOWN_SEARCH_TOP` 垂直向下看（视线沿 -Y）。
-//!   屏幕平面格 (u, v) 对应世界列 (x, z) = (u, v)；对该列从 y = TOP_DOWN_SEARCH_TOP 到 y = 0
-//!   逐层向下找第一个「可见命中」块（不透明块或水，见 [`SliceCamera::is_visible_from_above`]）。
-//!   空气 / 梯子 / 树苗不遮挡，水会挡住其下的海底。结果只取决于世界本身，与玩家高度、
-//!   洞穴状态、任何偏移都无关：山洞在俯视下看到的仍是它上方的岩层/地表。
+//! * 水平模式（俯视）：投影平面是玩家**头部所在层** `y_plane = player[1] + 1`
+//!   （整数格坐标下等价于 `floor(player.y + 1.7)`）。整片平面贯穿所有屏幕列：
+//!   对每一列从 `y_plane` 向下（−Y，远离天空相机）扫描到 y = 0，取第一个**实体块**
+//!   （`BlockId::is_solid()`）。该层以上的方块（树冠、洞顶、玩家在地下时的地表）
+//!   不显示、不遮挡。`depth = y_plane - hit_y`（0 = 正好在平面层，即被剖开的方块）。
 //!
 //! * 垂直模式（侧视）：相机悬在命名方位那一侧的世界之外，朝世界内部水平看。
 //!
@@ -18,36 +18,36 @@
 //!   | East  | +X 侧（东） | -X       | u = -z              | v = -y |
 //!   | West  | -X 侧（西） | +X       | u = +z              | v = -y |
 //!
-//!   每个屏幕格 (u, v) 对应一条与视深轴平行的射线（世界 y = -v）。射线从相机侧边界
-//!   出发，沿视深轴覆盖玩家所在深度两侧各 `VERTICAL_SCAN_DEPTH` 格（64 格，足以完整
-//!   包住半径 2 区块的全部已加载地形），逐格向内推进，取第一个可见命中块。近处的墙
-//!   挡住后面的墙，也挡住恰好位于玩家所在列的更远方块。命中块的 `Sample.depth` 是它
-//!   距相机侧边界的步数（0 = 最靠近相机的一列），只作纵深信息，不参与着色
-//!   （`dim = false`，整幅画面是干净的真实投影，不再有「暗剪影」压暗）。
+//!   投影平面是玩家所在**深度层**（South/North 取 `z = player[2]`，East/West 取
+//!   `x = player[0]`）。每个屏幕格 (u, v) 对应一条与视深轴平行的射线（世界 y = -v）：
+//!   从平面层起向世界内部（远离相机方向）最多扫 `VERTICAL_SCAN_DEPTH`（64）层，
+//!   取第一个实体块。相机与玩家平面之间的方块不显示。`depth` = 离平面层的层数
+//!   （0 = 平面层，即被剖开的方块）。
+//!
+//! 水、梯子、树苗、浆果丛都不是实体块：不参与射线命中、不遮挡、在平面层上不剖开
+//! （视作空气，直接透过去显示更深处的内容）。树叶、基岩、矿石等是实体块。
 //!
 //! 相机 `center` 始终跟随玩家：水平为 [px, pz]；垂直为玩家头部 `(px, py+2, pz)` 的平面
-//! 投影 `[u, -(py+2)]`，因此玩家足底恒在屏幕中心下方 2 格。玩家深度不参与采样列的
-//! 选择，只决定扫描窗口的中心（窗口足够大，完整包住已加载世界）。
+//! 投影 `[u, -(py+2)]`，因此玩家足底恒在屏幕中心下方 2 格。
 //!
 //! 两种模式都没有 `cutaway_*` 剖切面：`cave_mode` 仅作「玩家头顶是否有遮挡」的提示信息
 //! （HUD/截图命名），不改变任何采样结果。
 
 use core_world::{BlockId, VoxelWorld};
 
-/// 俯视投影扫描上界（含）：世界地形只生成到 y <= 31，天空从更高处向下看。
-/// 扫描范围为 y ∈ [0, TOP_DOWN_SEARCH_TOP]；世界无界，这里是有限扫描边界。
+/// 俯视洞穴提示的扫描上界（含）：世界地形只生成到 y <= 31，天空从更高处向下看。
+/// 仅用于 `cave_mode` 提示；实际采样从玩家头部层 `y_plane` 向下到 0，不再从这里起步。
 pub const TOP_DOWN_SEARCH_TOP: i32 = 48;
 
-/// 垂直（侧视）投影沿视深方向的扫描半程：相机侧边界在玩家所在深度 + 本值，
-/// 远侧边界在玩家所在深度 - 本值。已加载区块半径 2：水平方向最远覆盖玩家 ±47 格，
-/// 64 可完整覆盖并留有余量。
+/// 垂直（侧视）投影从玩家深度层起向世界内部最多扫描的层数（含平面层本身）。
+/// 已加载区块半径 2：水平方向最远覆盖玩家 ±47 格，64 足够覆盖视距并留有余量。
 pub const VERTICAL_SCAN_DEPTH: i32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliceMode {
-    /// 水平面：从天空向 -Y 俯视整个世界的 XZ 正交投影（取每列最高可见块）
+    /// 水平面：从玩家头部层向 -Y 俯视，取该层及以下每列的第一个实体块
     Horizontal,
-    /// 垂面：从屏幕外侧向世界内部水平看的第一命中正交投影（XY 或 ZY 平面）
+    /// 垂面：从玩家深度层向世界内部水平看，取该层及以内的第一个实体块（XY 或 ZY 平面）
     Vertical,
 }
 
@@ -114,11 +114,28 @@ impl SliceCamera {
         self.cave_mode = false;
     }
 
-    /// 射线「可见命中」判定（俯视与侧视共用）：不透明块或水。
-    /// 空气 / 梯子 / 树苗可穿过不遮挡；树叶、浆果丛、作物等不透明植物会挡住后面的方块。
+    /// 水平俯视的投影平面层：玩家头部所在层。`player[1]` 是足底格坐标（整数格），
+    /// 头部层 = `player[1] + 1`（等价于 `floor(player.y + 1.7)`）。
     #[inline]
-    pub fn is_visible_from_above(id: BlockId) -> bool {
-        id.is_opaque() || id == BlockId::Water
+    pub fn horizontal_plane_y(&self) -> i32 {
+        self.player[1] + 1
+    }
+
+    /// 垂直侧视的投影平面层：玩家所在深度（South/North 为 z，East/West 为 x）。
+    #[inline]
+    pub fn vertical_plane_t(&self) -> i32 {
+        match self.facing {
+            Facing::South | Facing::North => self.player[2],
+            Facing::East | Facing::West => self.player[0],
+        }
+    }
+
+    /// 射线「命中」判定（俯视与侧视共用）：实体块（`is_solid`）。
+    /// 水、梯子、树苗、浆果丛视作空气——不参与命中、不遮挡、在平面层上不剖开；
+    /// 树叶、基岩、矿石、各类建筑方块都是实体块。
+    #[inline]
+    pub fn is_projection_hit(id: BlockId) -> bool {
+        id.is_solid()
     }
 
     /// 该方块是否构成「头顶遮挡」：不透明方块（不含水、梯子、树苗）。
@@ -144,9 +161,9 @@ impl SliceCamera {
         self.cave_mode && self.mode == SliceMode::Horizontal
     }
 
-    /// 水平模式单列 (x,z) 的可见方块：从 y = TOP_DOWN_SEARCH_TOP 向下扫描到 y = 0，
-    /// 返回第一个可见命中块的 (y, BlockId)。与玩家高度、cave_mode、任何偏移无关。
-    /// 统一供 `sample` 与 `target_from_screen_cell` 使用，保证「所见即所挖」。
+    /// 水平模式单列 (x,z) 的命中方块：从玩家头部层 `y_plane` 向下扫描到 y = 0，
+    /// 返回第一个实体块的 (y, BlockId)。该层以上的方块不参与。仅水平模式有效。
+    /// 统一供 `sample` 与交互使用，保证「所见即所挖」。
     pub fn visible_block_in_column(
         &self,
         world: &VoxelWorld,
@@ -156,31 +173,32 @@ impl SliceCamera {
         if self.mode != SliceMode::Horizontal {
             return None;
         }
-        (0..=TOP_DOWN_SEARCH_TOP).rev().find_map(|y| {
+        let y_plane = self.horizontal_plane_y();
+        if y_plane < 0 {
+            return None;
+        }
+        (0..=y_plane).rev().find_map(|y| {
             let id = world.get_block(x, y, z);
-            Self::is_visible_from_above(id).then_some((y, id))
+            Self::is_projection_hit(id).then_some((y, id))
         })
     }
 
-    /// 垂直投影的视深扫描参数：(相机侧边界坐标, 步进 ±1, 扫描列数)。
-    /// 沿视深轴从相机侧边界走 `VERTICAL_SCAN_DEPTH*2` 步到远侧边界，
-    /// 覆盖 [player_depth - VERTICAL_SCAN_DEPTH, player_depth + VERTICAL_SCAN_DEPTH]。
-    fn vertical_scan(&self) -> (i32, i32, i32) {
-        let d = VERTICAL_SCAN_DEPTH;
-        let (center, toward_camera) = match self.facing {
-            Facing::South => (self.player[2], 1), // 相机在 +Z，视线朝 -Z
-            Facing::North => (self.player[2], -1), // 相机在 -Z，视线朝 +Z
-            Facing::East => (self.player[0], 1),  // 相机在 +X，视线朝 -X
-            Facing::West => (self.player[0], -1), // 相机在 -X，视线朝 +X
+    /// 垂直投影的视深扫描参数：(平面层深度坐标, 向世界内部的步进 ±1)。
+    /// 第 i 层（i = 0 为平面层本身）位于 `t_plane + step * i`，i ∈ [0, VERTICAL_SCAN_DEPTH)。
+    fn vertical_scan(&self) -> (i32, i32) {
+        let t_plane = self.vertical_plane_t();
+        let toward_camera = match self.facing {
+            Facing::South | Facing::East => 1,  // 相机在 +Z / +X 侧
+            Facing::North | Facing::West => -1, // 相机在 -Z / -X 侧
         };
-        (center + toward_camera * d, -toward_camera, 2 * d + 1)
+        (t_plane, -toward_camera)
     }
 
-    /// 垂直投影第 i 步（i = 0 为最靠近相机的一列）对应的 3D 世界格。
+    /// 垂直投影第 i 层（i = 0 为玩家深度层，越大越深入世界内部）对应的 3D 世界格。
     /// 屏幕列由 u 决定，高度 y = -v 已由调用方换算。
     fn vertical_cell(&self, u: i32, y: i32, i: i32) -> [i32; 3] {
-        let (start, step, _) = self.vertical_scan();
-        let t = start + step * i;
+        let (t_plane, step) = self.vertical_scan();
+        let t = t_plane + step * i;
         match self.facing {
             Facing::South => [u, y, t],
             Facing::North => [-u, y, t],
@@ -189,15 +207,14 @@ impl SliceCamera {
         }
     }
 
-    /// 平面格 (u,v) 对应射线在相机侧边界的参考格（不一定是实体块）：
-    /// * HORIZONTAL：u=+X, v=+Z，参考格为天空顶 `[u, TOP_DOWN_SEARCH_TOP, v]`；
-    /// * VERTICAL：参考格为最靠近相机的那一列扫描格——
-    ///   South `[u, -v, pz+D]`、North `[-u, -v, pz-D]`、East `[px+D, -v, -u]`、West `[px-D, -v, u]`，
-    ///   其中 D = `VERTICAL_SCAN_DEPTH`，px/pz 为 `player` 的坐标。
+    /// 平面格 (u,v) 对应的世界格（不一定是实体块）：
+    /// * HORIZONTAL：投影平面层上的格 `[u, y_plane, v]`；
+    /// * VERTICAL：玩家深度层（平面层）上的格——
+    ///   South `[u, -v, pz]`、North `[-u, -v, pz]`、East `[px, -v, -u]`、West `[px, -v, u]`。
     /// 实际可见的命中块请用 `sample(world, u, v)`。
     pub fn plane_to_world(&self, u: i32, v: i32) -> [i32; 3] {
         match self.mode {
-            SliceMode::Horizontal => [u, TOP_DOWN_SEARCH_TOP, v],
+            SliceMode::Horizontal => [u, self.horizontal_plane_y(), v],
             SliceMode::Vertical => self.vertical_cell(u, -v, 0),
         }
     }
@@ -218,27 +235,27 @@ impl SliceCamera {
         })
     }
 
-    /// 该世界格在视轴上距相机侧扫描起点的步数：
-    /// 水平 = `TOP_DOWN_SEARCH_TOP - y`；垂直 = 沿视深轴到相机侧边界的格数（0 = 最靠近相机）。
-    /// 用于判断「命中块在玩家之前还是之后」（如垂直投影的玩家标记是否被遮挡）。
+    /// 该世界格相对投影平面层的纵深：
+    /// 水平 = `y_plane - y`（平面层及以下 ≥ 0）；垂直 = 离平面层向世界内部的层数
+    /// （0 = 平面层；相机与平面之间的方块为负）。
     pub fn ray_depth(&self, pos: [i32; 3]) -> i32 {
         match self.mode {
-            SliceMode::Horizontal => TOP_DOWN_SEARCH_TOP - pos[1],
+            SliceMode::Horizontal => self.horizontal_plane_y() - pos[1],
             SliceMode::Vertical => {
-                let (start, step, _) = self.vertical_scan();
+                let (t_plane, step) = self.vertical_scan();
                 let t = match self.facing {
                     Facing::South | Facing::North => pos[2],
                     Facing::East | Facing::West => pos[0],
                 };
-                (t - start) * step
+                (t - t_plane) * step
             }
         }
     }
 
     /// 沿视线朝相机方向走一步的单位格向量（`ray_depth` 恰好减 1）。
     /// 右键放置新方块时用它把方块放在「命中块与相机之间的紧邻格」：新块投影后仍落在
-    /// 同一个屏幕格（高亮格）里，而不是固定往世界 +Y 上方偏移。
-    /// * 水平俯视：相机在天空，朝相机 = +Y，即命中块正上方一格（新块成为该列新的顶层可见块）；
+    /// 同一个屏幕格（高亮格）里。
+    /// * 水平俯视：相机在天空，朝相机 = +Y，即命中块正上方一格；
     /// * 垂直侧视：朝相机 = 相机所在方位那一侧（South +Z / North -Z / East +X / West -X）。
     pub fn toward_camera_step(&self) -> [i32; 3] {
         match self.mode {
@@ -288,32 +305,34 @@ impl SliceCamera {
     }
 
     /// 采样一个屏幕格对应的可见块（真正的投影命中）：
-    /// * 水平：从天空向下第一命中，顶面图集 `atlas_tile(true)`，`dim=false, depth=0`；
-    /// * 垂直：从相机侧向世界内部第一命中，侧面图集 `atlas_tile(false)`，`dim=false`，
-    ///   `depth` = 命中块距相机侧边界的步数（0 = 最靠近相机）。
-    /// 整条射线都没有命中时返回 None。
+    /// * 水平：从玩家头部层 `y_plane` 向下到 0 的第一个实体块，顶面图集 `atlas_tile(true)`，
+    ///   `depth = y_plane - hit_y`；
+    /// * 垂直：从玩家深度层向世界内部最多 `VERTICAL_SCAN_DEPTH` 层的第一个实体块，
+    ///   侧面图集 `atlas_tile(false)`，`depth` = 离平面层的层数（0 = 平面层）。
+    /// `dim = depth > 0`（位于平面层之后）。整条射线都没有命中时返回 None。
     pub fn sample(&self, world: &VoxelWorld, u: i32, v: i32) -> Option<Sample> {
         match self.mode {
             SliceMode::Horizontal => {
+                let y_plane = self.horizontal_plane_y();
                 let (y, id) = self.visible_block_in_column(world, u, v)?;
+                let depth = y_plane - y;
                 Some(Sample {
                     tile: id.atlas_tile(true),
-                    dim: false,
-                    depth: 0,
+                    dim: depth > 0,
+                    depth,
                     world_pos: [u, y, v],
                     block: id,
                 })
             }
             SliceMode::Vertical => {
                 let y = -v;
-                let (_, _, len) = self.vertical_scan();
-                for i in 0..len {
+                for i in 0..VERTICAL_SCAN_DEPTH {
                     let pos = self.vertical_cell(u, y, i);
                     let id = world.get_block(pos[0], pos[1], pos[2]);
-                    if Self::is_visible_from_above(id) {
+                    if Self::is_projection_hit(id) {
                         return Some(Sample {
                             tile: id.atlas_tile(false),
-                            dim: false,
+                            dim: i > 0,
                             depth: i,
                             world_pos: pos,
                             block: id,
@@ -331,9 +350,9 @@ impl SliceCamera {
 pub struct Sample {
     /// 图集 tile：水平取顶面（`atlas_tile(true)`），垂直取侧面（`atlas_tile(false)`）
     pub tile: u16,
-    /// 是否压暗。两种投影现在都是干净的真实投影，恒为 false（保留字段供渲染/未来深度雾使用）。
+    /// 是否位于投影平面层之后（`depth > 0`）。平面层上的命中是「被剖开的方块」。
     pub dim: bool,
-    /// 纵深：水平恒为 0（命中即该列最高可见块）；垂直为命中块距相机侧边界的步数（0 = 最近）。
+    /// 纵深：命中块所在层与玩家投影平面的层数差（0 = 平面层，越大越远）。
     pub depth: i32,
     /// 命中方块的真实世界坐标
     pub world_pos: [i32; 3],
@@ -344,39 +363,26 @@ pub struct Sample {
 mod tests {
     use super::*;
 
-    /// 测试用独立暴力扫描：俯视，从 TOP 向下第一命中。
-    fn brute_horizontal(world: &VoxelWorld, x: i32, z: i32) -> Option<(i32, BlockId)> {
-        (0..=TOP_DOWN_SEARCH_TOP).rev().find_map(|y| {
+    /// 测试用独立暴力扫描：俯视，从玩家头部层向下第一命中（实体块）。
+    fn brute_horizontal(world: &VoxelWorld, cam: &SliceCamera, x: i32, z: i32) -> Option<(i32, BlockId)> {
+        let y_plane = cam.horizontal_plane_y();
+        (0..=y_plane).rev().find_map(|y| {
             let id = world.get_block(x, y, z);
-            (id.is_opaque() || id == BlockId::Water).then_some((y, id))
+            id.is_solid().then_some((y, id))
         })
     }
 
-    fn brute_hit(world: &VoxelWorld, p: [i32; 3]) -> bool {
-        let id = world.get_block(p[0], p[1], p[2]);
-        id.is_opaque() || id == BlockId::Water
-    }
-
-    /// 测试用独立暴力扫描：垂直，按朝向从相机侧向远侧逐格找第一命中。
+    /// 测试用独立暴力扫描：垂直，从玩家深度层向世界内部逐层找第一命中（实体块）。
     fn brute_vertical(world: &VoxelWorld, cam: &SliceCamera, u: i32, v: i32) -> Option<[i32; 3]> {
         let y = -v;
         let d = VERTICAL_SCAN_DEPTH;
         let [px, _, pz] = cam.player;
+        let hit = |p: [i32; 3]| world.get_block(p[0], p[1], p[2]).is_solid();
         match cam.facing {
-            Facing::South => (pz - d..=pz + d)
-                .rev()
-                .map(|z| [u, y, z])
-                .find(|p| brute_hit(world, *p)),
-            Facing::North => (pz - d..=pz + d)
-                .map(|z| [-u, y, z])
-                .find(|p| brute_hit(world, *p)),
-            Facing::East => (px - d..=px + d)
-                .rev()
-                .map(|x| [x, y, -u])
-                .find(|p| brute_hit(world, *p)),
-            Facing::West => (px - d..=px + d)
-                .map(|x| [x, y, u])
-                .find(|p| brute_hit(world, *p)),
+            Facing::South => (0..d).map(|i| [u, y, pz - i]).find(|p| hit(*p)),
+            Facing::North => (0..d).map(|i| [-u, y, pz + i]).find(|p| hit(*p)),
+            Facing::East => (0..d).map(|i| [px - i, y, -u]).find(|p| hit(*p)),
+            Facing::West => (0..d).map(|i| [px + i, y, u]).find(|p| hit(*p)),
         }
     }
 
@@ -391,12 +397,39 @@ mod tests {
         h
     }
 
+    fn synthetic_world() -> VoxelWorld {
+        let mut world = VoxelWorld::new();
+        for x in -6..=6 {
+            for z in -6..=6 {
+                for y in 0..=12 {
+                    let id = match hash3(x, y, z) % 12 {
+                        0..=3 => BlockId::Stone,
+                        4 => BlockId::Dirt,
+                        5 => BlockId::Grass,
+                        6 => BlockId::Leaves,
+                        7 => BlockId::Water,
+                        8 => BlockId::Ladder,
+                        9 => BlockId::Sapling,
+                        10 => BlockId::BerryBush,
+                        _ => BlockId::Air,
+                    };
+                    if id != BlockId::Air {
+                        world.set_block(x, y, z, id);
+                    }
+                }
+            }
+        }
+        world
+    }
+
     #[test]
     fn horizontal_projection_roundtrip() {
         let cam = SliceCamera::new(SliceMode::Horizontal, [10, 5, -3]);
-        // 水平投影的相机侧参考格在天空顶，与玩家高度无关
+        // 水平投影平面 = 玩家头部层 y = player[1] + 1 = 6
+        assert_eq!(cam.horizontal_plane_y(), 6);
         let w = cam.plane_to_world(7, -2);
-        assert_eq!(w, [7, TOP_DOWN_SEARCH_TOP, -2]);
+        assert_eq!(w, [7, 6, -2]);
+        assert_eq!(cam.ray_depth(w), 0);
         assert_eq!(cam.world_to_plane(w[0], w[1], w[2]), Some([7, -2]));
         // 俯视：任意高度的世界点都投影到同一 (x,z) 格
         for y in [-40, 0, 5, 6, 31, TOP_DOWN_SEARCH_TOP, 200] {
@@ -413,186 +446,152 @@ mod tests {
     }
 
     #[test]
-    fn top_down_samples_highest_surface_block() {
+    fn top_down_starts_at_player_head_layer() {
         let mut world = VoxelWorld::new();
-        world.set_block(3, 4, 5, BlockId::OreIron); // 地下矿
-        world.set_block(3, 5, 5, BlockId::Dirt); // 地下土
-        world.set_block(3, 6, 5, BlockId::Grass); // 地表草
-        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 4, 5]); // 玩家在地下
-        let s = cam.sample(&world, 3, 5).unwrap();
-        assert_eq!(s.block, BlockId::Grass, "top-down must show highest surface, not player layer");
-        assert_eq!(s.world_pos, [3, 6, 5]);
-        assert_eq!(s.tile, BlockId::Grass.atlas_tile(true));
-        assert!(!s.dim);
-        assert_eq!(s.depth, 0);
-        assert_eq!(cam.visible_block_in_column(&world, 3, 5), Some((6, BlockId::Grass)));
-    }
+        world.set_block(3, 2, 5, BlockId::OreIron);
+        world.set_block(3, 3, 5, BlockId::Dirt);
+        world.set_block(3, 4, 5, BlockId::Grass);
+        world.set_block(3, 6, 5, BlockId::Stone);
+        world.set_block(3, 8, 5, BlockId::Leaves);
 
-    #[test]
-    fn top_down_ignores_player_height_and_never_lifts_roof() {
-        let mut world = VoxelWorld::new();
-        world.set_block(4, 2, 5, BlockId::OreIron); // 洞底矿脉
-        world.set_block(4, 3, 5, BlockId::Stone); // 洞底地板
-        world.set_block(4, 8, 5, BlockId::Dirt); // 洞顶盖
-        world.set_block(6, 5, 5, BlockId::Grass); // 邻近正常地表
-        world.set_block(6, 4, 5, BlockId::Dirt);
-        let mut cam = SliceCamera::new(SliceMode::Horizontal, [4, 4, 5]);
-        let reference = cam.sample(&world, 4, 5).unwrap();
-        assert_eq!(reference.block, BlockId::Dirt, "cave under a roof shows the roof from above");
-        assert_eq!(reference.world_pos, [4, 8, 5]);
-        assert!(!reference.dim, "projection must not use cave dimming");
-        // 玩家处于任意高度（地下 / 洞内 / 洞顶之上 / 高空）：采样结果完全相同
-        for py in [-10, 1, 2, 3, 4, 5, 7, 8, 9, 12, 31, 40, 60] {
-            cam.player = [4, py, 5];
-            cam.sync_to_player();
-            cam.update_cave_mode(&world);
-            let s = cam.sample(&world, 4, 5).unwrap();
-            assert_eq!(
-                (s.block, s.world_pos, s.dim, s.depth, s.tile),
-                (reference.block, reference.world_pos, reference.dim, reference.depth, reference.tile),
-                "player y={py}"
-            );
-            let other = cam.sample(&world, 6, 5).unwrap();
-            assert_eq!((other.block, other.world_pos), (BlockId::Grass, [6, 5, 5]), "player y={py}");
-        }
-        // 地下时 cave_mode 仍可提示「头顶有遮挡」，但它不影响上面的采样结果
-        cam.player = [4, 4, 5];
-        cam.sync_to_player();
-        cam.update_cave_mode(&world);
-        assert!(cam.in_cave());
-        assert_eq!(cam.sample(&world, 4, 5).unwrap().block, BlockId::Dirt);
-    }
-
-    #[test]
-    fn top_down_water_is_visible_and_not_dimmed() {
-        let mut world = VoxelWorld::new();
-        world.set_block(3, 2, 5, BlockId::Sand);
-        world.set_block(3, 3, 5, BlockId::Water);
+        // 玩家足底 y=4 → 头部层 y_plane=5：y=6 的石头在头顶上方，不可见 → 命中 y=4 的草。
         let cam = SliceCamera::new(SliceMode::Horizontal, [3, 4, 5]);
         let s = cam.sample(&world, 3, 5).unwrap();
-        assert_eq!(s.block, BlockId::Water);
-        assert_eq!(s.world_pos, [3, 3, 5]);
+        assert_eq!(s.block, BlockId::Grass);
+        assert_eq!(s.world_pos, [3, 4, 5]);
+        assert_eq!(s.tile, BlockId::Grass.atlas_tile(true));
+        assert_eq!(s.depth, 1);
+        assert!(s.dim);
+        assert_eq!(cam.visible_block_in_column(&world, 3, 5), Some((4, BlockId::Grass)));
+
+        // 玩家足底 y=5 → 头部层 6：石头正好在平面层 → 被剖开的方块，depth=0。
+        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 5, 5]);
+        let s = cam.sample(&world, 3, 5).unwrap();
+        assert_eq!(s.block, BlockId::Stone);
+        assert_eq!(s.world_pos, [3, 6, 5]);
+        assert_eq!(s.depth, 0);
         assert!(!s.dim);
-        assert_eq!(s.tile, BlockId::Water.atlas_tile(true));
+
+        // 玩家足底 y=1 → 头部层 2：命中 y=2 的铁矿，下面的土/草被挡住。
+        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 1, 5]);
+        let s = cam.sample(&world, 3, 5).unwrap();
+        assert_eq!(s.block, BlockId::OreIron);
+        assert_eq!(s.world_pos, [3, 2, 5]);
+        assert_eq!(s.depth, 0);
+
+        // 玩家足底 y=7 → 头部层 8：树叶是实体块，命中 y=8 的树叶。
+        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 7, 5]);
+        let s = cam.sample(&world, 3, 5).unwrap();
+        assert_eq!(s.block, BlockId::Leaves);
+        assert_eq!(s.world_pos, [3, 8, 5]);
+        assert_eq!(s.depth, 0);
+        assert!(!s.dim);
     }
 
     #[test]
-    fn top_down_tall_pillar_hides_ground_beneath_it() {
+    fn top_down_hides_blocks_above_head() {
         let mut world = VoxelWorld::new();
-        world.set_block(10, 5, 10, BlockId::Grass); // 远处地面
-        world.set_block(11, 5, 10, BlockId::Grass); // 相邻列
-        for y in 6..=30 {
-            world.set_block(10, y, 10, BlockId::Wood); // 远处高柱
+        world.set_block(0, 3, 0, BlockId::Stone);
+        world.set_block(0, 8, 0, BlockId::Stone); // 洞顶/屋顶
+        world.set_block(2, 9, 2, BlockId::Stone); // 空中孤块，下方全空
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]); // y_plane = 5
+        let s = cam.sample(&world, 0, 0).unwrap();
+        assert_eq!(s.world_pos, [0, 3, 0], "roof above head must be invisible");
+        assert_eq!(s.depth, 2);
+        assert!(s.dim);
+        // 列 (2,2)：y_plane=5 及以下全空，只有头顶上方的 y=9 有块 → 无命中。
+        assert_eq!(cam.sample(&world, 2, 2), None);
+    }
+
+    #[test]
+    fn top_down_non_solid_blocks_are_transparent() {
+        let mut world = VoxelWorld::new();
+        world.set_block(1, 5, 1, BlockId::Water);
+        world.set_block(1, 4, 1, BlockId::Ladder);
+        world.set_block(1, 3, 1, BlockId::Sapling);
+        world.set_block(1, 2, 1, BlockId::BerryBush);
+        world.set_block(1, 1, 1, BlockId::Stone);
+        let cam = SliceCamera::new(SliceMode::Horizontal, [1, 4, 1]); // y_plane = 5
+        let s = cam.sample(&world, 1, 1).unwrap();
+        assert_eq!(s.block, BlockId::Stone, "water/ladder/sapling/berry are treated as air");
+        assert_eq!(s.world_pos, [1, 1, 1]);
+        assert_eq!(s.depth, 4);
+        assert!(s.dim);
+
+        // 只有水的列：无命中（水视作空气）。
+        world.set_block(2, 5, 2, BlockId::Water);
+        assert_eq!(cam.sample(&world, 2, 2), None);
+        // 只有梯子/树苗/浆果的列：无命中。
+        world.set_block(3, 4, 3, BlockId::Ladder);
+        world.set_block(3, 3, 3, BlockId::Sapling);
+        world.set_block(3, 2, 3, BlockId::BerryBush);
+        assert_eq!(cam.sample(&world, 3, 3), None);
+    }
+
+    #[test]
+    fn top_down_depth_is_layer_distance() {
+        let mut world = VoxelWorld::new();
+        for y in 0..=10 {
+            world.set_block(4, y, 4, BlockId::Stone);
         }
-        world.set_block(10, 31, 10, BlockId::Leaves); // 柱顶树冠
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
-        let pillar = cam.sample(&world, 10, 10).unwrap();
-        assert_eq!(pillar.block, BlockId::Leaves, "topmost block of the distant pillar wins");
-        assert_eq!(pillar.world_pos, [10, 31, 10]);
-        // 移走柱顶树叶 → 露出树干顶；整根柱子移走 → 才露出地面
-        world.set_block(10, 31, 10, BlockId::Air);
-        assert_eq!(cam.sample(&world, 10, 10).unwrap().world_pos, [10, 30, 10]);
-        for y in 6..=30 {
-            world.set_block(10, y, 10, BlockId::Air);
+        // 玩家头部层 y_plane 从 0 到 12：命中 min(y_plane, 10) 处的石头，depth = y_plane - hit。
+        for y_plane in 0..=12 {
+            let cam = SliceCamera::new(SliceMode::Horizontal, [4, y_plane - 1, 4]);
+            assert_eq!(cam.horizontal_plane_y(), y_plane);
+            let s = cam.sample(&world, 4, 4).unwrap();
+            let expect_y = y_plane.min(10);
+            assert_eq!(s.world_pos, [4, expect_y, 4], "y_plane={y_plane}");
+            assert_eq!(s.depth, y_plane - expect_y, "y_plane={y_plane}");
+            assert_eq!(s.dim, s.depth > 0);
         }
-        let ground = cam.sample(&world, 10, 10).unwrap();
-        assert_eq!((ground.block, ground.world_pos), (BlockId::Grass, [10, 5, 10]));
-        // 相邻列不受影响
-        assert_eq!(cam.sample(&world, 11, 10).unwrap().world_pos, [11, 5, 10]);
+        // 玩家掉到 y<0（y_plane<0）：无命中，不 panic。
+        let cam = SliceCamera::new(SliceMode::Horizontal, [4, -3, 4]);
+        assert_eq!(cam.sample(&world, 4, 4), None);
     }
 
     #[test]
-    fn top_down_non_opaque_blocks_do_not_hide_but_leaves_and_water_do() {
+    fn top_down_whole_plane_not_only_player_column() {
         let mut world = VoxelWorld::new();
-        world.set_block(2, 5, 2, BlockId::Stone);
-        world.set_block(2, 6, 2, BlockId::Ladder);
-        world.set_block(2, 7, 2, BlockId::Sapling);
-        world.set_block(2, 8, 2, BlockId::Air);
-        let cam = SliceCamera::new(SliceMode::Horizontal, [2, 6, 2]);
-        let s = cam.sample(&world, 2, 2).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::Stone, [2, 5, 2]), "ladder/sapling must not hide stone");
-        // 树叶不透明：挡住下面的石头
-        world.set_block(2, 9, 2, BlockId::Leaves);
-        let s = cam.sample(&world, 2, 2).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::Leaves, [2, 9, 2]));
-        // 水也是命中：挡住石头
-        let mut w2 = VoxelWorld::new();
-        w2.set_block(2, 5, 2, BlockId::Stone);
-        w2.set_block(2, 6, 2, BlockId::Water);
-        w2.set_block(2, 7, 2, BlockId::Ladder);
-        let s = cam.sample(&w2, 2, 2).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::Water, [2, 6, 2]));
-    }
-
-    #[test]
-    fn top_down_scan_covers_documented_bounds() {
-        let mut world = VoxelWorld::new();
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
-        assert_eq!(cam.sample(&world, 0, 0), None, "empty column has no hit");
-        // 扫描上界本身被包含
-        world.set_block(0, TOP_DOWN_SEARCH_TOP, 0, BlockId::Stone);
-        assert_eq!(cam.sample(&world, 0, 0).unwrap().world_pos, [0, TOP_DOWN_SEARCH_TOP, 0]);
-        // 上界之上的方块不在有限扫描窗口内
-        world.set_block(0, TOP_DOWN_SEARCH_TOP + 1, 0, BlockId::Plank);
-        assert_eq!(cam.sample(&world, 0, 0).unwrap().block, BlockId::Stone);
-        // 最底层 y=0 被包含
-        world.set_block(1, 0, 1, BlockId::Bedrock);
-        assert_eq!(cam.sample(&world, 1, 1).unwrap().world_pos, [1, 0, 1]);
-        // 负坐标列同样工作
-        world.set_block(-7, 3, -9, BlockId::Sand);
-        assert_eq!(cam.sample(&world, -7, -9).unwrap().world_pos, [-7, 3, -9]);
+        world.set_block(0, 3, 0, BlockId::Stone);
+        world.set_block(5, 3, 0, BlockId::Grass);
+        world.set_block(5, 6, 0, BlockId::Plank); // 高于头部层 → 不可见
+        world.set_block(0, 9, 5, BlockId::Leaves); // 高于头部层 → 不可见
+        world.set_block(0, 2, 5, BlockId::Dirt);
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]); // y_plane = 5
+        assert_eq!(cam.sample(&world, 0, 0).unwrap().world_pos, [0, 3, 0]);
+        assert_eq!(cam.sample(&world, 5, 0).unwrap().world_pos, [5, 3, 0]);
+        assert_eq!(cam.sample(&world, 0, 5).unwrap().world_pos, [0, 2, 5]);
+        // 整片平面贯穿所有列：同一 y_plane 对每一列都生效。
+        for u in -4..=8 {
+            let s = cam.sample(&world, u, 0);
+            match s {
+                Some(s) => assert!(s.world_pos[1] <= 5),
+                None => {}
+            }
+        }
     }
 
     #[test]
     fn top_down_matches_bruteforce_on_synthetic_terrain() {
-        let mut world = VoxelWorld::new();
-        let palette = [
-            BlockId::Stone,
-            BlockId::Dirt,
-            BlockId::Grass,
-            BlockId::Wood,
-            BlockId::Leaves,
-            BlockId::Water,
-            BlockId::Ladder,
-            BlockId::Sapling,
-            BlockId::BerryBush,
-            BlockId::Sand,
-            BlockId::OreIron,
-        ];
-        for x in -10..=10 {
-            for z in -10..=10 {
-                let surface = 2 + (hash3(x, 0, z) % 24) as i32;
-                for y in 0..=surface {
-                    if hash3(x, y, z) % 9 == 0 {
-                        continue; // 空洞
-                    }
-                    let id = if y == surface {
-                        BlockId::Grass
-                    } else {
-                        palette[(hash3(x, y, z) as usize) % palette.len()]
-                    };
-                    world.set_block(x, y, z, id);
-                }
-                // 地表上方零散的非遮挡/遮挡物
-                let extra = (hash3(z, 99, x) % 6) as i32;
-                if extra > 0 {
-                    world.set_block(x, surface + 1 + extra, z, palette[(extra as usize) % 4]);
-                }
-            }
-        }
-        for py in [1, 9, 25, 47] {
-            let cam = SliceCamera::new(SliceMode::Horizontal, [3, py, -4]);
-            for x in -12..=12 {
-                for z in -12..=12 {
-                    let got = cam.sample(&world, x, z).map(|s| (s.world_pos, s.block));
-                    let want = brute_horizontal(&world, x, z).map(|(y, id)| ([x, y, z], id));
-                    assert_eq!(got, want, "column ({x},{z}) player y={py}");
-                    if let Some(s) = cam.sample(&world, x, z) {
-                        assert!(!s.dim);
-                        assert_eq!(s.depth, 0);
-                        assert_eq!(s.tile, s.block.atlas_tile(true));
-                        assert_eq!(s.world_pos[0], x);
-                        assert_eq!(s.world_pos[2], z);
+        let world = synthetic_world();
+        for player in [[0, 0, 0], [1, 3, -2], [-3, 6, 4], [2, 11, 1], [-5, -1, 3]] {
+            let cam = SliceCamera::new(SliceMode::Horizontal, player);
+            let y_plane = cam.horizontal_plane_y();
+            for u in -8..=8 {
+                for v in -8..=8 {
+                    let expect = brute_horizontal(&world, &cam, u, v);
+                    let got = cam.sample(&world, u, v);
+                    match (expect, got) {
+                        (None, None) => {}
+                        (Some((y, id)), Some(s)) => {
+                            assert_eq!(s.world_pos, [u, y, v], "player={player:?} cell=({u},{v})");
+                            assert_eq!(s.block, id);
+                            assert_eq!(s.depth, y_plane - y);
+                            assert_eq!(s.dim, s.depth > 0);
+                            assert_eq!(s.tile, id.atlas_tile(true));
+                            assert!(id.is_solid());
+                        }
+                        (e, g) => panic!("mismatch player={player:?} cell=({u},{v}): expect {e:?} got {g:?}"),
                     }
                 }
             }
@@ -602,295 +601,224 @@ mod tests {
     #[test]
     fn cave_mode_detects_overhead_cover_and_recovers() {
         let mut world = VoxelWorld::new();
-        world.set_block(4, 3, 5, BlockId::Stone); // 脚下地板
-        let mut cam = SliceCamera::new(SliceMode::Horizontal, [4, 4, 5]);
+        world.set_block(0, 8, 0, BlockId::Stone);
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]);
         cam.update_cave_mode(&world);
-        assert!(!cam.in_cave(), "open sky must not enter cave mode");
-
-        world.set_block(4, 8, 5, BlockId::Dirt); // 头顶盖一层土
+        assert!(cam.cave_mode && cam.in_cave());
+        // cave_mode 只是提示：采样仍从头部层 y_plane=5 向下，命中洞顶下面的地面。
+        world.set_block(0, 3, 0, BlockId::Grass);
+        let s = cam.sample(&world, 0, 0).unwrap();
+        assert_eq!(s.block, BlockId::Grass);
+        assert_eq!(s.world_pos, [0, 3, 0]);
+        // 水不构成头顶遮挡
+        world.set_block(0, 8, 0, BlockId::Water);
         cam.update_cave_mode(&world);
-        assert!(cam.in_cave(), "overhead opaque block must enter cave mode");
-
-        world.set_block(4, 8, 5, BlockId::Air); // 移走遮挡
-        cam.update_cave_mode(&world);
-        assert!(!cam.in_cave(), "leaving cover must clear cave mode");
+        assert!(!cam.cave_mode && !cam.in_cave());
     }
 
     #[test]
     fn mode_switch_clears_cave_state() {
         let mut world = VoxelWorld::new();
-        world.set_block(4, 7, 5, BlockId::Dirt);
-        let mut cam = SliceCamera::new(SliceMode::Horizontal, [4, 4, 5]);
+        world.set_block(0, 8, 0, BlockId::Stone);
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]);
         cam.update_cave_mode(&world);
         assert!(cam.in_cave());
         cam.set_mode(SliceMode::Vertical);
-        assert!(!cam.in_cave());
+        assert!(!cam.cave_mode && !cam.in_cave());
         cam.update_cave_mode(&world);
-        assert!(!cam.in_cave(), "vertical projection has no cave flag");
+        assert!(!cam.cave_mode, "vertical mode never has cave hint");
         cam.set_mode(SliceMode::Horizontal);
+        assert!(!cam.cave_mode, "switching back must not keep stale cave state");
         cam.update_cave_mode(&world);
         assert!(cam.in_cave());
-    }
-
-    #[test]
-    fn vertical_projection_roundtrip_all_facings() {
-        for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
-            let mut cam = SliceCamera::new(SliceMode::Vertical, [4, 9, -6]);
-            cam.facing = facing;
-            cam.sync_to_player();
-            for (u, v) in [(0, 0), (3, -5), (-2, 7)] {
-                let w = cam.plane_to_world(u, v);
-                assert_eq!(cam.world_to_plane(w[0], w[1], w[2]), Some([u, v]), "{facing:?}");
-                assert_eq!(w[1], -v, "screen v increases downward => world y decreases");
-                assert_eq!(cam.ray_depth(w), 0, "plane_to_world must be the camera-side boundary cell");
-            }
-            // 任意深度的世界点都投影到同一屏幕格（不再要求位于某个切片层）
-            for depth in [-60, -1, 0, 1, 33, 60] {
-                let p = match facing {
-                    Facing::South | Facing::North => [4, 9, -6 + depth],
-                    Facing::East | Facing::West => [4 + depth, 9, -6],
-                };
-                let [u, v] = cam.world_to_plane(p[0], p[1], p[2]).expect("vertical projection always defined");
-                assert_eq!(cam.plane_to_world(u, v)[1], p[1], "{facing:?}");
-                let toward = if matches!(facing, Facing::South | Facing::East) { 1 } else { -1 };
-                assert_eq!(cam.ray_depth(p), VERTICAL_SCAN_DEPTH - toward * depth, "{facing:?}: player depth is the scan window centre");
-                assert_eq!(v, -9, "{facing:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn vertical_boundary_reference_point_is_on_camera_side() {
-        let d = VERTICAL_SCAN_DEPTH;
-        let base = SliceCamera::new(SliceMode::Vertical, [4, 9, -6]); // [px, py, pz]
-        let expect = |facing: Facing, u: i32, v: i32| -> [i32; 3] {
-            match facing {
-                Facing::South => [u, -v, -6 + d],
-                Facing::North => [-u, -v, -6 - d],
-                Facing::East => [4 + d, -v, -u],
-                Facing::West => [4 - d, -v, u],
-            }
-        };
-        for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
-            let mut cam = base;
-            cam.facing = facing;
-            for (u, v) in [(1, -9), (-3, 4), (0, 0)] {
-                assert_eq!(cam.plane_to_world(u, v), expect(facing, u, v), "{facing:?} ({u},{v})");
-            }
-        }
     }
 
     #[test]
     fn mode_switch_keeps_player_centered() {
-        let mut cam = SliceCamera::new(SliceMode::Horizontal, [12, 4, 8]);
-        assert_eq!(cam.center, [12, 8]);
-        cam.set_mode(SliceMode::Vertical);
-        // 垂直：中心 = 玩家头部 (12, 6, 8) 的平面投影 [u, -(py+2)]
-        assert_eq!(cam.center, [12, -6]);
-        // 玩家足底投影在中心下方 2 格
-        assert_eq!(cam.world_to_plane(12, 4, 8), Some([12, -4]));
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [12, 6, -8]);
+        assert_eq!(cam.center, [12, -8]);
+        cam.set_mode(SliceMode::Vertical); // 默认 South：center = [px, -(py+2)] = [12, -8]
+        assert_eq!(cam.center, [12, -8]);
         cam.set_mode(SliceMode::Horizontal);
-        assert_eq!(cam.center, [12, 8]);
-        assert_eq!(cam.sample(&VoxelWorld::new(), 12, 8), None);
+        assert_eq!(cam.center, [12, -8]);
     }
 
     #[test]
     fn vertical_center_maps_headroom_to_screen_center() {
         for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
-            let mut cam = SliceCamera::new(SliceMode::Vertical, [4, 9, -6]);
+            let mut cam = SliceCamera::new(SliceMode::Vertical, [12, 6, -8]);
             cam.facing = facing;
             cam.sync_to_player();
-            let [u, v] = cam.screen_cell_to_plane(25, 15, 25, 15);
-            // 屏幕中心格映射到玩家头部的投影格；参考点在世界 y=11 的相机侧边界
-            assert_eq!(cam.plane_to_world(u, v)[1], 11, "{facing:?}");
-            assert_eq!(cam.world_to_plane(4, 11, -6), Some([u, v]), "{facing:?}");
-            // 玩家足底在屏幕中心下方 2 格，仍有大片可见的天空/地面
-            let [pu, pv] = cam.world_to_plane(4, 9, -6).expect("player always projects in vertical mode");
-            assert_eq!([pu, pv], [u, v + 2], "{facing:?}");
+            let head = cam.world_to_plane(12, 8, -8).unwrap();
+            assert_eq!(cam.center, head, "{facing:?}");
+            assert_eq!(cam.plane_to_screen_cell(head[0], head[1], 30, 18), [30, 18], "{facing:?}");
+            // 足底投影在屏幕中心下方 2 格（v = -y，y 越大 v 越小 → 足底在更下方）。
+            let foot = cam.world_to_plane(12, 6, -8).unwrap();
+            assert_eq!(cam.plane_to_screen_cell(foot[0], foot[1], 30, 18), [30, 20], "{facing:?}");
         }
     }
 
     #[test]
-    fn vertical_first_hit_returns_nearest_block_toward_camera() {
+    fn vertical_projection_roundtrip_all_facings() {
+        for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
+            let mut cam = SliceCamera::new(SliceMode::Vertical, [12, 6, -8]);
+            cam.facing = facing;
+            cam.sync_to_player();
+            let step = cam.toward_camera_step();
+            for (u, v) in [(0, 0), (3, -5), (-7, 4), (12, -8), (-30, 18)] {
+                let w = cam.plane_to_world(u, v);
+                assert_eq!(cam.world_to_plane(w[0], w[1], w[2]), Some([u, v]), "{facing:?} ({u},{v})");
+                assert_eq!(cam.ray_depth(w), 0, "{facing:?}: plane_to_world must be on the player depth plane");
+                for i in 0..=5 {
+                    let p = cam.vertical_cell(u, -v, i);
+                    assert_eq!(cam.world_to_plane(p[0], p[1], p[2]), Some([u, v]), "{facing:?} i={i}");
+                    assert_eq!(cam.ray_depth(p), i, "{facing:?} i={i}");
+                    let toward = [p[0] + step[0], p[1] + step[1], p[2] + step[2]];
+                    assert_eq!(cam.ray_depth(toward), i - 1, "{facing:?}: toward_camera_step reduces depth by 1");
+                    assert_eq!(cam.world_to_plane(toward[0], toward[1], toward[2]), Some([u, v]), "{facing:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_first_hit_starts_at_player_depth_layer() {
+        // South：相机在 +Z，看 -Z；玩家 z=0 → 投影平面层 z=0。
         let mut world = VoxelWorld::new();
-        // 玩家 (2,3,5)，朝南：相机在 +Z 侧向 -Z 看。同一视线 (x=2, y=3) 上放三块：
-        world.set_block(2, 3, 4, BlockId::Stone); // 玩家身后（远侧）
-        world.set_block(2, 3, 8, BlockId::Plank); // 玩家前方（相机侧）
-        world.set_block(2, 3, 12, BlockId::Dirt); // 更靠近相机
-        let cam = SliceCamera::new(SliceMode::Vertical, [2, 3, 5]);
-        let start = 5 + VERTICAL_SCAN_DEPTH;
-        let s = cam.sample(&world, 2, -3).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::Dirt, [2, 3, 12]));
-        assert_eq!(s.depth, start - 12);
+        world.set_block(0, 5, 0, BlockId::Dirt); // 平面层（depth 0）
+        world.set_block(0, 5, -5, BlockId::Plank); // 向内 5 层（depth 5）
+        world.set_block(0, 5, 3, BlockId::Stone); // 相机与玩家平面之间 → 不显示
+        let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
+        let s = cam.sample(&world, 0, -5).unwrap();
+        assert_eq!(s.block, BlockId::Dirt);
+        assert_eq!(s.world_pos, [0, 5, 0]);
+        assert_eq!(s.depth, 0);
         assert!(!s.dim);
         assert_eq!(s.tile, BlockId::Dirt.atlas_tile(false));
-        // 依次移走近处的块 → 第一命中逐步后退
-        world.set_block(2, 3, 12, BlockId::Air);
-        let s = cam.sample(&world, 2, -3).unwrap();
-        assert_eq!((s.block, s.world_pos, s.depth), (BlockId::Plank, [2, 3, 8], start - 8));
-        world.set_block(2, 3, 8, BlockId::Air);
-        let s = cam.sample(&world, 2, -3).unwrap();
-        assert_eq!((s.block, s.world_pos, s.depth), (BlockId::Stone, [2, 3, 4], start - 4));
-        world.set_block(2, 3, 4, BlockId::Air);
-        assert_eq!(cam.sample(&world, 2, -3), None);
-        // 其它列/其它高度不受影响
-        assert_eq!(cam.sample(&world, 3, -3), None);
-        assert_eq!(cam.sample(&world, 2, -4), None);
+
+        // 挖掉平面层 → 命中更深的木板，depth=5，位于平面层之后（dim）。
+        world.set_block(0, 5, 0, BlockId::Air);
+        let s = cam.sample(&world, 0, -5).unwrap();
+        assert_eq!(s.block, BlockId::Plank);
+        assert_eq!(s.world_pos, [0, 5, -5]);
+        assert_eq!(s.depth, 5);
+        assert!(s.dim);
+
+        // 再挖掉木板 → 平面层以内全空；z=3 的石头在相机一侧，永远不可见。
+        world.set_block(0, 5, -5, BlockId::Air);
+        assert_eq!(cam.sample(&world, 0, -5), None);
     }
 
     #[test]
-    fn vertical_wall_between_camera_and_player_hides_player_depth() {
+    fn vertical_scan_window_is_64_layers_from_the_plane() {
         let mut world = VoxelWorld::new();
-        let cam = SliceCamera::new(SliceMode::Vertical, [2, 3, 5]); // 朝南，相机在 +Z
-        // 玩家所在列 (x=2, y=3)：玩家深度 z=5 处有块，相机与玩家之间 z=6 有墙
-        world.set_block(2, 3, 5, BlockId::Stone);
-        world.set_block(2, 3, 6, BlockId::Plank);
-        let s = cam.sample(&world, 2, -3).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::Plank, [2, 3, 6]), "nearer wall hides the block at the player's depth");
-        let player_pos = [2, 3, 5];
-        assert!(s.depth < cam.ray_depth(player_pos), "hit is in front of the player => player is hidden");
-        // 移走挡在相机与玩家之间的墙 → 玩家所在深度的块成为第一命中
-        world.set_block(2, 3, 6, BlockId::Air);
-        let s = cam.sample(&world, 2, -3).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::Stone, [2, 3, 5]));
-        assert_eq!(s.depth, cam.ray_depth(player_pos), "hit at the player's depth => player not occluded");
-        // 玩家身后的块（z=4）在移走玩家深度块后才可见
-        world.set_block(2, 3, 4, BlockId::Dirt);
-        world.set_block(2, 3, 5, BlockId::Air);
-        let s = cam.sample(&world, 2, -3).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::Dirt, [2, 3, 4]));
-        assert!(s.depth > cam.ray_depth(player_pos));
-    }
-
-    #[test]
-    fn vertical_skips_air_ladder_sapling_but_water_blocks() {
-        let mut world = VoxelWorld::new();
-        let cam = SliceCamera::new(SliceMode::Vertical, [2, 3, 5]);
-        world.set_block(2, 3, 4, BlockId::Water); // 远侧的水：可见并挡住更远的块
-        world.set_block(2, 3, 2, BlockId::Stone); // 水后面的石头被水挡住
-        world.set_block(2, 3, 10, BlockId::Stone); // 最远的石头：只在前面全部不遮挡时命中
-        world.set_block(2, 3, 7, BlockId::Ladder); // 相机侧：梯子不遮挡
-        world.set_block(2, 3, 8, BlockId::Sapling); // 树苗不遮挡
-        world.set_block(2, 3, 10, BlockId::Air);
-        let s = cam.sample(&world, 2, -3).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::Water, [2, 3, 4]));
-        assert_eq!(s.tile, BlockId::Water.atlas_tile(false));
-        // 不透明植物（树叶/浆果丛）会命中
-        world.set_block(2, 3, 9, BlockId::Leaves);
-        let s = cam.sample(&world, 2, -3).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::Leaves, [2, 3, 9]));
-        world.set_block(2, 3, 9, BlockId::BerryBush);
-        let s = cam.sample(&world, 2, -3).unwrap();
-        assert_eq!((s.block, s.world_pos), (BlockId::BerryBush, [2, 3, 9]));
-        // 水/树叶/浆果都移走，只剩梯子/树苗/空气 → 整条射线无命中
-        world.set_block(2, 3, 4, BlockId::Air);
-        world.set_block(2, 3, 9, BlockId::Air);
-        world.set_block(2, 3, 2, BlockId::Air);
-        assert_eq!(cam.sample(&world, 2, -3), None);
+        world.set_block(1, 5, -63, BlockId::Stone); // 第 64 层（i=63）→ 可见
+        world.set_block(2, 5, -64, BlockId::Stone); // 第 65 层 → 超出扫描范围
+        let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
+        let s = cam.sample(&world, 1, -5).unwrap();
+        assert_eq!(s.world_pos, [1, 5, -63]);
+        assert_eq!(s.depth, VERTICAL_SCAN_DEPTH - 1);
+        assert_eq!(cam.sample(&world, 2, -5), None);
     }
 
     #[test]
     fn vertical_facings_look_from_their_named_side() {
-        // 玩家 (4,9,-6)。对每个朝向：Near 放在相机所在一侧 3 格，Far 放在反侧 3 格。
-        let cases = [
-            (Facing::South, [4, 9, -3], [4, 9, -9]),
-            (Facing::North, [4, 9, -9], [4, 9, -3]),
-            (Facing::East, [7, 9, -6], [1, 9, -6]),
-            (Facing::West, [1, 9, -6], [7, 9, -6]),
-        ];
-        for (facing, near, far) in cases {
-            let mut world = VoxelWorld::new();
-            world.set_block(near[0], near[1], near[2], BlockId::Plank);
-            world.set_block(far[0], far[1], far[2], BlockId::Stone);
-            let mut cam = SliceCamera::new(SliceMode::Vertical, [4, 9, -6]);
+        for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
+            let mut cam = SliceCamera::new(SliceMode::Vertical, [4, 6, -2]);
             cam.facing = facing;
             cam.sync_to_player();
-            let [u, v] = cam.world_to_plane(near[0], near[1], near[2]).unwrap();
+            let (u, v) = (1, -5);
+            let plane = cam.plane_to_world(u, v);
+            let step = cam.toward_camera_step();
+            let camera_side = [plane[0] + step[0], plane[1] + step[1], plane[2] + step[2]];
+            let inward2 = cam.vertical_cell(u, -v, 2);
+            let mut world = VoxelWorld::new();
+            world.set_block(plane[0], plane[1], plane[2], BlockId::Dirt);
+            world.set_block(camera_side[0], camera_side[1], camera_side[2], BlockId::Stone);
+            world.set_block(inward2[0], inward2[1], inward2[2], BlockId::Plank);
+
             let s = cam.sample(&world, u, v).unwrap();
-            assert_eq!((s.block, s.world_pos), (BlockId::Plank, near), "{facing:?}: camera-side block must be hit first");
-            assert!(s.depth < cam.ray_depth([4, 9, -6]), "{facing:?}: near block is closer to the camera than the player");
-            // 移走近块后，反侧的块可见
-            world.set_block(near[0], near[1], near[2], BlockId::Air);
+            assert_eq!(s.block, BlockId::Dirt, "{facing:?}: plane layer wins");
+            assert_eq!(s.world_pos, plane);
+            assert_eq!(s.depth, 0);
+
+            world.set_block(plane[0], plane[1], plane[2], BlockId::Air);
             let s = cam.sample(&world, u, v).unwrap();
-            assert_eq!((s.block, s.world_pos), (BlockId::Stone, far), "{facing:?}");
-            // 朝向翻转（相对方向）看到的第一块应换成原来反侧的那块
-            cam.facing = match facing {
-                Facing::South => Facing::North,
-                Facing::North => Facing::South,
-                Facing::East => Facing::West,
-                Facing::West => Facing::East,
-            };
-            cam.sync_to_player();
-            let [u2, v2] = cam.world_to_plane(far[0], far[1], far[2]).unwrap();
-            let s = cam.sample(&world, u2, v2).unwrap();
-            assert_eq!((s.block, s.world_pos), (BlockId::Stone, far), "opposite facing: {facing:?}");
+            assert_eq!(s.block, BlockId::Plank, "{facing:?}: camera-side block is ignored");
+            assert_eq!(s.world_pos, inward2);
+            assert_eq!(s.depth, 2);
+
+            world.set_block(inward2[0], inward2[1], inward2[2], BlockId::Air);
+            assert_eq!(cam.sample(&world, u, v), None, "{facing:?}: only camera-side block left");
         }
     }
 
     #[test]
-    fn vertical_scan_window_bounds_are_documented_depth() {
-        let d = VERTICAL_SCAN_DEPTH;
-        let cam = SliceCamera::new(SliceMode::Vertical, [4, 9, -6]);
-        // 朝南：扫描 z ∈ [pz-D, pz+D] = [-70, 58]
+    fn vertical_non_solid_blocks_are_transparent() {
         let mut world = VoxelWorld::new();
-        world.set_block(4, 9, -6 + d + 1, BlockId::Stone); // 超出相机侧边界 → 不在窗口内
-        assert_eq!(cam.sample(&world, 4, -9), None);
-        world.set_block(4, 9, -6 + d, BlockId::Plank); // 恰在相机侧边界（第 0 步）
-        let s = cam.sample(&world, 4, -9).unwrap();
-        assert_eq!((s.block, s.world_pos, s.depth), (BlockId::Plank, [4, 9, -6 + d], 0));
-        world.set_block(4, 9, -6 - d, BlockId::Water); // 恰在远侧边界（最后一步）
-        world.set_block(4, 9, -6 - d - 1, BlockId::Stone); // 远侧之外 → 不可见
-        world.set_block(4, 9, -6 + d, BlockId::Air);
-        let s = cam.sample(&world, 4, -9).unwrap();
-        assert_eq!((s.block, s.world_pos, s.depth), (BlockId::Water, [4, 9, -6 - d], 2 * d));
+        world.set_block(0, 5, 0, BlockId::Water);
+        world.set_block(0, 5, -1, BlockId::Ladder);
+        world.set_block(0, 5, -2, BlockId::Sapling);
+        world.set_block(0, 5, -3, BlockId::BerryBush);
+        world.set_block(0, 5, -4, BlockId::Leaves);
+        world.set_block(0, 5, -5, BlockId::Stone);
+        let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
+        let s = cam.sample(&world, 0, -5).unwrap();
+        assert_eq!(s.block, BlockId::Leaves, "leaves are solid; water/ladder/sapling/berry are air");
+        assert_eq!(s.world_pos, [0, 5, -4]);
+        assert_eq!(s.depth, 4);
+        assert!(s.dim);
+
+        // 只有水/梯子/树苗/浆果的列 → 无命中。
+        world.set_block(2, 5, 0, BlockId::Water);
+        world.set_block(2, 5, -1, BlockId::Ladder);
+        world.set_block(2, 5, -2, BlockId::Sapling);
+        world.set_block(2, 5, -3, BlockId::BerryBush);
+        assert_eq!(cam.sample(&world, 2, -5), None);
     }
 
     #[test]
     fn vertical_matches_bruteforce_on_synthetic_terrain_all_facings() {
-        let mut world = VoxelWorld::new();
-        let palette = [
-            BlockId::Stone,
-            BlockId::Dirt,
-            BlockId::Grass,
-            BlockId::Wood,
-            BlockId::Leaves,
-            BlockId::Water,
-            BlockId::Ladder,
-            BlockId::Sapling,
-            BlockId::BerryBush,
-            BlockId::Sand,
-            BlockId::Air,
-        ];
-        for x in -14..=14 {
-            for z in -14..=14 {
-                let h = 2 + (hash3(x, 0, z) % 10) as i32;
-                for y in 0..=h {
-                    world.set_block(x, y, z, if y == h { BlockId::Grass } else { palette[(hash3(x, y, z) as usize) % 4] });
-                }
-                let extra = (hash3(z, 77, x) % 8) as i32;
-                if extra > 0 {
-                    let id = palette[(hash3(x, 55, z) as usize) % palette.len()];
-                    world.set_block(x, h + extra, z, id);
+        let world = synthetic_world();
+        for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
+            for player in [[1, 3, -2], [-4, 5, 3], [0, 0, 0]] {
+                let mut cam = SliceCamera::new(SliceMode::Vertical, player);
+                cam.facing = facing;
+                cam.sync_to_player();
+                for u in -6..=6 {
+                    for v in -10..=-1 {
+                        let expect = brute_vertical(&world, &cam, u, v);
+                        let got = cam.sample(&world, u, v);
+                        match (expect, got) {
+                            (None, None) => {}
+                            (Some(p), Some(s)) => {
+                                assert_eq!(s.world_pos, p, "{facing:?} player={player:?} cell=({u},{v})");
+                                let id = world.get_block(p[0], p[1], p[2]);
+                                assert_eq!(s.block, id);
+                                assert!(id.is_solid());
+                                assert_eq!(s.depth, cam.ray_depth(p));
+                                assert_eq!(s.dim, s.depth > 0);
+                                assert_eq!(s.tile, id.atlas_tile(false));
+                            }
+                            (e, g) => panic!("mismatch {facing:?} player={player:?} cell=({u},{v}): expect {e:?} got {g:?}"),
+                        }
+                    }
                 }
             }
         }
-        for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
-            let mut cam = SliceCamera::new(SliceMode::Vertical, [3, 8, -4]);
-            cam.facing = facing;
-            cam.sync_to_player();
-            for sx in 0..=(2 * 14) {
-                for sy in 0..=(2 * 12) {
-                    let [u, v] = cam.screen_cell_to_plane(sx, sy, 14, 12);
-                    let got = cam.sample(&world, u, v);
-                    let want = brute_vertical(&world, &cam, u, v);
-                    assert_eq!(got.map(|s| s.world_pos), want, "{facing:?} plane ({u},{v})");
-                    if let Some(s) = got {
-                        assert_eq!(s.world_pos[1], -v);
-                        assert!(!s.dim);
-                        assert_eq!(s.tile, s.block.atlas_tile(false));
-                        assert_eq!(s.depth, cam.ray_depth(s.world_pos));
-                        let [pu, pv] = cam.world_to_plane(s.world_pos[0], s.world_pos[1], s.world_pos[2]).unwrap();
-                        assert_eq!([pu, pv], [u, v]);
+    }
+
+    #[test]
+    fn screen_cell_conversions_roundtrip() {
+        for mode in [SliceMode::Horizontal, SliceMode::Vertical] {
+            for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
+                let mut cam = SliceCamera::new(mode, [12, 6, -8]);
+                cam.facing = facing;
+                cam.sync_to_player();
+                for sx in 0..60 {
+                    for sy in 0..36 {
+                        let plane = cam.screen_cell_to_plane(sx, sy, 30, 18);
+                        assert_eq!(cam.plane_to_screen_cell(plane[0], plane[1], 30, 18), [sx, sy]);
                     }
                 }
             }

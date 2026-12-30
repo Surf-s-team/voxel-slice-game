@@ -291,9 +291,16 @@ fn main() {
                     }
                     if mouse_pos.is_some() {
                         let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
-                        // 选中框：目标高亮格在可操作半径内为绿色，超出范围为红色
+                        // 选中框：可操作（半径内且平面直线无实体阻挡）为绿色；
+                        // 超距 / 被阻挡 / 无命中为红色 + 45° 斜线填充。
                         let target = g.target_from_screen_cell(sx, sy, half_w, half_h);
-                        buffer.draw_outline(sx, sy, g.selection_color(target));
+                        let operable = g.operable(sx, sy, half_w, half_h);
+                        buffer.draw_outline_hatched(
+                            sx,
+                            sy,
+                            g.selection_color(target),
+                            operable.is_none(),
+                        );
                     }
                     game::hud::draw_inventory(
                         &mut buffer.rgb,
@@ -334,6 +341,7 @@ fn main() {
                             "vertical"
                         };
                         let path = if let Some(dir) = &capture_dir {
+                            let _ = std::fs::create_dir_all(dir);
                             dir.join(format!("m1-{tag}-{frame}.ppm"))
                         } else {
                             std::path::PathBuf::from(format!(
