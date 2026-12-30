@@ -1,11 +1,20 @@
 //! 切片投影：3D 世界坐标 <-> 2D 屏幕格坐标的唯一换算层。
 //! 重力恒为 -Y，不随模式改变。
+//!
+//! 水平模式是从天空向下的「俯视投影」（不是固定高度剖面）：
+//! 每个 (x,z) 列取可见的顶层方块；`cutaway_y` 是搜索起始高度（楼层上限），
+//! `slice_offset` 调整该高度以实现上下楼层浏览。
+//! 头顶被遮挡时进入洞穴模式：被遮挡的列跳过洞顶，从玩家附近向下投影洞底，
+//! 未被洞顶覆盖的列维持普通俯视，呈现「掀顶」效果。
 
 use core_world::{BlockId, VoxelWorld};
 
+/// 俯视投影搜索的起始高度（含）：世界只生成到 y <= 31，天空从更高处向下看。
+pub const TOP_DOWN_SEARCH_TOP: i32 = 48;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliceMode {
-    /// 水平面（星露谷视角）：看 y = cutaway_y 的 XZ 平面
+    /// 水平面（星露谷视角）：从上向下投影的 XZ 俯视平面
     Horizontal,
     /// 垂面（泰拉瑞亚视角）：看 z = cutaway_z 的 XY 平面（或 x = cutaway_x 的 ZY 平面）
     Vertical,
@@ -25,13 +34,17 @@ pub struct SliceCamera {
     pub facing: Facing,
     /// 玩家世界位置（格坐标，足底）
     pub player: [i32; 3],
-    /// 水平面剖切高度：从该 y 往下找第一个不透明方块绘制
+    /// 水平模式：俯视搜索起始高度（楼层上限），从该 y 向下找第一个可见方块；
+    /// 由 `player.y + 2 + slice_offset` 派生，不再限制视野只能看到这一层的剖面。
     pub cutaway_y: i32,
     /// 垂面切片深度
     pub cutaway_z: i32,
     pub cutaway_x: i32,
     /// 屏幕中心对应的平面格坐标（用于卷动/跟随）
     pub center: [i32; 2],
+    /// 玩家头顶是否被实心/不透明方块覆盖（地下 / 山洞 / 建筑内）。
+    /// 仅在水平模式结合世界数据更新；垂面模式恒为 false。
+    pub cave_mode: bool,
 }
 
 impl SliceCamera {
@@ -44,6 +57,7 @@ impl SliceCamera {
             cutaway_z: player[2],
             cutaway_x: player[0],
             center: [player[0], player[2]],
+            cave_mode: false,
         };
         cam.sync_to_player();
         cam
@@ -61,7 +75,7 @@ impl SliceCamera {
     pub fn sync_to_player(&mut self) {
         match self.mode {
             SliceMode::Horizontal => {
-                // 水平面从玩家头顶再往上剖 2 格，能看到地壳/建筑立面而不是只有脚下一层。
+                // 俯视搜索从玩家头顶 2 格起步；实际渲染会从天空/该上限向下取顶层可见块。
                 self.cutaway_y = self.player[1] + 2;
                 self.center = [self.player[0], self.player[2]];
             }
@@ -77,13 +91,99 @@ impl SliceCamera {
                     .unwrap_or([self.player[0], -(self.player[1] + 2)]);
             }
         }
+        self.cave_mode = false;
+    }
+
+    /// 该方块是否算作「可见顶层」：不透明块或水。植物/梯子等可穿过块不遮挡俯视。
+    #[inline]
+    pub fn is_visible_from_above(id: BlockId) -> bool {
+        id.is_opaque() || id == BlockId::Water
+    }
+
+    /// 该方块是否构成「头顶遮挡」：实心或遮挡视线的方块（不含水、梯子、植物）。
+    #[inline]
+    pub fn is_cave_roof(id: BlockId) -> bool {
+        id.is_opaque()
+    }
+
+    /// 从玩家身高/眼睛上方到天空检查是否存在遮挡方块，更新 `cave_mode`。
+    /// 应在 `sync_to_player` 与 `apply_slice_offset` 之后、每帧渲染之前调用。
+    pub fn update_cave_mode(&mut self, world: &VoxelWorld) {
+        if self.mode != SliceMode::Horizontal {
+            self.cave_mode = false;
+            return;
+        }
+        let [px, py, pz] = self.player;
+        let top = self.cutaway_y.max(TOP_DOWN_SEARCH_TOP);
+        let start = py + 2;
+        self.cave_mode = (start..=top)
+            .any(|y| Self::is_cave_roof(world.get_block(px, y, pz)));
+    }
+
+    /// 只读查询：玩家当前是否处于洞穴模式（头顶被遮挡）。
+    #[inline]
+    pub fn in_cave(&self) -> bool {
+        self.cave_mode && self.mode == SliceMode::Horizontal
+    }
+
+    /// 玩家所在 (x,z) 列头顶的最低遮挡层 y（洞穴顶盖），没有遮挡返回 None。
+    /// 洞穴模式下从该层以下开始投影，避免顶层土层盖住洞穴内部。
+    pub fn roof_bottom_at_player(&self, world: &VoxelWorld) -> Option<i32> {
+        if !self.in_cave() {
+            return None;
+        }
+        let [px, py, pz] = self.player;
+        let top = self.cutaway_y.max(TOP_DOWN_SEARCH_TOP);
+        (py + 2..=top).find(|&y| Self::is_cave_roof(world.get_block(px, y, pz)))
+    }
+
+    /// 洞穴模式下的投影起始高度：头顶最低遮挡层再往下一格。
+    pub fn cave_projection_top(&self, world: &VoxelWorld) -> i32 {
+        self.roof_bottom_at_player(world)
+            .map(|roof| roof - 1)
+            .unwrap_or(self.cutaway_y)
+    }
+
+    /// 水平模式单列 (x,z) 的可见方块：返回 (y, BlockId, 是否洞穴掀顶露出)。
+    /// 统一供 `sample` 与 `target_from_screen_cell` 使用，保证「所见即所挖」。
+    pub fn visible_block_in_column(
+        &self,
+        world: &VoxelWorld,
+        x: i32,
+        z: i32,
+    ) -> Option<(i32, BlockId, bool)> {
+        if self.mode != SliceMode::Horizontal {
+            return None;
+        }
+        let mut top = self.cutaway_y.min(TOP_DOWN_SEARCH_TOP);
+        let mut cave_exposed = false;
+        if self.in_cave() {
+            // 洞穴模式：以俯视投影为基底做「掀顶」——
+            // 对头顶有遮挡（洞顶/顶层土）的列，跳过遮挡层，从洞顶下方或玩家附近向下看洞底；
+            // 未被洞顶覆盖的列保持普通俯视地表，边界自然过渡。
+            let roof = (self.player[1] + 2..=self.cutaway_y.min(TOP_DOWN_SEARCH_TOP))
+                .find(|&y| Self::is_cave_roof(world.get_block(x, y, z)));
+            if let Some(roof_y) = roof {
+                let near_player = self.player[1] + 1;
+                top = (roof_y - 1).min(near_player);
+                cave_exposed = true;
+            }
+        }
+        for y in (0..=top).rev() {
+            let id = world.get_block(x, y, z);
+            if Self::is_visible_from_above(id) {
+                return Some((y, id, cave_exposed));
+            }
+        }
+        None
     }
 
     /// 平面格 (u,v) -> 世界坐标 (x,y,z)。
-    /// HORIZONTAL: u=+X, v=+Z；VERTICAL(S/N): u=+X, v=-Y；VERTICAL(E/W): u=±Z, v=-Y。
+    /// HORIZONTAL: u=+X, v=+Z（第三维 y 由俯视投影决定，cutaway_y 仅作搜索起始高度）；
+    /// VERTICAL(S/N): u=+X, v=-Y；VERTICAL(E/W): u=±Z, v=-Y。
     pub fn plane_to_world(&self, u: i32, v: i32) -> [i32; 3] {
         match self.mode {
-            SliceMode::Horizontal => [u, self.cutaway_y, v],
+            SliceMode::Horizontal => [u, self.player[1], v],
             SliceMode::Vertical => match self.facing {
                 Facing::South => [u, -v, self.cutaway_z],
                 Facing::North => [-u, -v, self.cutaway_z],
@@ -97,11 +197,8 @@ impl SliceCamera {
     pub fn world_to_plane(&self, x: i32, y: i32, z: i32) -> Option<[i32; 2]> {
         match self.mode {
             SliceMode::Horizontal => {
-                if y == self.cutaway_y {
-                    Some([x, z])
-                } else {
-                    None
-                }
+                // 俯视投影：任何高度的世界点都投影到同一 (x,z) 屏幕格。
+                Some([x, z])
             }
             SliceMode::Vertical => match self.facing {
                 Facing::South => {
@@ -146,34 +243,24 @@ impl SliceCamera {
     }
 
     /// 采样一个可见格：返回图集 tile 与压暗标志。
-    /// 水平面：从 cutaway_y 向下找第一个不透明块（剖开屋顶，露出室内地板）。
+    /// 水平面：从天空向下取第一个可见块（俯视投影）；高度层次用轻微明暗表示，
+    /// 洞穴模式下掀顶露出的洞底额外压暗以体现洞穴氛围。
     /// 垂面：取切片层；若为空，向后扫若干层画暗剪影，帮助理解纵深。
     pub fn sample(&self, world: &VoxelWorld, u: i32, v: i32) -> Option<Sample> {
-        let horizontal = self.mode == SliceMode::Horizontal;
-        if horizontal {
-            let base = self.plane_to_world(u, v);
-            for y in (0..=self.cutaway_y).rev() {
-                let id = world.get_block(base[0], y, base[2]);
-                if id.is_opaque() {
-                    return Some(Sample {
-                        tile: id.atlas_tile(true),
-                        dim: y < self.cutaway_y,
-                        depth: self.cutaway_y - y,
-                        world_pos: [base[0], y, base[2]],
-                        block: id,
-                    });
-                }
-                if id == BlockId::Water {
-                    return Some(Sample {
-                        tile: id.atlas_tile(true),
-                        dim: true,
-                        depth: 0,
-                        world_pos: [base[0], y, base[2]],
-                        block: id,
-                    });
-                }
-            }
-            None
+        if self.mode == SliceMode::Horizontal {
+            let (y, id, cave_exposed) = self.visible_block_in_column(world, u, v)?;
+            // 俯视：地表最高块不压暗；洞穴掀顶露出的洞底压暗，形成洞穴氛围；
+            // 高处亮、低处略暗，让坡地有立体层次。
+            let surface = surface_height_at(world, u, v).unwrap_or(y);
+            let depth = (surface - y).max(0);
+            let dim = id != BlockId::Water && (cave_exposed || depth >= 2);
+            Some(Sample {
+                tile: id.atlas_tile(true),
+                dim,
+                depth,
+                world_pos: [u, y, v],
+                block: id,
+            })
         } else {
             let base = self.plane_to_world(u, v);
             let id = world.get_block(base[0], base[1], base[2]);
@@ -212,6 +299,16 @@ impl SliceCamera {
     }
 }
 
+/// 列 (x,z) 从世界顶部向下第一个可见方块高度，用于俯视高度明暗参考。
+fn surface_height_at(world: &VoxelWorld, x: i32, z: i32) -> Option<i32> {
+    for y in (0..=TOP_DOWN_SEARCH_TOP).rev() {
+        if SliceCamera::is_visible_from_above(world.get_block(x, y, z)) {
+            return Some(y);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
     pub tile: u16,
@@ -229,9 +326,90 @@ mod tests {
     fn horizontal_projection_roundtrip() {
         let cam = SliceCamera::new(SliceMode::Horizontal, [10, 5, -3]);
         let w = cam.plane_to_world(7, -2);
-        assert_eq!(w, [7, cam.cutaway_y, -2]);
+        assert_eq!(w, [7, cam.player[1], -2]);
         assert_eq!(cam.world_to_plane(w[0], w[1], w[2]), Some([7, -2]));
-        assert_eq!(cam.world_to_plane(7, 6, -2), None);
+        // 俯视：任意高度都投影到同一 (x,z) 格
+        assert_eq!(cam.world_to_plane(7, 6, -2), Some([7, -2]));
+    }
+
+    #[test]
+    fn top_down_samples_highest_surface_block() {
+        let mut world = VoxelWorld::new();
+        world.set_block(3, 4, 5, BlockId::OreIron); // 地下矿
+        world.set_block(3, 5, 5, BlockId::Dirt);    // 地下土
+        world.set_block(3, 6, 5, BlockId::Grass);   // 地表草
+        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 4, 5]); // 玩家在地下
+        let s = cam.sample(&world, 3, 5).unwrap();
+        assert_eq!(s.block, BlockId::Grass, "top-down must show highest surface, not player layer");
+        assert_eq!(s.world_pos, [3, 6, 5]);
+        assert_eq!(s.tile, BlockId::Grass.atlas_tile(true));
+    }
+
+    #[test]
+    fn top_down_water_is_visible_and_not_dimmed() {
+        let mut world = VoxelWorld::new();
+        world.set_block(3, 2, 5, BlockId::Sand);
+        world.set_block(3, 3, 5, BlockId::Water);
+        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 4, 5]);
+        let s = cam.sample(&world, 3, 5).unwrap();
+        assert_eq!(s.block, BlockId::Water);
+        assert!(!s.dim);
+    }
+
+    #[test]
+    fn cave_mode_detects_overhead_cover_and_recovers() {
+        let mut world = VoxelWorld::new();
+        world.set_block(4, 3, 5, BlockId::Stone); // 脚下地板
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [4, 4, 5]);
+        cam.update_cave_mode(&world);
+        assert!(!cam.in_cave(), "open sky must not enter cave mode");
+
+        world.set_block(4, 8, 5, BlockId::Dirt); // 头顶盖一层土
+        cam.update_cave_mode(&world);
+        assert!(cam.in_cave(), "overhead opaque block must enter cave mode");
+        assert_eq!(cam.roof_bottom_at_player(&world), Some(8));
+        assert_eq!(cam.cave_projection_top(&world), 7);
+
+        world.set_block(4, 8, 5, BlockId::Air); // 移走遮挡
+        cam.update_cave_mode(&world);
+        assert!(!cam.in_cave(), "leaving cover must clear cave mode");
+    }
+
+    #[test]
+    fn cave_mode_skips_roof_and_shows_cave_floor_with_cave_dim() {
+        let mut world = VoxelWorld::new();
+        world.set_block(4, 2, 5, BlockId::OreIron); // 洞底矿脉
+        world.set_block(4, 3, 5, BlockId::Stone);   // 洞底地板
+        world.set_block(4, 7, 5, BlockId::Dirt);    // 洞顶盖
+        world.set_block(6, 5, 5, BlockId::Grass);   // 邻近未被洞顶覆盖的正常俯视地表
+        world.set_block(6, 4, 5, BlockId::Dirt);    // 其下方泥土
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [4, 4, 5]);
+        cam.cutaway_y = 10; // 地表层在 y=7..8，俯视搜索覆盖它
+        cam.update_cave_mode(&world);
+        assert!(cam.in_cave());
+        let s = cam.sample(&world, 4, 5).unwrap();
+        assert_eq!(s.block, BlockId::Stone, "roof must be skipped to reveal cave floor");
+        assert_eq!(s.world_pos, [4, 3, 5]);
+        assert!(s.dim, "cave floor should be dimmed for cave atmosphere");
+        let out = cam.sample(&world, 6, 5).unwrap();
+        assert_eq!(out.block, BlockId::Grass);
+        assert!(!out.dim);
+    }
+
+    #[test]
+    fn mode_switch_clears_cave_state() {
+        let mut world = VoxelWorld::new();
+        world.set_block(4, 7, 5, BlockId::Dirt);
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [4, 4, 5]);
+        cam.update_cave_mode(&world);
+        assert!(cam.in_cave());
+        cam.set_mode(SliceMode::Vertical);
+        assert!(!cam.in_cave());
+        cam.update_cave_mode(&world);
+        assert!(!cam.in_cave());
+        cam.set_mode(SliceMode::Horizontal);
+        cam.update_cave_mode(&world);
+        assert!(cam.in_cave());
     }
 
     #[test]
@@ -275,19 +453,14 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_cutaway_reveals_floor_under_roof() {
+    fn slice_offset_limits_top_down_search_height() {
         let mut world = VoxelWorld::new();
-        world.set_block(3, 4, 5, BlockId::Plank); // 地板
-        world.set_block(3, 6, 5, BlockId::Wood); // 屋顶
-        let cam = SliceCamera {
-            cutaway_y: 5,
-            ..SliceCamera::new(SliceMode::Horizontal, [3, 5, 5])
-        };
-        let s = cam.sample(&world, 3, 5).unwrap();
-        assert_eq!(s.block, BlockId::Plank);
-        assert!(s.dim);
-        assert_eq!(s.depth, 1);
-        assert_eq!(s.tile, BlockId::Plank.atlas_tile(true));
+        world.set_block(3, 4, 5, BlockId::Plank);
+        world.set_block(3, 6, 5, BlockId::Wood);
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [3, 4, 5]);
+        assert_eq!(cam.sample(&world, 3, 5).unwrap().block, BlockId::Wood);
+        cam.cutaway_y = 5; // 相当于 slice_offset = -1 后限制搜索上限
+        assert_eq!(cam.sample(&world, 3, 5).unwrap().block, BlockId::Plank);
     }
 
     #[test]

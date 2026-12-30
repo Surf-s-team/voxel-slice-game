@@ -331,16 +331,23 @@ impl FrameBuffer {
     ) {
         let (tile_px, view_half_w, view_half_h) = zoom.unwrap_or((TILE_PX, half_w, half_h));
         let tile_px = clamp_tile_px(tile_px);
-        let horizontal = camera.mode == core_slice::SliceMode::Horizontal;
         let stride = (ATLAS_SIZE * 4) as usize;
         for sy in 0..view_half_h * 2 {
             for sx in 0..view_half_w * 2 {
                 let [u, v] = camera.screen_cell_to_plane(sx, sy, half_w, half_h);
                 let Some(s) = camera.sample(world, u, v) else { continue };
-                let tile = s.block.atlas_tile(horizontal) as u32 % (ATLAS_COLS * ATLAS_ROWS);
+                let tile = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
                 let px = (tile % ATLAS_COLS) as usize * TILE_PX as usize;
                 let py = (tile / ATLAS_COLS) as usize * TILE_PX as usize;
-                let shade = if s.dim { 0.55 } else { 1.0 };
+                let shade = if s.dim {
+                    match s.depth {
+                        0 => 0.72,
+                        1 => 0.62,
+                        _ => 0.52,
+                    }
+                } else {
+                    1.0
+                };
                 for dy in 0..tile_px as usize {
                     let oy = sy as usize * tile_px as usize + dy;
                     if oy >= self.height as usize {
@@ -361,8 +368,8 @@ impl FrameBuffer {
                 }
             }
         }
-        // 玩家标记：始终画在「所在切片层的玩家坐标」上；若玩家层 != 剖切层，
-        // 则用亮边提示玩家在下方几格（水平剖切时常见）。
+        // 玩家标记：水平俯视投影到玩家 (x,z) 屏幕格；垂面按切片层投影，
+        // 不在当前切片层时用亮边提示玩家在剖面之外。
         if let Some(p) = marker {
             let plane = camera.world_to_plane(p[0], p[1], p[2]);
             let [mu, mv] = match plane {

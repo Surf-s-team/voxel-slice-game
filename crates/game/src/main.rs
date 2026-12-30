@@ -43,6 +43,7 @@ fn main() {
     let mut frame = 0u32;
     let demo = std::env::var_os("VOXEL_M0_DEMO").is_some();
     let mut mouse_pos: Option<(f64, f64)> = None;
+    let capture_dir = std::env::var_os("VOXEL_CAPTURE_DIR").map(std::path::PathBuf::from);
     let mut pending_snapshot = None;
 
     event_loop.run(move |event, elwt| {
@@ -228,16 +229,23 @@ fn main() {
                         g.tick();
                         pending_snapshot = Some(frame + 1);
                     }
-                    if frame == 3 || (demo && frame == 45) || pending_snapshot.is_some() {
-                        let tag = if g.camera.mode == core_slice::SliceMode::Horizontal {
+                    let want_normal = frame == 3 || frame == 8 || pending_snapshot.is_some();
+                    if want_normal {
+                        let tag = if g.camera.in_cave() {
+                            "cave"
+                        } else if g.camera.mode == core_slice::SliceMode::Horizontal {
                             "horizontal"
                         } else {
                             "vertical"
                         };
-                        let _ = std::fs::write(
-                            format!("D:/DSHWorkSpace/voxel-slice-game/m1-{tag}-{frame}.ppm"),
-                            buffer.to_ppm(),
-                        );
+                        let path = if let Some(dir) = &capture_dir {
+                            dir.join(format!("m1-{tag}-{frame}.ppm"))
+                        } else {
+                            std::path::PathBuf::from(format!(
+                                "D:/DSHWorkSpace/voxel-slice-game/m1-{tag}-{frame}.ppm"
+                            ))
+                        };
+                        let _ = std::fs::write(path, buffer.to_ppm());
                     }
                     pending_snapshot = None;
                 }
