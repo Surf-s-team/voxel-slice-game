@@ -1,5 +1,8 @@
-//! 单 atlas + 单次 instanced draw call 的 2D 切片渲染器（wgpu）。
+//! 单 atlas + 单次 instanced draw call 的 2D 投影渲染器（wgpu）。
 //! 32 字节/实例；10 万可见格 ≈ 3.2MB 上传，SVG 风格像素贴图图集由 game 侧提供。
+//! CPU 侧 `FrameBuffer` 与 GPU 管线共用同一套 atlas 与 `core_slice::SliceCamera::sample`
+//! 投影规则：水平 = 从天空向 -Y 俯视的顶层可见块；垂直 = 从屏幕外侧向世界内部看的
+//! 第一命中块（详见 `core_slice` 模块文档）。
 
 use bytemuck::{Pod, Zeroable};
 
@@ -315,10 +318,16 @@ impl FrameBuffer {
         self.draw_slice_with_marker(world, camera, half_w, half_h, atlas, None, None);
     }
 
-    /// 在切片之上叠加玩家标记，方便无头验收与调试。
+    /// 在投影画面之上叠加玩家标记，方便无头验收与调试。
     /// `zoom` 传 Some((tile_px, half_w, half_h)) 时按运行时缩放绘制；None 保持旧 16px 行为。
     /// `half_w/half_h` 为相机中心格半径（与 `camera.screen_cell_to_plane` 一致），
     /// `zoom.1/zoom.2` 为当前视口与缩放对应的可见格半径。
+    ///
+    /// 玩家标记画在玩家位置经 `world_to_plane` 投影得到的屏幕格：
+    /// * 未被遮挡（从天空俯视时玩家列上方没有更近的可见块；侧视时第一命中块不在玩家之前）
+    ///   → 亮黄色实心方块；
+    /// * 被更近的方块挡住 → 橙色描边（仅描边，中间保留地形像素）。
+    /// 标记格落在视口外（含负坐标）时直接跳过，不 panic。
     pub fn draw_slice_with_marker(
         &mut self,
         world: &core_world::VoxelWorld,
@@ -368,8 +377,8 @@ impl FrameBuffer {
                 }
             }
         }
-        // 玩家标记：水平俯视投影到玩家 (x,z) 屏幕格；垂面按切片层投影，
-        // 不在当前切片层时用亮边提示玩家在剖面之外。
+        // 玩家标记：两种模式都按 world_to_plane 投影到玩家所在屏幕格；
+        // 若该格的投影命中块比玩家更靠近相机，则玩家被遮挡，只画橙色描边。
         if let Some(p) = marker {
             let plane = camera.world_to_plane(p[0], p[1], p[2]);
             let [mu, mv] = match plane {
@@ -381,29 +390,46 @@ impl FrameBuffer {
             };
             let mx = mu - camera.center[0] + view_half_w;
             let my = mv - camera.center[1] + view_half_h;
-            let on_slice = plane.is_some();
-            let color = if on_slice { [255, 220, 80] } else { [255, 120, 60] };
-            let x0 = mx as usize * tile_px as usize;
-            let y0 = my as usize * tile_px as usize;
-            let inset = (tile_px / 8).max(1) as usize;
-            let edge_w = (tile_px / 4).max(1) as usize;
-            for dy in inset..tile_px as usize - inset {
-                for dx in inset..tile_px as usize - inset {
+            // 视口外的标记格（包括负坐标）直接跳过，避免无符号下溢。
+            if mx < 0 || my < 0 || mx >= view_half_w * 2 || my >= view_half_h * 2 {
+                return;
+            }
+            let occluded = match camera.mode {
+                core_slice::SliceMode::Horizontal => {
+                    // 俯视：玩家列上存在比玩家更靠近天空相机的可见块（即位于玩家之上）。
+                    match camera.visible_block_in_column(world, p[0], p[2]) {
+                        Some((hit_y, _)) => hit_y > p[1],
+                        None => false,
+                    }
+                }
+                core_slice::SliceMode::Vertical => {
+                    // 侧视：玩家所在屏幕格的第一命中块位于玩家深度之前（更靠近相机）。
+                    match camera.sample(world, mu, mv) {
+                        Some(s) => s.depth < camera.ray_depth(p),
+                        None => false,
+                    }
+                }
+            };
+            let color = if occluded { [255, 120, 60] } else { [255, 220, 80] };
+            let tile = tile_px as i32;
+            let x0 = mx * tile;
+            let y0 = my * tile;
+            let inset = (tile_px / 8).max(1) as i32;
+            let edge_w = (tile_px / 4).max(1) as i32;
+            for dy in inset..tile - inset {
+                for dx in inset..tile - inset {
                     let oy = y0 + dy;
                     let ox = x0 + dx;
-                    if oy >= self.height as usize || ox >= self.width as usize {
+                    if oy < 0 || ox < 0 || oy >= self.height as i32 || ox >= self.width as i32 {
                         continue;
                     }
-                    let edge = dy < inset + edge_w || dy >= tile_px as usize - inset - edge_w
-                        || dx < inset + edge_w || dx >= tile_px as usize - inset - edge_w;
-                    let o = (oy * self.width as usize + ox) * 3;
-                    if on_slice || edge {
-                        self.rgb[o..o + 3].copy_from_slice(&color);
-                    } else {
-                        for c in 0..3 {
-                            self.rgb[o + c] = (self.rgb[o + c] as f32 * 1.35) as u8;
-                        }
+                    let edge = dy < inset + edge_w || dy >= tile - inset - edge_w
+                        || dx < inset + edge_w || dx >= tile - inset - edge_w;
+                    if occluded && !edge {
+                        continue;
                     }
+                    let o = (oy as usize * self.width as usize + ox as usize) * 3;
+                    self.rgb[o..o + 3].copy_from_slice(&color);
                 }
             }
         }
@@ -609,5 +635,199 @@ mod tests {
         big.resize(960, 576, 32);
         big.draw_drop_icon_px(2, 1, core_world::BlockId::Stone.atlas_tile(true), &atlas, true, 32);
         assert!(big.rgb.iter().any(|&b| b != 0));
+    }
+
+    /// 期望的图集像素（不压暗）：tile 的 (dx,dy) 处 RGB。
+    fn atlas_px(atlas: &[u8], tile: u16, dx: usize, dy: usize) -> [u8; 3] {
+        let t = tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
+        let px = (t % ATLAS_COLS) as usize * TILE_PX as usize + dx;
+        let py = (t / ATLAS_COLS) as usize * TILE_PX as usize + dy;
+        let i = (py * ATLAS_SIZE as usize + px) * 4;
+        [atlas[i], atlas[i + 1], atlas[i + 2]]
+    }
+
+    fn fb_px(fb: &FrameBuffer, x: usize, y: usize) -> [u8; 3] {
+        let o = (y * fb.width as usize + x) * 3;
+        [fb.rgb[o], fb.rgb[o + 1], fb.rgb[o + 2]]
+    }
+
+    #[test]
+    fn draw_horizontal_is_true_top_down_regardless_of_player_height() {
+        use core_slice::{Facing, SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        for x in -6..=6 {
+            for z in -6..=6 {
+                world.set_block(x, 3, z, BlockId::Stone);
+            }
+        }
+        // 远处高柱：只有从天空俯视才会看到柱顶树叶，而不是玩家层或地面
+        for y in 4..=20 {
+            world.set_block(3, y, 0, BlockId::Wood);
+        }
+        world.set_block(3, 21, 0, BlockId::Leaves);
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 1, 0]); // 玩家埋在地下
+        let mut fb = FrameBuffer::new(256, 192); // half_w=8, half_h=6 @ 16px
+        fb.draw_slice(&world, &cam, 8, 6, &atlas);
+        // 柱顶格 (u=3, v=0) -> 屏幕 (11, 6)，显示顶面树叶、全亮（无剖面/洞穴压暗）
+        let cell = cam.plane_to_screen_cell(3, 0, 8, 6);
+        assert_eq!(cell, [11, 6]);
+        for (dx, dy) in [(0, 0), (8, 8), (15, 15)] {
+            assert_eq!(
+                fb_px(&fb, 11 * 16 + dx, 6 * 16 + dy),
+                atlas_px(&atlas, BlockId::Leaves.atlas_tile(true), dx, dy),
+                "pillar top at ({dx},{dy})"
+            );
+        }
+        // 地面格 (u=-4, v=0) -> 屏幕 (4, 6)：即使玩家在地下也显示顶面石头且不压暗
+        for (dx, dy) in [(0, 0), (7, 9), (15, 15)] {
+            assert_eq!(
+                fb_px(&fb, 4 * 16 + dx, 6 * 16 + dy),
+                atlas_px(&atlas, BlockId::Stone.atlas_tile(true), dx, dy),
+                "ground top at ({dx},{dy})"
+            );
+        }
+        // 玩家抬到高空：画面逐像素不变
+        let before = fb.rgb.clone();
+        cam.player = [0, 40, 0];
+        cam.sync_to_player();
+        cam.update_cave_mode(&world);
+        for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
+            cam.facing = facing;
+            cam.sync_to_player();
+            fb.draw_slice(&world, &cam, 8, 6, &atlas);
+            assert_eq!(fb.rgb, before, "top-down picture must not depend on player y/facing ({facing:?})");
+        }
+    }
+
+    #[test]
+    fn draw_vertical_shows_nearest_hit_full_brightness() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        // 朝南（相机在 +Z）：近处 z=3 的木板墙（x∈[-3,3]）挡住 z=-3 更宽的石墙（x∈[-5,5]）
+        for x in -3..=3 {
+            for y in 4..=9 {
+                world.set_block(x, y, 3, BlockId::Plank);
+            }
+        }
+        for x in -5..=5 {
+            for y in 4..=9 {
+                world.set_block(x, y, -3, BlockId::Stone);
+            }
+        }
+        let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
+        let mut fb = FrameBuffer::new(256, 192);
+        fb.draw_slice(&world, &cam, 8, 6, &atlas);
+        // 世界格 (0,6,3) -> 平面 [0,-6] -> 屏幕 (8, 8)：第一命中是近墙木板，侧面图集，全亮
+        let cell = cam.world_to_plane(0, 6, 3).unwrap();
+        assert_eq!(cam.plane_to_screen_cell(cell[0], cell[1], 8, 6), [8, 8]);
+        for (dx, dy) in [(0, 0), (8, 8), (15, 15)] {
+            assert_eq!(
+                fb_px(&fb, 8 * 16 + dx, 8 * 16 + dy),
+                atlas_px(&atlas, BlockId::Plank.atlas_tile(false), dx, dy),
+                "near wall at ({dx},{dy}) must be full-brightness side tile"
+            );
+        }
+        // 近墙的列范围之外 (x=5, y=6)：射线穿过空气，命中远处 z=-3 的石墙
+        let [u, v] = cam.world_to_plane(5, 6, -3).unwrap();
+        let cell = cam.plane_to_screen_cell(u, v, 8, 6);
+        assert_eq!(fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8), atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8));
+        // 两道墙都没有覆盖的列 (x=7, y=6)：射线无命中 → 保持背景色
+        let [u, v] = cam.world_to_plane(7, 6, -3).unwrap();
+        let cell = cam.plane_to_screen_cell(u, v, 8, 6);
+        assert_eq!(fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8), [0, 0, 0]);
+        // 完全没有命中：保持背景色
+        assert_eq!(fb_px(&fb, 1, 1), [0, 0, 0]);
+    }
+
+    #[test]
+    fn draw_marker_yellow_when_visible_orange_outline_when_occluded() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        for x in -6..=6 {
+            for z in -6..=6 {
+                world.set_block(x, 3, z, BlockId::Stone);
+            }
+        }
+        // 水平：玩家脚下地面之上 → 未被遮挡，黄色实心标记
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
+        let mut fb = FrameBuffer::new(256, 192);
+        fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(cam.player), None);
+        let c = cam.plane_to_screen_cell(0, 0, 8, 6);
+        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 8, c[1] as usize * 16 + 8), [255, 220, 80]);
+        // 玩家钻到石头下面（y=1 < 命中 y=3）→ 被遮挡，只画橙色描边，中间保留地形像素
+        cam.player = [0, 1, 0];
+        cam.sync_to_player();
+        fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(cam.player), None);
+        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 8, c[1] as usize * 16 + 8), atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8));
+        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 2, c[1] as usize * 16 + 2), [255, 120, 60]);
+
+        // 垂直：玩家 (0,6,0)，朝南；z=3 的墙挡在相机与玩家之间 → 橙色描边
+        let mut vworld = VoxelWorld::new();
+        for x in -3..=3 {
+            for y in 4..=9 {
+                vworld.set_block(x, y, 3, BlockId::Plank);
+                vworld.set_block(x, y, -3, BlockId::Stone);
+            }
+        }
+        let vcam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
+        let cell = vcam.plane_to_screen_cell(0, -6, 8, 6);
+        assert_eq!(cell, [8, 8]);
+        fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some(vcam.player), None);
+        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 + 8), atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 8, 8));
+        assert_eq!(fb_px(&fb, 8 * 16 + 2, 8 * 16 + 2), [255, 120, 60], "hidden player gets orange outline");
+        // 移走近墙：玩家所在格的第一命中变为身后的石块（在玩家深度之后）→ 玩家可见，黄色实心
+        for x in -3..=3 {
+            for y in 4..=9 {
+                vworld.set_block(x, y, 3, BlockId::Air);
+            }
+        }
+        fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some(vcam.player), None);
+        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 + 8), [255, 220, 80]);
+    }
+
+    #[test]
+    fn draw_marker_outside_viewport_does_not_panic() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::VoxelWorld;
+        let atlas = build_atlas_rgba();
+        let world = VoxelWorld::new();
+        for mode in [SliceMode::Horizontal, SliceMode::Vertical] {
+            let cam = SliceCamera::new(mode, [0, 6, 0]);
+            let mut fb = FrameBuffer::new(256, 192);
+            // 基准：不画标记
+            fb.draw_slice(&world, &cam, 8, 6, &atlas);
+            let baseline = fb.rgb.clone();
+            // 缩放后可见半径小于相机中心半径：标记格为负屏幕坐标 → 跳过
+            fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(cam.player), Some((16, 100, 100)));
+            assert_eq!(fb.rgb, baseline, "{mode:?}");
+            // 标记格的屏幕坐标落在视口外（负坐标或超出右下边界）→ 跳过
+            let markers: &[[i32; 3]] = match mode {
+                SliceMode::Horizontal => &[[-500, 6, 0], [0, 6, -500], [500, 6, 0], [0, 6, 500]],
+                SliceMode::Vertical => &[
+                    // 垂直投影只看 (u, v)：u=x=±500 或 v=−y=±500 落在视口外；
+                    // 深度 z=±500 不影响屏幕格（[0,6,±500] 与玩家投影到同一格，属视口内）。
+                    [-500, 6, 0],
+                    [500, 6, 0],
+                    [500, 6, 500],
+                    [0, 500, 0],
+                    [0, -500, 0],
+                    [0, 500, 500],
+                ],
+            };
+            for &marker in markers {
+                fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(marker), Some((16, 8, 6)));
+                assert_eq!(fb.rgb, baseline, "{mode:?} marker {marker:?}");
+            }
+            // 大缩放档（32px）下在视口内的标记正常绘制
+            let mut big = FrameBuffer::with_tile_px(512, 384, 32);
+            big.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(cam.player), Some((32, 8, 6)));
+            assert!(big.rgb.iter().any(|&b| b != 0), "{mode:?}");
+        }
     }
 }

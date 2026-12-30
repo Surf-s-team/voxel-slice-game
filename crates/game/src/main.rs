@@ -128,10 +128,7 @@ fn main() {
                         KeyCode::Tab => Some(platform::Action::ToggleSliceMode),
                         KeyCode::KeyR => Some(platform::Action::RotateFacing),
                         KeyCode::Space => Some(platform::Action::Jump),
-                        KeyCode::BracketLeft | KeyCode::PageDown => {
-                            Some(platform::Action::SliceDown)
-                        }
-                        KeyCode::BracketRight | KeyCode::PageUp => Some(platform::Action::SliceUp),
+                        // `[`/`]`（SliceDown/SliceUp）已废弃：两种视图都是无剖切面的有向投影。
                         KeyCode::KeyQ => Some(platform::Action::SelectPrev),
                         KeyCode::KeyE => Some(platform::Action::SelectNext),
                         KeyCode::KeyF => Some(platform::Action::Mine),
@@ -371,7 +368,7 @@ fn main() {
 
 fn title(tile_px: u32) -> String {
     format!(
-        "Voxel Slice — 俯视投影/洞穴模式 | 缩放 {:.2}x ({}px/格) | +/- 或滚轮缩放, F10 重置",
+        "Voxel Slice — 俯视/侧视投影 | 缩放 {:.2}x ({}px/格) | Tab 切换视图, R 旋转, +/- 或滚轮缩放, F10 重置",
         zoom_factor(tile_px),
         tile_px,
     )
