@@ -2,13 +2,17 @@
 //! - 只把「种子 + 玩家改动过的区块」写盘，未改动区块读档时按种子重新生成 → 无限世界、小存档；
 //! - 流式加载/卸载：以玩家为中心按区块半径加载，走远后卸载（已改动的区块保留在内存中直到存档）。
 
+use crate::inventory::InventorySave;
 use crate::{generate_chunk, surface_height, GenConfig};
-use core_world::{BlockId, Chunk, ChunkPos, VoxelWorld, CHUNK_SIZE, CHUNK_VOLUME};
+use core_world::{Chunk, ChunkPos, VoxelWorld, CHUNK_SIZE, CHUNK_VOLUME};
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
-pub const SAVE_MAGIC: &[u8; 8] = b"VXSL0002";
+/// 当前存档魔数：含玩家背包段（快捷栏 9 + 背包 27）。
+pub const SAVE_MAGIC: &[u8; 8] = b"VXSL0003";
+/// M2 旧版存档魔数（无背包段），仍可读取。
+pub const SAVE_MAGIC_V2: &[u8; 8] = b"VXSL0002";
 /// M1 旧版存档魔数（无生存状态），仍可读取。
 pub const SAVE_MAGIC_V1: &[u8; 8] = b"VXSL0001";
 
@@ -18,6 +22,9 @@ pub struct PlayerSave {
     pub pos: [f32; 3],
     pub selected: u8,
     pub slice_mode: u8,
+    /// VXSL0003 存档携带的完整背包；旧版存档（VXSL0001/VXSL0002）为 None，
+    /// 由 `Game::load_from` 按默认初始背包填充。
+    pub inventory: Option<InventorySave>,
 }
 
 /// 区块流式管理器：决定加载哪些区块、何时卸载。
@@ -126,6 +133,9 @@ pub fn encode_save(world: &VoxelWorld, cfg: GenConfig, player: PlayerSave) -> Ve
     push_f32(&mut buf, player.pos[2]);
     buf.push(player.selected);
     buf.push(player.slice_mode);
+    // VXSL0003：玩家背包段（9 + 27 格，固定 144 字节）写在改动区块之前，
+    // 这样 v1/v2 解析器 ignore 尾部时不会把背包字节误认成区块列表。
+    player.inventory.unwrap_or_default().encode_into(&mut buf);
     // 只写 modified 区块；每个区块只存非零方块，用稀疏列表压缩
     let modified: Vec<&Chunk> = world.modified_chunks().collect();
     push_u32(&mut buf, modified.len() as u32);
@@ -151,11 +161,16 @@ pub fn encode_save(world: &VoxelWorld, cfg: GenConfig, player: PlayerSave) -> Ve
 }
 
 /// 反序列化存档：返回 (世界, 生成配置, 玩家)。
-/// 兼容 v1/v2；尾部若存在扩展段则忽略。
+/// 兼容 v1/v2/v3；v1/v2 没有背包段，`inventory` 返回 None。
 pub fn decode_save(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave)> {
-    if data.len() < 8 || (&data[..8] != SAVE_MAGIC && &data[..8] != SAVE_MAGIC_V1) {
+    if data.len() < 8
+        || (&data[..8] != SAVE_MAGIC
+            && &data[..8] != SAVE_MAGIC_V2
+            && &data[..8] != SAVE_MAGIC_V1)
+    {
         return None;
     }
+    let has_inventory = &data[..8] == SAVE_MAGIC;
     let mut off = 8usize;
     let seed = read_u32(data, &mut off)?;
     let sea_level = read_i32(data, &mut off)?;
@@ -167,6 +182,11 @@ pub fn decode_save(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave)> {
     off += 1;
     let slice_mode = *data.get(off)?;
     off += 1;
+    let inventory = if has_inventory {
+        Some(InventorySave::decode_from(data, &mut off)?)
+    } else {
+        None
+    };
     let count = read_u32(data, &mut off)?;
     let mut world = VoxelWorld::new();
     for _ in 0..count {
@@ -200,6 +220,7 @@ pub fn decode_save(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave)> {
             pos: [px, py, pz],
             selected,
             slice_mode,
+            inventory,
         },
     ))
 }
@@ -234,6 +255,7 @@ pub fn verify_chunk_matches_generator(world: &VoxelWorld, cfg: GenConfig, pos: C
 
 #[cfg(test)]
 mod tests {
+    use core_world::BlockId;
     use super::*;
 
     #[test]
@@ -278,6 +300,7 @@ mod tests {
             pos: [12.5, 9.0, -3.25],
             selected: 4,
             slice_mode: 1,
+            inventory: Some(InventorySave::starting()),
         };
         let data = encode_save(&world, cfg, player);
         let (w2, cfg2, p2) = decode_save(&data).expect("decode");
@@ -300,6 +323,50 @@ mod tests {
     fn corrupt_or_foreign_file_is_rejected() {
         assert!(decode_save(b"not a save").is_none());
         assert!(decode_save(b"VXSL0001").is_none());
+    }
+
+    #[test]
+    fn save_preserves_modified_inventory_and_legacy_saves_decode() {
+        use crate::inventory::{ItemStack, BACKPACK_SLOTS, HOTBAR_SLOTS};
+
+        let cfg = GenConfig::default();
+        let world = VoxelWorld::new();
+        let mut inv = InventorySave::starting();
+        inv.hotbar[0] = ItemStack::new(BlockId::OreIron, 999);
+        inv.hotbar[8] = ItemStack::new(BlockId::Stone, 12);
+        inv.backpack[BACKPACK_SLOTS - 1] = ItemStack::new(BlockId::OreCoal, 37);
+        let player = PlayerSave {
+            pos: [1.5, 9.0, 2.5],
+            selected: 8,
+            slice_mode: 0,
+            inventory: Some(inv),
+        };
+        let data = encode_save(&world, cfg, player);
+        assert_eq!(&data[..8], SAVE_MAGIC);
+        let (_, _, decoded) = decode_save(&data).expect("decode v3");
+        assert_eq!(decoded.inventory, Some(inv));
+        assert_eq!(decoded.inventory.unwrap().hotbar.len(), HOTBAR_SLOTS);
+
+        // 旧版 VXSL0001 / VXSL0002 存档：头部之后直接是 u32 改动区块数，无背包段。
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(SAVE_MAGIC_V2);
+        legacy.extend_from_slice(&cfg.seed.to_le_bytes());
+        legacy.extend_from_slice(&cfg.sea_level.to_le_bytes());
+        legacy.extend_from_slice(&cfg.base_height.to_le_bytes());
+        legacy.extend_from_slice(&player.pos[0].to_le_bytes());
+        legacy.extend_from_slice(&player.pos[1].to_le_bytes());
+        legacy.extend_from_slice(&player.pos[2].to_le_bytes());
+        legacy.push(player.selected);
+        legacy.push(player.slice_mode);
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        let (_, _, old) = decode_save(&legacy).expect("decode v2");
+        assert_eq!(old.inventory, None);
+        assert_eq!(old.selected, 8);
+        assert_eq!(old.pos, player.pos);
+
+        legacy[..8].copy_from_slice(SAVE_MAGIC_V1);
+        let (_, _, old1) = decode_save(&legacy).expect("decode v1");
+        assert_eq!(old1.inventory, None);
     }
 
     #[test]

@@ -36,6 +36,7 @@ fn main() {
     let mut frame = 0u32;
     let demo = std::env::var_os("VOXEL_M0_DEMO").is_some();
     let mut mouse_cell: Option<(i32, i32)> = None;
+    let mut mouse_px: Option<(u32, u32)> = None;
     let mut pending_snapshot = None;
 
     event_loop.run(move |event, elwt| {
@@ -43,6 +44,16 @@ fn main() {
         match event {
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => elwt.exit(),
+                WindowEvent::Resized(size) => {
+                    let w = size.width.max(1);
+                    let h = size.height.max(1);
+                    if surface.resize(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap()).is_err() {
+                        return;
+                    }
+                    if buffer.width != w || buffer.height != h {
+                        buffer = render_wgpu::FrameBuffer::new(w, h);
+                    }
+                }
                 WindowEvent::KeyboardInput { event, .. } => {
                     let PhysicalKey::Code(code) = event.physical_key else { return };
                     let action = match code {
@@ -78,11 +89,16 @@ fn main() {
                     }
                     if let Some(a) = action {
                         if event.state.is_pressed() {
-                            if !down.contains(&a) {
+                            let was_down = down.contains(&a);
+                            if !was_down {
                                 down.push(a);
                             }
                             if a == platform::Action::ToggleSliceMode {
                                 pending_snapshot = Some(frame + 1);
+                            }
+                            if a == platform::Action::Inventory && !was_down {
+                                g.apply_input(&[]);
+                                g.toggle_inventory();
                             }
                         } else {
                             down.retain(|&x| x != a);
@@ -94,9 +110,41 @@ fn main() {
                         position.x as i32 / TILE_PX as i32,
                         position.y as i32 / TILE_PX as i32,
                     ));
+                    mouse_px = Some((position.x.max(0.0) as u32, position.y.max(0.0) as u32));
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     if state.is_pressed() {
+                        let (vw, vh) = (
+                            window.inner_size().width.max(1),
+                            window.inner_size().height.max(1),
+                        );
+                        if let Some((px, py)) = mouse_px {
+                            if let Some(hit) = game::hud::slot_at(vw, vh, px, py, g.inventory_open()) {
+                                match button {
+                                    winit::event::MouseButton::Left => {
+                                        if hit.area() == game::inventory::SlotArea::Hotbar {
+                                            g.inventory.select(hit.index());
+                                        }
+                                        if g.inventory_open() {
+                                            g.inventory.click_slot(hit.area(), hit.index());
+                                        }
+                                    }
+                                    winit::event::MouseButton::Right => {
+                                        if g.inventory_open() {
+                                            g.inventory.right_click_slot(hit.area(), hit.index());
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                return;
+                            }
+                            // 背包面板打开时，点击面板空白区域也不穿透到世界
+                            if g.inventory_open()
+                                && game::hud::click_in_panel(vw, vh, px, py, true)
+                            {
+                                return;
+                            }
+                        }
                         if let Some((sx, sy)) = mouse_cell {
                             match button {
                                 winit::event::MouseButton::Left => {
@@ -111,15 +159,6 @@ fn main() {
                     }
                 }
                 WindowEvent::RedrawRequested => {
-                    if let (Some(w), Some(h)) = (
-                        NonZeroU32::new(window.inner_size().width.max(1)),
-                        NonZeroU32::new(window.inner_size().height.max(1)),
-                    ) {
-                        surface.resize(w, h).expect("resize");
-                        if buffer.width != w.get() || buffer.height != h.get() {
-                            buffer = render_wgpu::FrameBuffer::new(w.get(), h.get());
-                        }
-                    }
                     buffer.clear();
                     buffer.draw_slice_with_marker(
                         &g.world,
@@ -132,6 +171,14 @@ fn main() {
                     if let Some((sx, sy)) = mouse_cell {
                         buffer.draw_outline(sx, sy, [255, 255, 255]);
                     }
+                    game::hud::draw_inventory(
+                        &mut buffer.rgb,
+                        buffer.width,
+                        buffer.height,
+                        &atlas,
+                        &g.inventory,
+                        mouse_px,
+                    );
                     let (bw, bh) = (buffer.width, buffer.height);
                     // softbuffer 像素为 0x00RRGGBB（Win32 BI_BITFIELDS）
                     if let Ok(mut sb) = surface.buffer_mut() {
@@ -174,11 +221,11 @@ fn main() {
                 let mut steps = 0;
                 while acc_ns >= platform::SIM_DT_NS && steps < 6 {
                     g.apply_input(&down);
-                    if down.contains(&platform::Action::Mine) {
+                    if !g.inventory_open() && down.contains(&platform::Action::Mine) {
                         let (sx, sy) = mouse_cell.unwrap_or((HALF_W, HALF_H));
                         g.mine_screen_cell(sx, sy, HALF_W, HALF_H);
                     }
-                    if down.contains(&platform::Action::Place) {
+                    if !g.inventory_open() && down.contains(&platform::Action::Place) {
                         let (sx, sy) = mouse_cell.unwrap_or((HALF_W, HALF_H));
                         g.place_screen_cell(sx, sy, HALF_W, HALF_H);
                     }

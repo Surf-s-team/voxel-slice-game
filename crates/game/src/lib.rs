@@ -8,6 +8,7 @@ pub const JUMP_SPEED: f32 = 8.0; // 格/秒
 pub const TERMINAL_VY: f32 = -24.0;
 pub const STEP_HEIGHT: f32 = 1.25; // 自动跨 1 格台阶的最大抬升高度
 
+use core_gen::inventory::HOTBAR_SLOTS;
 use core_gen::save::{spawn_position, PlayerSave, Streamer};
 use core_gen::GenConfig;
 use core_slice::{Facing, SliceCamera, SliceMode};
@@ -15,18 +16,12 @@ use core_world::{BlockId, VoxelWorld};
 use platform::{Action, InputState};
 use std::path::Path;
 
-/// 玩家背包：快捷栏 9 格 + 当前选中，M1/M2 承载挖/放物品。
-#[derive(Clone, Copy, Debug)]
-pub struct ItemSlot {
-    pub block: BlockId,
-    pub count: u16,
-}
+pub mod inventory;
+pub mod hud;
+pub use inventory::{Inventory, ItemStack, SlotArea, BACKPACK_SLOTS as INVENTORY_BACKPACK_SLOTS, HOTBAR_SLOTS as INVENTORY_HOTBAR_SLOTS, STACK_LIMIT};
 
-impl Default for ItemSlot {
-    fn default() -> Self {
-        Self { block: BlockId::Air, count: 0 }
-    }
-}
+/// 兼容旧接口：`ItemSlot` 现等价于 `ItemStack`。
+pub type ItemSlot = ItemStack;
 
 pub struct Game {
     pub world: VoxelWorld,
@@ -39,8 +34,8 @@ pub struct Game {
     pub vel_y: f32,
     pub on_ground: bool,
     pub climbing: bool,
-    pub hotbar: [ItemSlot; 9],
-    pub selected: usize,
+    /// 玩家背包（快捷栏 9 格 + 背包 27 格 + 选中 + 面板状态）
+    pub inventory: Inventory,
     /// 水平模式楼层偏移（相对玩家足底），垂面模式切片深度偏移
     pub slice_offset: i32,
     /// 最近一次挖掘/放置的目标，供 UI 与测试观测
@@ -62,12 +57,6 @@ impl Game {
         let cell = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
         // 初始加载玩家周边 5x5 区块（水平视距 25 格 + 垂面视距 40 格）
         streamer.load_around(&mut world, gen, cell);
-        let mut hotbar = [ItemSlot::default(); 9];
-        hotbar[0] = ItemSlot { block: BlockId::Dirt, count: 64 };
-        hotbar[1] = ItemSlot { block: BlockId::Plank, count: 64 };
-        hotbar[2] = ItemSlot { block: BlockId::Wood, count: 64 };
-        hotbar[3] = ItemSlot { block: BlockId::Cobble, count: 64 };
-        hotbar[4] = ItemSlot { block: BlockId::Ladder, count: 64 };
         Self {
             world,
             camera: SliceCamera::new(SliceMode::Horizontal, cell),
@@ -78,8 +67,7 @@ impl Game {
             vel_y: 0.0,
             on_ground: false,
             climbing: false,
-            hotbar,
-            selected: 0,
+            inventory: Inventory::starting(),
             slice_offset: 0,
             last_target: None,
             streamer,
@@ -88,12 +76,33 @@ impl Game {
         }
     }
 
+    /// 快捷栏只读切片（兼容原 `Game.hotbar` 访问）。
+    pub fn hotbar(&self) -> &[ItemStack; HOTBAR_SLOTS] {
+        &self.inventory.hotbar
+    }
+
+    /// 当前选中快捷栏索引。
+    pub fn selected(&self) -> usize {
+        self.inventory.selected
+    }
+
+    /// 背包面板是否打开。
+    pub fn inventory_open(&self) -> bool {
+        self.inventory.open
+    }
+
+    /// 切换背包面板开/关。
+    pub fn toggle_inventory(&mut self) -> bool {
+        self.inventory.toggle_open()
+    }
+
     /// 当前玩家存档快照（M2 存档）。
     pub fn player_save(&self) -> PlayerSave {
         PlayerSave {
             pos: self.pos,
-            selected: self.selected as u8,
+            selected: self.inventory.selected as u8,
             slice_mode: if self.camera.mode == SliceMode::Vertical { 1 } else { 0 },
+            inventory: Some(self.inventory.to_save()),
         }
     }
 
@@ -109,7 +118,15 @@ impl Game {
         g.gen = gen;
         g.world = world;
         g.pos = player.pos;
-        g.selected = player.selected as usize % 9;
+        g.inventory = match player.inventory {
+            Some(save) => Inventory::from_save(save, player.selected as usize),
+            None => {
+                // VXSL0001/VXSL0002 旧存档没有背包段：按默认初始背包填充并沿用选中格。
+                let mut inv = Inventory::starting();
+                inv.select(player.selected as usize);
+                inv
+            }
+        };
         g.camera = SliceCamera::new(
             if player.slice_mode == 1 { SliceMode::Vertical } else { SliceMode::Horizontal },
             [g.pos[0].floor() as i32, g.pos[1].floor() as i32, g.pos[2].floor() as i32],
@@ -249,11 +266,12 @@ impl Game {
             self.slice_offset = (self.slice_offset - 1).max(-12);
         }
         if self.input.just_pressed(Action::SelectPrev) {
-            self.selected = (self.selected + 8) % 9;
+            self.inventory.select_prev();
         }
         if self.input.just_pressed(Action::SelectNext) {
-            self.selected = (self.selected + 1) % 9;
+            self.inventory.select_next();
         }
+        // Action::Inventory 的开关在 main.rs 按键上升沿立即执行；这里不重复切换。
 
         let horizontal = self.camera.mode == SliceMode::Horizontal;
         let ix = (self.input.is_down(Action::MoveRight) as i32)
@@ -374,7 +392,7 @@ impl Game {
         }
     }
 
-    /// 挖掘指定 3D 方块，掉落进快捷栏（同物品堆叠）。返回被挖掉的方块。
+    /// 挖掘指定 3D 方块，掉落进背包（hotbar 优先，满则进 27 格背包）。返回被挖掉的方块。
     pub fn mine_at(&mut self, pos: [i32; 3]) -> BlockId {
         let id = self.world.get_block(pos[0], pos[1], pos[2]);
         if id == BlockId::Air || id == BlockId::Bedrock {
@@ -383,21 +401,13 @@ impl Game {
         }
         self.world.set_block(pos[0], pos[1], pos[2], BlockId::Air);
         if id != BlockId::Water {
-            let idx = self.hotbar.iter().position(|s| s.block == id && s.count < 999)
-                .or_else(|| self.hotbar.iter().position(|s| s.count == 0));
-            if let Some(i) = idx {
-                let s = &mut self.hotbar[i];
-                if s.count == 0 {
-                    s.block = id;
-                }
-                s.count += 1;
-            }
+            self.inventory.add_mined(id, 1);
         }
         self.last_target = Some(pos);
         id
     }
 
-    /// 放置当前选中快捷栏方块（不能与玩家 AABB 重叠）。
+    /// 放置当前选中快捷栏方块（不能与玩家 AABB 重叠，消耗选中格）。
     pub fn place_at(&mut self, pos: [i32; 3], block: BlockId) -> bool {
         if block == BlockId::Air || block == BlockId::Bedrock {
             return false;
@@ -417,12 +427,8 @@ impl Game {
         if block.is_solid() && overlap {
             return false;
         }
-        let slot = self.hotbar.get_mut(self.selected).filter(|s| s.block == block && s.count > 0);
-        if let Some(s) = slot {
-            s.count -= 1;
-            if s.count == 0 {
-                s.block = BlockId::Air;
-            }
+        if !self.inventory.consume_selected(block, 1) {
+            return false;
         }
         self.world.set_block(pos[0], pos[1], pos[2], block);
         self.last_target = Some(pos);
@@ -444,7 +450,8 @@ impl Game {
         } else {
             above
         };
-        let block = self.hotbar[self.selected].block;
+        self.inventory.refill_selected_from_backpack();
+        let block = self.inventory.selected_block();
         self.place_at(place, block)
     }
 }
@@ -560,12 +567,12 @@ mod tests {
         let mined = g.mine_at([2, 5, 2]);
         assert_eq!(mined, BlockId::Stone);
         assert_eq!(g.world.get_block(2, 5, 2), BlockId::Air);
-        assert_eq!(g.hotbar.iter().filter(|s| s.block == BlockId::Stone).count(), 1);
-        let old = g.selected;
-        g.selected = g.hotbar.iter().position(|s| s.block == BlockId::Stone).unwrap();
+        assert_eq!(g.inventory.hotbar.iter().filter(|s| s.block == BlockId::Stone).count(), 1);
+        let old = g.inventory.selected;
+        g.inventory.selected = g.inventory.hotbar.iter().position(|s| s.block == BlockId::Stone).unwrap();
         assert!(g.place_at([2, 5, 2], BlockId::Stone));
         assert_eq!(g.world.get_block(2, 5, 2), BlockId::Stone);
-        g.selected = old;
+        g.inventory.selected = old;
     }
 
     #[test]
@@ -607,10 +614,15 @@ mod tests {
         let dir = std::env::temp_dir().join("voxel_slice_m2_rollback_test.sav");
         let mut g = ground_game();
         g.world.set_block(3, 7, 4, BlockId::Plank);
+        g.inventory.hotbar[0] = ItemStack::new(BlockId::OreIron, 999);
+        g.inventory.backpack[5] = ItemStack::new(BlockId::OreCoal, 17);
+        g.inventory.select(3);
         g.save_to(&dir).unwrap();
         let loaded = Game::load_from(&dir).unwrap();
         assert_eq!(loaded.world.get_block(3, 7, 4), BlockId::Plank);
         assert_eq!(loaded.gen.seed, g.gen.seed);
+        assert_eq!(loaded.inventory.to_save(), g.inventory.to_save());
+        assert_eq!(loaded.inventory.selected, 3);
         let _ = std::fs::remove_file(&dir);
     }
 
@@ -620,5 +632,66 @@ mod tests {
         assert!(g.world.contains_chunk(ChunkPos::new(0, 0, 0)));
         assert!(g.world.contains_chunk(ChunkPos::new(-1, 0, -1)));
         assert!(g.world.contains_chunk(ChunkPos::new(1, 0, 1)));
+    }
+
+    #[test]
+    fn legacy_v2_save_loads_with_default_inventory() {
+        use core_gen::save::SAVE_MAGIC_V2;
+
+        let dir = std::env::temp_dir().join("voxel_slice_legacy_v2_test.sav");
+        let g = ground_game();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(SAVE_MAGIC_V2);
+        legacy.extend_from_slice(&g.gen.seed.to_le_bytes());
+        legacy.extend_from_slice(&g.gen.sea_level.to_le_bytes());
+        legacy.extend_from_slice(&g.gen.base_height.to_le_bytes());
+        legacy.extend_from_slice(&g.pos[0].to_le_bytes());
+        legacy.extend_from_slice(&g.pos[1].to_le_bytes());
+        legacy.extend_from_slice(&g.pos[2].to_le_bytes());
+        legacy.push(2u8); // selected
+        legacy.push(0u8); // slice_mode
+        legacy.extend_from_slice(&0u32.to_le_bytes()); // modified chunk count
+        std::fs::write(&dir, &legacy).unwrap();
+        let loaded = Game::load_from(&dir).unwrap();
+        assert_eq!(loaded.inventory.to_save(), Inventory::starting().to_save());
+        assert_eq!(loaded.inventory.selected, 2);
+        assert_eq!(loaded.inventory_open(), false);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn mining_fills_hotbar_then_backpack_and_place_consumes_selected() {
+        let mut g = ground_game();
+        let mut inv = Inventory::starting();
+        for i in 0..HOTBAR_SLOTS {
+            inv.hotbar[i] = ItemStack::new(BlockId::Stone, 999);
+        }
+        for i in 0..INVENTORY_BACKPACK_SLOTS - 1 {
+            inv.backpack[i] = ItemStack::new(BlockId::Stone, 999);
+        }
+        inv.select(0);
+        g.inventory = inv;
+        assert_eq!(g.mine_at([2, 5, 2]), BlockId::Stone);
+        assert_eq!(
+            g.inventory.backpack[INVENTORY_BACKPACK_SLOTS - 1],
+            ItemStack::new(BlockId::Stone, 1)
+        );
+        assert!(g.place_at([2, 5, 2], BlockId::Stone));
+        assert_eq!(g.inventory.hotbar[0].count, 998);
+        assert_eq!(g.inventory.backpack[INVENTORY_BACKPACK_SLOTS - 1].count, 1);
+    }
+
+    #[test]
+    fn inventory_action_toggles_panel_without_moving_player() {
+        let mut g = ground_game();
+        let x0 = g.pos[0];
+        assert!(!g.inventory_open());
+        assert!(g.toggle_inventory());
+        g.tick();
+        assert!(g.inventory_open());
+        assert_eq!(g.pos[0], x0);
+        assert!(!g.toggle_inventory());
+        g.tick();
+        assert!(!g.inventory_open());
     }
 }
