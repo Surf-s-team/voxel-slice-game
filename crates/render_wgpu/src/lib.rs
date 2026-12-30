@@ -4,6 +4,11 @@
 use bytemuck::{Pod, Zeroable};
 
 pub const TILE_PX: u32 = 16;
+/// 运行时缩放的每格像素范围与默认档（8..=48，步长 4；16 为默认 1.0x）。
+pub const MIN_TILE_PX: u32 = 8;
+pub const MAX_TILE_PX: u32 = 48;
+pub const TILE_PX_STEP: u32 = 4;
+pub const DEFAULT_TILE_PX: u32 = 16;
 pub const ATLAS_COLS: u32 = 8;
 pub const ATLAS_ROWS: u32 = 8;
 pub const ATLAS_SIZE: u32 = TILE_PX * ATLAS_COLS; // 128x64
@@ -186,25 +191,116 @@ pub fn instance_buffer_bytes(count: u32) -> u64 {
     count as u64 * std::mem::size_of::<TileInstance>() as u64
 }
 
+/// 把任意每格像素夹取并量化到合法的缩放档位。
+pub fn clamp_tile_px(px: u32) -> u32 {
+    let px = px.clamp(MIN_TILE_PX, MAX_TILE_PX);
+    let steps = (px - MIN_TILE_PX) / TILE_PX_STEP;
+    (MIN_TILE_PX + steps * TILE_PX_STEP).min(MAX_TILE_PX)
+}
+
+/// 缩放倍率（默认 16px/格 == 1.0x）。
+pub fn zoom_factor(tile_px: u32) -> f32 {
+    tile_px as f32 / DEFAULT_TILE_PX as f32
+}
+
+/// 相对缩放：delta > 0 放大、delta < 0 缩小；夹取到 [MIN_TILE_PX, MAX_TILE_PX]。
+pub fn zoom_step(tile_px: u32, delta: i32) -> u32 {
+    let cur = clamp_tile_px(tile_px) as i32;
+    let next = cur.saturating_add(delta.saturating_mul(TILE_PX_STEP as i32));
+    clamp_tile_px(next.max(0) as u32)
+}
+
+/// 视口与缩放共同决定可见格半径（每侧至少 1 格，避免 0 尺寸视口相除/空绘制）。
+pub fn viewport_half_extents(viewport_w: u32, viewport_h: u32, tile_px: u32) -> (i32, i32) {
+    let tile_px = clamp_tile_px(tile_px).max(1);
+    (
+        ((viewport_w / tile_px) / 2).max(1) as i32,
+        ((viewport_h / tile_px) / 2).max(1) as i32,
+    )
+}
+
+/// 屏幕像素 -> 屏幕格坐标（渲染与拾取共用同一套换算）。
+pub fn screen_pixel_to_cell(x: f64, y: f64, tile_px: u32) -> (i32, i32) {
+    let t = clamp_tile_px(tile_px) as f64;
+    ((x / t).floor() as i32, (y / t).floor() as i32)
+}
+
+/// 屏幕格坐标 -> 该格左上角屏幕像素。
+pub fn cell_to_screen_pixel(sx: i32, sy: i32, tile_px: u32) -> (u32, u32) {
+    let t = clamp_tile_px(tile_px) as i32;
+    (sx.saturating_mul(t).max(0) as u32, sy.saturating_mul(t).max(0) as u32)
+}
+
+/// 缩放时锚定某个像素点（通常是鼠标光标）：先换算到世界平面格，再用新缩放
+/// 让该格仍落在同一像素位置，从而保证视野/指向格不漂移。
+/// 返回新的相机中心平面格坐标。
+pub fn center_for_zoom_anchor(
+    center: [i32; 2],
+    half_w: i32,
+    half_h: i32,
+    anchor_px: (f64, f64),
+    old_tile_px: u32,
+    new_tile_px: u32,
+) -> [i32; 2] {
+    let old_t = clamp_tile_px(old_tile_px) as f64;
+    let new_tile_px = clamp_tile_px(new_tile_px);
+    let new_t = new_tile_px as f64;
+    // 新视口由原视口像素尺寸 / 新每格像素推出，保持渲染与鼠标共用 half_extents。
+    let (new_half_w, new_half_h) = viewport_half_extents(
+        (half_w.max(1) as u32) * clamp_tile_px(old_tile_px) * 2,
+        (half_h.max(1) as u32) * clamp_tile_px(old_tile_px) * 2,
+        new_tile_px,
+    );
+    let (ax, ay) = anchor_px;
+    // 锚点像素所属的平面格 = center + floor(ax/old_t) - half_w
+    let u = center[0] as f64 + (ax / old_t).floor() - half_w as f64;
+    let v = center[1] as f64 + (ay / old_t).floor() - half_h as f64;
+    // 新中心让该格在新缩放下仍处于同一格像素位置
+    let cx = u + new_half_w as f64 - (ax / new_t).floor();
+    let cy = v + new_half_h as f64 - (ay / new_t).floor();
+    [cx.round() as i32, cy.round() as i32]
+}
+
 /// CPU 侧 2D 切片帧缓冲：与 GPU 管线使用同一套 atlas 与投影规则。
 /// 既可做窗口像素呈现，也可在接入 wgpu 前用于无头验收与调试导出。
 pub struct FrameBuffer {
     pub width: u32,
     pub height: u32,
+    pub tile_px: u32,
     pub rgb: Vec<u8>,
 }
 
 impl FrameBuffer {
     pub fn new(width: u32, height: u32) -> Self {
+        Self::with_tile_px(width, height, DEFAULT_TILE_PX)
+    }
+
+    pub fn with_tile_px(width: u32, height: u32, tile_px: u32) -> Self {
+        let tile_px = clamp_tile_px(tile_px);
         Self {
             width,
             height,
+            tile_px,
             rgb: vec![0; width as usize * height as usize * 3],
         }
     }
 
     pub fn clear(&mut self) {
         self.rgb.fill(0);
+    }
+
+    /// 缩放/视口变化时调整缓冲；仅在尺寸或每格像素真正变化时才重新分配。
+    pub fn resize(&mut self, width: u32, height: u32, tile_px: u32) {
+        let tile_px = clamp_tile_px(tile_px);
+        if (self.width, self.height, self.tile_px) == (width, height, tile_px) {
+            return;
+        }
+        *self = Self::with_tile_px(width, height, tile_px);
+    }
+
+    /// 当前视口 + 缩放对应的可见格半径。
+    pub fn half_extents(&self) -> (i32, i32) {
+        viewport_half_extents(self.width, self.height, self.tile_px)
     }
 
     /// 把 camera.sample 得到的可见格直接写入 RGB 缓冲。
@@ -216,10 +312,13 @@ impl FrameBuffer {
         half_h: i32,
         atlas: &[u8],
     ) {
-        self.draw_slice_with_marker(world, camera, half_w, half_h, atlas, None);
+        self.draw_slice_with_marker(world, camera, half_w, half_h, atlas, None, None);
     }
 
     /// 在切片之上叠加玩家标记，方便无头验收与调试。
+    /// `zoom` 传 Some((tile_px, half_w, half_h)) 时按运行时缩放绘制；None 保持旧 16px 行为。
+    /// `half_w/half_h` 为相机中心格半径（与 `camera.screen_cell_to_plane` 一致），
+    /// `zoom.1/zoom.2` 为当前视口与缩放对应的可见格半径。
     pub fn draw_slice_with_marker(
         &mut self,
         world: &core_world::VoxelWorld,
@@ -228,28 +327,32 @@ impl FrameBuffer {
         half_h: i32,
         atlas: &[u8],
         marker: Option<[i32; 3]>,
+        zoom: Option<(u32, i32, i32)>,
     ) {
+        let (tile_px, view_half_w, view_half_h) = zoom.unwrap_or((TILE_PX, half_w, half_h));
+        let tile_px = clamp_tile_px(tile_px);
         let horizontal = camera.mode == core_slice::SliceMode::Horizontal;
         let stride = (ATLAS_SIZE * 4) as usize;
-        for sy in 0..half_h * 2 {
-            for sx in 0..half_w * 2 {
+        for sy in 0..view_half_h * 2 {
+            for sx in 0..view_half_w * 2 {
                 let [u, v] = camera.screen_cell_to_plane(sx, sy, half_w, half_h);
                 let Some(s) = camera.sample(world, u, v) else { continue };
                 let tile = s.block.atlas_tile(horizontal) as u32 % (ATLAS_COLS * ATLAS_ROWS);
                 let px = (tile % ATLAS_COLS) as usize * TILE_PX as usize;
                 let py = (tile / ATLAS_COLS) as usize * TILE_PX as usize;
                 let shade = if s.dim { 0.55 } else { 1.0 };
-                for dy in 0..TILE_PX as usize {
-                    let oy = sy as usize * TILE_PX as usize + dy;
+                for dy in 0..tile_px as usize {
+                    let oy = sy as usize * tile_px as usize + dy;
                     if oy >= self.height as usize {
                         continue;
                     }
-                    for dx in 0..TILE_PX as usize {
-                        let ox = sx as usize * TILE_PX as usize + dx;
+                    for dx in 0..tile_px as usize {
+                        let ox = sx as usize * tile_px as usize + dx;
                         if ox >= self.width as usize {
                             continue;
                         }
-                        let ai = (py + dy) * stride + (px + dx) * 4;
+                        let ai = (py + dy * TILE_PX as usize / tile_px as usize) * stride
+                            + (px + dx * TILE_PX as usize / tile_px as usize) * 4;
                         let o = (oy * self.width as usize + ox) * 3;
                         self.rgb[o] = (atlas[ai] as f32 * shade) as u8;
                         self.rgb[o + 1] = (atlas[ai + 1] as f32 * shade) as u8;
@@ -269,21 +372,23 @@ impl FrameBuffer {
                     core_slice::SliceMode::Vertical => [p[0], -p[1]],
                 },
             };
-            let mx = mu - camera.center[0] + half_w;
-            let my = mv - camera.center[1] + half_h;
+            let mx = mu - camera.center[0] + view_half_w;
+            let my = mv - camera.center[1] + view_half_h;
             let on_slice = plane.is_some();
             let color = if on_slice { [255, 220, 80] } else { [255, 120, 60] };
-            let x0 = mx as usize * TILE_PX as usize;
-            let y0 = my as usize * TILE_PX as usize;
-            for dy in 2..TILE_PX as usize - 2 {
-                for dx in 2..TILE_PX as usize - 2 {
+            let x0 = mx as usize * tile_px as usize;
+            let y0 = my as usize * tile_px as usize;
+            let inset = (tile_px / 8).max(1) as usize;
+            let edge_w = (tile_px / 4).max(1) as usize;
+            for dy in inset..tile_px as usize - inset {
+                for dx in inset..tile_px as usize - inset {
                     let oy = y0 + dy;
                     let ox = x0 + dx;
                     if oy >= self.height as usize || ox >= self.width as usize {
                         continue;
                     }
-                    let edge = dy < 4 || dy >= TILE_PX as usize - 4
-                        || dx < 4 || dx >= TILE_PX as usize - 4;
+                    let edge = dy < inset + edge_w || dy >= tile_px as usize - inset - edge_w
+                        || dx < inset + edge_w || dx >= tile_px as usize - inset - edge_w;
                     let o = (oy * self.width as usize + ox) * 3;
                     if on_slice || edge {
                         self.rgb[o..o + 3].copy_from_slice(&color);
@@ -299,10 +404,11 @@ impl FrameBuffer {
 
     /// 在屏幕格 (sx,sy) 画一圈高亮边框，用于鼠标拾取反馈。
     pub fn draw_outline(&mut self, sx: i32, sy: i32, color: [u8; 3]) {
-        let x0 = sx as usize * TILE_PX as usize;
-        let y0 = sy as usize * TILE_PX as usize;
-        for k in 0..TILE_PX as usize {
-            for &(ox, oy) in &[(k, 0), (k, TILE_PX as usize - 1), (0, k), (TILE_PX as usize - 1, k)] {
+        let tile_px = self.tile_px;
+        let x0 = sx as usize * tile_px as usize;
+        let y0 = sy as usize * tile_px as usize;
+        for k in 0..tile_px as usize {
+            for &(ox, oy) in &[(k, 0), (k, tile_px as usize - 1), (0, k), (tile_px as usize - 1, k)] {
                 let (x, y) = (x0 + ox, y0 + oy);
                 if x < self.width as usize && y < self.height as usize {
                     let o = (y * self.width as usize + x) * 3;
@@ -344,5 +450,82 @@ mod tests {
         let buf = build_atlas_rgba();
         assert_eq!(buf.len(), ATLAS_SIZE as usize * (TILE_PX * ATLAS_ROWS) as usize * 4);
         assert!(buf.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn zoom_clamp_and_step_bounds() {
+        assert_eq!(clamp_tile_px(0), MIN_TILE_PX);
+        assert_eq!(clamp_tile_px(10), MIN_TILE_PX);
+        assert_eq!(clamp_tile_px(DEFAULT_TILE_PX), DEFAULT_TILE_PX);
+        assert_eq!(clamp_tile_px(999), MAX_TILE_PX);
+        assert_eq!(zoom_factor(DEFAULT_TILE_PX), 1.0);
+        assert_eq!(zoom_factor(MAX_TILE_PX), 3.0);
+        assert_eq!(zoom_step(DEFAULT_TILE_PX, 1), 20);
+        assert_eq!(zoom_step(DEFAULT_TILE_PX, -1), 12);
+        assert_eq!(zoom_step(MIN_TILE_PX, -100), MIN_TILE_PX);
+        assert_eq!(zoom_step(MAX_TILE_PX, 100), MAX_TILE_PX);
+        // 量化保证任意档位都落在合法集合内
+        for px in 0..=128 {
+            let c = clamp_tile_px(px);
+            assert!(c >= MIN_TILE_PX && c <= MAX_TILE_PX);
+            assert_eq!((c - MIN_TILE_PX) % TILE_PX_STEP, 0);
+        }
+    }
+
+    #[test]
+    fn screen_pixel_and_cell_roundtrip() {
+        for tile_px in (MIN_TILE_PX..=MAX_TILE_PX).step_by(TILE_PX_STEP as usize) {
+            for (sx, sy) in [(0, 0), (1, 3), (29, 17), (100, 60)] {
+                let (x, y) = cell_to_screen_pixel(sx, sy, tile_px);
+                assert_eq!(screen_pixel_to_cell(x as f64, y as f64, tile_px), (sx, sy));
+                assert_eq!(
+                    screen_pixel_to_cell(x as f64 + tile_px as f64 - 1.0, y as f64 + tile_px as f64 - 1.0, tile_px),
+                    (sx, sy)
+                );
+            }
+        }
+        assert_eq!(screen_pixel_to_cell(-1.0, -1.0, 16), (-1, -1));
+        assert_eq!(screen_pixel_to_cell(0.0, 15.0, 16), (0, 0));
+        assert_eq!(screen_pixel_to_cell(16.0, 16.0, 16), (1, 1));
+    }
+
+    #[test]
+    fn viewport_half_extents_shrink_when_zooming_in() {
+        assert_eq!(viewport_half_extents(960, 576, 8), (60, 36));
+        assert_eq!(viewport_half_extents(960, 576, 16), (30, 18));
+        assert_eq!(viewport_half_extents(960, 576, 48), (10, 6));
+        assert_eq!(viewport_half_extents(0, 0, 16), (1, 1));
+    }
+
+    #[test]
+    fn zoom_anchor_keeps_pointed_cell_stable() {
+        let (half_w, half_h) = viewport_half_extents(960, 576, 16);
+        let center0 = [100, -40];
+        let anchor = (320.0, 180.0);
+        let (ax, ay) = screen_pixel_to_cell(anchor.0, anchor.1, 16);
+        let plane0 = [center0[0] + ax - half_w, center0[1] + ay - half_h];
+        let center1 = center_for_zoom_anchor(center0, half_w, half_h, anchor, 16, 32);
+        let (half_w1, half_h1) = viewport_half_extents(960, 576, 32);
+        let (ax1, ay1) = screen_pixel_to_cell(anchor.0, anchor.1, 32);
+        let plane1 = [center1[0] + ax1 - half_w1, center1[1] + ay1 - half_h1];
+        assert_eq!(plane0, plane1);
+        // 再缩回默认档，中心回到原处
+        let center2 = center_for_zoom_anchor(center1, half_w1, half_h1, anchor, 32, 16);
+        assert_eq!(center2, center0);
+    }
+
+    #[test]
+    fn framebuffer_resize_reallocates_only_on_change() {
+        let mut fb = FrameBuffer::with_tile_px(960, 576, 16);
+        let len = fb.rgb.len();
+        fb.resize(960, 576, 16);
+        assert_eq!(fb.rgb.len(), len);
+        fb.resize(960, 576, 32);
+        assert_eq!(fb.rgb.len(), len);
+        assert_eq!(fb.tile_px, 32);
+        assert_eq!(fb.half_extents(), (15, 9));
+        fb.resize(100, 80, 32);
+        assert_eq!((fb.width, fb.height), (100, 80));
+        assert_eq!(fb.rgb.len(), 100 * 80 * 3);
     }
 }
