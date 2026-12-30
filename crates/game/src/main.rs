@@ -1,25 +1,31 @@
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::event::{Event, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ControlFlow, EventLoop};
+use winit::keyboard::{Key, KeyCode, PhysicalKey};
+use winit::window::WindowBuilder;
+
+use render_wgpu::{
+    cell_to_screen_pixel, center_for_zoom_anchor, clamp_tile_px, screen_pixel_to_cell, zoom_factor,
+    zoom_step, DEFAULT_TILE_PX,
+};
+
+const VIEW_W: u32 = 960;
+const VIEW_H: u32 = 576;
+
 fn main() {
-    use std::time::{Duration, Instant};
-    use winit::dpi::LogicalSize;
-    use winit::event::{Event, WindowEvent};
-    use winit::event_loop::{ControlFlow, EventLoop};
-    use winit::keyboard::{KeyCode, PhysicalKey};
-    use winit::window::WindowBuilder;
-    use std::num::NonZeroU32;
-
-    const VIEW_W: u32 = 960;
-    const VIEW_H: u32 = 576;
-    const TILE_PX: u32 = 16;
-    const HALF_W: i32 = (VIEW_W / TILE_PX / 2) as i32;
-    const HALF_H: i32 = (VIEW_H / TILE_PX / 2) as i32;
-
     let event_loop = EventLoop::new().expect("event loop");
-    let window = WindowBuilder::new()
-        .with_title("Voxel Slice — M2 无限地形与资源分布")
-        .with_inner_size(LogicalSize::new(VIEW_W, VIEW_H))
-        .build(&event_loop)
-        .expect("window");
-    let window = std::rc::Rc::new(window);
+    let window = Rc::new(
+        WindowBuilder::new()
+            .with_title(title(DEFAULT_TILE_PX))
+            .with_inner_size(LogicalSize::new(VIEW_W, VIEW_H))
+            .build(&event_loop)
+            .expect("window"),
+    );
+    let scale_factor = window.scale_factor();
     let ctx = softbuffer::Context::new(window.clone()).expect("softbuffer context");
     let mut surface = softbuffer::Surface::new(&ctx, window.clone()).expect("softbuffer surface");
 
@@ -31,11 +37,12 @@ fn main() {
     let mut down: Vec<platform::Action> = Vec::new();
     let mut last = Instant::now();
     let mut acc_ns: u64 = 0;
-    let mut buffer = render_wgpu::FrameBuffer::new(VIEW_W, VIEW_H);
+    let mut tile_px = DEFAULT_TILE_PX;
+    let mut buffer = render_wgpu::FrameBuffer::with_tile_px(VIEW_W, VIEW_H, tile_px);
     let atlas = render_wgpu::build_atlas_rgba();
     let mut frame = 0u32;
     let demo = std::env::var_os("VOXEL_M0_DEMO").is_some();
-    let mut mouse_cell: Option<(i32, i32)> = None;
+    let mut mouse_pos: Option<(f64, f64)> = None;
     let mut pending_snapshot = None;
 
     event_loop.run(move |event, elwt| {
@@ -45,6 +52,76 @@ fn main() {
                 WindowEvent::CloseRequested => elwt.exit(),
                 WindowEvent::KeyboardInput { event, .. } => {
                     let PhysicalKey::Code(code) = event.physical_key else { return };
+                    if event.state.is_pressed() {
+                        match code {
+                            KeyCode::F5 => {
+                                let _ = g.save_to(&save_path);
+                            }
+                            KeyCode::F9 => {
+                                if let Some(loaded) = game::Game::load_from(&save_path) {
+                                    g = loaded;
+                                }
+                            }
+                            // 小键盘加/减与 F10 重置
+                            KeyCode::NumpadAdd => {
+                                apply_zoom(
+                                    &mut tile_px,
+                                    1,
+                                    &mut g,
+                                    &buffer,
+                                    mouse_pos,
+                                    &window,
+                                );
+                            }
+                            KeyCode::NumpadSubtract => {
+                                apply_zoom(
+                                    &mut tile_px,
+                                    -1,
+                                    &mut g,
+                                    &buffer,
+                                    mouse_pos,
+                                    &window,
+                                );
+                            }
+                            KeyCode::F10 => {
+                                if tile_px != DEFAULT_TILE_PX {
+                                    apply_zoom_to(
+                                        &mut tile_px,
+                                        DEFAULT_TILE_PX,
+                                        &mut g,
+                                        &buffer,
+                                        mouse_pos,
+                                        &window,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // + / = / - / _ 覆盖中英文键盘布局（字符由 logical_key 给出）
+                    if event.state.is_pressed() {
+                        if let Key::Character(ch) = event.logical_key.as_ref() {
+                            match ch.as_ref() as &str {
+                                "+" | "=" => apply_zoom(
+                                    &mut tile_px,
+                                    1,
+                                    &mut g,
+                                    &buffer,
+                                    mouse_pos,
+                                    &window,
+                                ),
+                                "-" | "_" => apply_zoom(
+                                    &mut tile_px,
+                                    -1,
+                                    &mut g,
+                                    &buffer,
+                                    mouse_pos,
+                                    &window,
+                                ),
+                                _ => {}
+                            }
+                        }
+                    }
                     let action = match code {
                         KeyCode::KeyW | KeyCode::ArrowUp => Some(platform::Action::MoveUp),
                         KeyCode::KeyS | KeyCode::ArrowDown => Some(platform::Action::MoveDown),
@@ -63,19 +140,6 @@ fn main() {
                         KeyCode::KeyP => Some(platform::Action::Pause),
                         _ => None,
                     };
-                    if event.state.is_pressed() {
-                        match code {
-                            KeyCode::F5 => {
-                                let _ = g.save_to(&save_path);
-                            }
-                            KeyCode::F9 => {
-                                if let Some(loaded) = game::Game::load_from(&save_path) {
-                                    g = loaded;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
                     if let Some(a) = action {
                         if event.state.is_pressed() {
                             if !down.contains(&a) {
@@ -90,20 +154,32 @@ fn main() {
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
-                    mouse_cell = Some((
-                        position.x as i32 / TILE_PX as i32,
-                        position.y as i32 / TILE_PX as i32,
-                    ));
+                    mouse_pos = Some(logical_cursor(position, scale_factor));
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let steps = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => {
+                            if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 }
+                        }
+                        MouseScrollDelta::PixelDelta(p) => {
+                            let y = p.y / scale_factor;
+                            if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 }
+                        }
+                    };
+                    if steps != 0 {
+                        apply_zoom(&mut tile_px, steps, &mut g, &buffer, mouse_pos, &window);
+                    }
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     if state.is_pressed() {
-                        if let Some((sx, sy)) = mouse_cell {
+                        if let Some((half_w, half_h)) = view_half_extents(&buffer) {
+                            let (sx, sy) = pointer_cell(mouse_pos, tile_px);
                             match button {
                                 winit::event::MouseButton::Left => {
-                                    g.mine_screen_cell(sx, sy, HALF_W, HALF_H);
+                                    g.mine_screen_cell(sx, sy, half_w, half_h);
                                 }
                                 winit::event::MouseButton::Right => {
-                                    g.place_screen_cell(sx, sy, HALF_W, HALF_H);
+                                    g.place_screen_cell(sx, sy, half_w, half_h);
                                 }
                                 _ => {}
                             }
@@ -116,20 +192,21 @@ fn main() {
                         NonZeroU32::new(window.inner_size().height.max(1)),
                     ) {
                         surface.resize(w, h).expect("resize");
-                        if buffer.width != w.get() || buffer.height != h.get() {
-                            buffer = render_wgpu::FrameBuffer::new(w.get(), h.get());
-                        }
+                        buffer.resize(w.get(), h.get(), tile_px);
                     }
                     buffer.clear();
+                    let (half_w, half_h) = view_half_extents(&buffer).unwrap_or((1, 1));
                     buffer.draw_slice_with_marker(
                         &g.world,
                         &g.camera,
-                        HALF_W,
-                        HALF_H,
+                        half_w,
+                        half_h,
                         &atlas,
                         Some(g.camera.player),
+                        Some((tile_px, half_w, half_h)),
                     );
-                    if let Some((sx, sy)) = mouse_cell {
+                    if mouse_pos.is_some() {
+                        let (sx, sy) = pointer_cell(mouse_pos, tile_px);
                         buffer.draw_outline(sx, sy, [255, 255, 255]);
                     }
                     let (bw, bh) = (buffer.width, buffer.height);
@@ -174,13 +251,14 @@ fn main() {
                 let mut steps = 0;
                 while acc_ns >= platform::SIM_DT_NS && steps < 6 {
                     g.apply_input(&down);
-                    if down.contains(&platform::Action::Mine) {
-                        let (sx, sy) = mouse_cell.unwrap_or((HALF_W, HALF_H));
-                        g.mine_screen_cell(sx, sy, HALF_W, HALF_H);
-                    }
-                    if down.contains(&platform::Action::Place) {
-                        let (sx, sy) = mouse_cell.unwrap_or((HALF_W, HALF_H));
-                        g.place_screen_cell(sx, sy, HALF_W, HALF_H);
+                    if let Some((half_w, half_h)) = view_half_extents(&buffer) {
+                        let (sx, sy) = pointer_cell(mouse_pos, tile_px);
+                        if down.contains(&platform::Action::Mine) {
+                            g.mine_screen_cell(sx, sy, half_w, half_h);
+                        }
+                        if down.contains(&platform::Action::Place) {
+                            g.place_screen_cell(sx, sy, half_w, half_h);
+                        }
                     }
                     g.tick();
                     acc_ns -= platform::SIM_DT_NS;
@@ -195,4 +273,73 @@ fn main() {
         }
     })
     .expect("run");
+}
+
+fn title(tile_px: u32) -> String {
+    format!(
+        "Voxel Slice — M2 无限地形与资源分布 | 缩放 {:.2}x ({}px/格) | +/- 或滚轮缩放, F10 重置",
+        zoom_factor(tile_px),
+        tile_px,
+    )
+}
+
+fn view_half_extents(buffer: &render_wgpu::FrameBuffer) -> Option<(i32, i32)> {
+    if buffer.width == 0 || buffer.height == 0 {
+        return None;
+    }
+    Some(buffer.half_extents())
+}
+
+fn logical_cursor(position: winit::dpi::PhysicalPosition<f64>, scale_factor: f64) -> (f64, f64) {
+    let lp: LogicalPosition<f64> = position.to_logical(scale_factor);
+    (lp.x.max(0.0), lp.y.max(0.0))
+}
+
+fn pointer_cell(mouse_pos: Option<(f64, f64)>, tile_px: u32) -> (i32, i32) {
+    let (x, y) = mouse_pos.unwrap_or((0.0, 0.0));
+    screen_pixel_to_cell(x, y, tile_px)
+}
+
+fn apply_zoom(
+    tile_px: &mut u32,
+    delta: i32,
+    g: &mut game::Game,
+    buffer: &render_wgpu::FrameBuffer,
+    mouse_pos: Option<(f64, f64)>,
+    window: &winit::window::Window,
+) {
+    let next = zoom_step(*tile_px, delta);
+    apply_zoom_to(tile_px, next, g, buffer, mouse_pos, window);
+}
+
+fn apply_zoom_to(
+    tile_px: &mut u32,
+    next: u32,
+    g: &mut game::Game,
+    buffer: &render_wgpu::FrameBuffer,
+    mouse_pos: Option<(f64, f64)>,
+    window: &winit::window::Window,
+) {
+    let next = clamp_tile_px(next);
+    if next == *tile_px {
+        return;
+    }
+    let (half_w, half_h) = view_half_extents(buffer).unwrap_or((1, 1));
+    // 鼠标不在窗口内时以画面中心为锚点；居中格 (half_w, half_h) 在缩放下恒定，
+    // 因此无需改动 camera.center。
+    let Some(anchor) = mouse_pos else {
+        *tile_px = next;
+        window.set_title(&title(*tile_px));
+        return;
+    };
+    g.camera.center = center_for_zoom_anchor(
+        g.camera.center,
+        half_w,
+        half_h,
+        anchor,
+        *tile_px,
+        next,
+    );
+    *tile_px = next;
+    window.set_title(&title(*tile_px));
 }
