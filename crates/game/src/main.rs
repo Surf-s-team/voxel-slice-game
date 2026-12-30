@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -8,10 +10,11 @@ use winit::event_loop::{ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
 use winit::window::WindowBuilder;
 
+use game::i18n;
 use game::settings::{BindingId, Settings};
 use game::settings_ui::SettingsUi;
 use render_wgpu::{
-    center_for_zoom_anchor, clamp_tile_px, screen_pixel_to_cell, zoom_factor, zoom_step,
+    center_for_zoom_anchor, clamp_tile_px, screen_pixel_to_cell, zoom_step,
     DEFAULT_TILE_PX,
 };
 
@@ -27,7 +30,7 @@ fn main() {
     let event_loop = EventLoop::new().expect("event loop");
     let window = Rc::new(
         WindowBuilder::new()
-            .with_title(title(DEFAULT_TILE_PX, settings.gui_scale))
+            .with_title(title(&settings, DEFAULT_TILE_PX))
             .with_inner_size(LogicalSize::new(VIEW_W, VIEW_H))
             .build(&event_loop)
             .expect("window"),
@@ -41,6 +44,7 @@ fn main() {
         Some(_) => game::Game::new(0x2026_1229),
         None => game::Game::load_from(&save_path).unwrap_or_else(|| game::Game::new(0x2026_1229)),
     };
+    g.auto_step = settings.auto_step;
     g.streamer.radius = game::settings::effective_load_radius(settings.load_radius, VIEW_W as i32 / (2 * DEFAULT_TILE_PX as i32));
     let mut down: Vec<platform::Action> = Vec::new();
     let mut last = Instant::now();
@@ -97,7 +101,7 @@ fn main() {
                     if code == KeyCode::Escape {
                         if settings_ui.capturing {
                             settings_ui.capturing = false;
-                            settings_ui.message = "CANCELLED".to_string();
+                            settings_ui.set_message(game::i18n::FootKey::Cancelled);
                         } else if settings_open {
                             settings_open = false;
                             down.clear();
@@ -123,7 +127,8 @@ fn main() {
                         let (_consumed, changed) = settings_ui.handle_key(&mut settings, ui_key);
                         if changed {
                             let _ = settings.save_to(&settings_path);
-                            window.set_title(&title(tile_px, settings.gui_scale));
+                            window.set_title(&title(&settings, tile_px));
+                            g.auto_step = settings.auto_step;
                             sync_load_radius(&mut g, &settings, &buffer);
                         }
                         return;
@@ -137,6 +142,7 @@ fn main() {
                     if key == settings.key_of(BindingId::Load) {
                         if let Some(loaded) = game::Game::load_from(&save_path) {
                             g = loaded;
+                            g.auto_step = settings.auto_step;
                         }
                         return;
                     }
@@ -398,13 +404,8 @@ fn main() {
     .expect("run");
 }
 
-fn title(tile_px: u32, gui_scale: game::settings::GuiScale) -> String {
-    format!(
-        "Voxel Slice — 俯视/侧视投影 | 缩放 {:.2}x ({}px/格) | GUI {:.2}x | Tab 切换视图, R 旋转, +/- 或滚轮缩放, F10 重置, Esc 设置",
-        zoom_factor(tile_px),
-        tile_px,
-        gui_scale.factor(),
-    )
+fn title(settings: &Settings, tile_px: u32) -> String {
+    i18n::window_title(settings.language, tile_px, settings.gui_scale.factor())
 }
 
 fn fog_params(settings: &Settings) -> render_wgpu::FogParams {
@@ -521,7 +522,7 @@ fn apply_zoom_to(
     let (half_w, half_h) = view_half_extents(buffer).unwrap_or((1, 1));
     let Some(anchor) = mouse_pos else {
         *tile_px = next;
-        window.set_title(&title(*tile_px, settings.gui_scale));
+        window.set_title(&title(settings, *tile_px));
         sync_load_radius(g, settings, buffer);
         return;
     };
@@ -534,6 +535,6 @@ fn apply_zoom_to(
         next,
     );
     *tile_px = next;
-    window.set_title(&title(*tile_px, settings.gui_scale));
+    window.set_title(&title(settings, *tile_px));
     sync_load_radius(g, settings, buffer);
 }

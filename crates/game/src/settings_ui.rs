@@ -1,7 +1,9 @@
-//! 设置菜单：在 CPU 帧缓冲上绘制可调参数与按键绑定，并把结果持久化到 settings.toml。
-//! 无外部字体/UI 依赖：内置 5×7 ASCII 点阵字，绘制与交互共用同一套行布局。
+//! 设置菜单：在 CPU 帧缓冲上绘制可调参数、语言与按键绑定，并持久化到 settings.toml。
+//! 无外部字体/UI 依赖：英文用内置 5×7 ASCII 点阵字，中文用内置 12×12 点阵字。
 
-use crate::settings::{BindingId, FogCurve, GuiScale, Settings};
+use crate::cjk_font::CJK_FONT;
+use crate::i18n::{self, FootKey};
+use crate::settings::{BindingId, FogCurve, GuiScale, Language, Settings};
 
 /// 5×7 点阵字（每行 5 bit，bit4 为最左列）。
 const FONT: &[(u8, [u8; 7])] = &[
@@ -59,12 +61,12 @@ const FONT: &[(u8, [u8; 7])] = &[
 /// 设置菜单状态。
 #[derive(Clone, Debug)]
 pub struct SettingsUi {
-    /// 当前选中的行（见 `row_label`）
+    /// 当前选中的行（见 `row_text`）
     pub selected: usize,
     /// 正在等待捕获新按键（绑定行按 Enter 进入）
     pub capturing: bool,
-    /// 最近一次操作提示（冲突拒绝、保存成功等）
-    pub message: String,
+    /// 最近一次操作提示键（`None` 表示显示默认 ESC 提示）
+    pub message: Option<FootKey>,
 }
 
 impl Default for SettingsUi {
@@ -72,18 +74,28 @@ impl Default for SettingsUi {
         Self {
             selected: 0,
             capturing: false,
-            message: String::new(),
+            message: None,
         }
     }
 }
 
-/// 总行数：7 个参数行 + 22 个绑定行。
-pub const ROW_COUNT: usize = 7 + BindingId::ALL.len();
-const PARAM_ROWS: usize = 7;
+impl SettingsUi {
+    pub fn set_message(&mut self, key: FootKey) {
+        self.message = Some(key);
+    }
+}
+
+/// 总行数：9 个参数行 + 22 个绑定行。
+pub const ROW_COUNT: usize = 9 + BindingId::ALL.len();
+pub const PARAM_ROWS: usize = 9;
 const VISIBLE_ROWS: usize = 14;
 
 fn glyph(ch: u8) -> Option<[u8; 7]> {
     FONT.iter().find(|(c, _)| *c == ch).map(|(_, g)| *g)
+}
+
+fn cjk_glyph(ch: char) -> Option<[u16; 12]> {
+    CJK_FONT.iter().find(|(c, _)| *c == ch).map(|(_, g)| *g)
 }
 
 fn draw_char(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, ch: u8, scale: u32, color: [u8; 3]) {
@@ -107,10 +119,38 @@ fn draw_char(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, ch: u8, scale: u32,
     }
 }
 
+fn draw_cjk_char(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, ch: char, scale: u32, color: [u8; 3]) {
+    let Some(rows) = cjk_glyph(ch) else { return };
+    for gy in 0..12u32 {
+        for gx in 0..12 {
+            if rows[gy as usize] & (1 << (11 - gx)) == 0 {
+                continue;
+            }
+            for sy in 0..scale {
+                for sx in 0..scale {
+                    let px = x + gx * scale + sx;
+                    let py = y + gy * scale + sy;
+                    if px < w && py < h {
+                        let o = (py as usize * w as usize + px as usize) * 3;
+                        buf[o..o + 3].copy_from_slice(&color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 混合绘制：ASCII 用 5×7，中文/全角用 12×12，统一基线对齐。
 fn draw_text(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, text: &str, scale: u32, color: [u8; 3]) {
-    let step = 6 * scale;
-    for (i, ch) in text.bytes().enumerate() {
-        draw_char(buf, w, h, x + i as u32 * step, y, ch, scale, color);
+    let mut cx = x;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            draw_char(buf, w, h, cx, y, ch as u8, scale, color);
+            cx += 6 * scale;
+        } else {
+            draw_cjk_char(buf, w, h, cx, y.saturating_sub(5 * scale), ch, scale, color);
+            cx += 13 * scale;
+        }
     }
 }
 
@@ -142,35 +182,47 @@ const GUI_SCALES: [GuiScale; 5] = [
 ];
 
 impl SettingsUi {
-    /// 返回当前选中行的展示文本（标签 + 值）。
+    /// 返回当前选中行的展示文本（标签 + 值），按 `settings.language` 本地化。
     pub fn row_text(&self, settings: &Settings, eff_radius: i32, row: usize) -> String {
+        let lang = settings.language;
         if row < PARAM_ROWS {
             let (label, value) = match row {
-                0 => ("FOG CURVE", settings.fog_curve.name().to_string()),
-                1 => ("FOG D MAX", format!("{}", settings.fog_d_max.round() as i32)),
+                0 => (i18n::param_label(lang, row), settings.fog_curve.name().to_string()),
+                1 => (i18n::param_label(lang, row), format!("{}", settings.fog_d_max.round() as i32)),
                 2 => (
-                    "FOG NEAR",
-                    format!(
-                        "{},{},{}",
-                        settings.fog_near[0], settings.fog_near[1], settings.fog_near[2]
-                    ),
+                    i18n::param_label(lang, row),
+                    format!("{},{},{}", settings.fog_near[0], settings.fog_near[1], settings.fog_near[2]),
                 ),
                 3 => (
-                    "FOG FAR",
-                    format!(
-                        "{},{},{}",
-                        settings.fog_far[0], settings.fog_far[1], settings.fog_far[2]
-                    ),
+                    i18n::param_label(lang, row),
+                    format!("{},{},{}", settings.fog_far[0], settings.fog_far[1], settings.fog_far[2]),
                 ),
-                4 => ("FOG BLUR", format!("{}", settings.fog_sigma_max)),
-                5 => ("LOAD RADIUS", format!("{} (EFF {})", settings.load_radius, eff_radius)),
-                6 => ("GUI SCALE", format!("{:.2}X", settings.gui_scale.factor())),
+                4 => (i18n::param_label(lang, row), format!("{}", settings.fog_sigma_max)),
+                5 => (
+                    i18n::param_label(lang, row),
+                    format!("{} (EFF {})", settings.load_radius, eff_radius),
+                ),
+                6 => (i18n::param_label(lang, row), format!("{:.2}X", settings.gui_scale.factor())),
+                7 => (
+                    i18n::param_label(lang, row),
+                    match settings.language {
+                        Language::Zh => "中文".to_string(),
+                        Language::En => "EN".to_string(),
+                    },
+                ),
+                8 => (i18n::param_label(lang, row), i18n::on_off(lang, settings.auto_step).to_string()),
                 _ => unreachable!(),
             };
-            format!("{:14}: {}", label, value)
+            // 中文 12px 比英文 5px 宽，标签列按视觉宽度补空格对齐
+            let label_w = label.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
+            let pad = 14usize.saturating_sub(label_w);
+            format!("{}{}: {}", label, " ".repeat(pad), value)
         } else {
             let id = BindingId::ALL[row - PARAM_ROWS];
-            format!("{:14}: {}", id.toml_key().to_uppercase(), settings.key_of(id))
+            let label = i18n::key_label(lang, id);
+            let label_w = label.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
+            let pad = 14usize.saturating_sub(label_w);
+            format!("{}{}: {}", label, " ".repeat(pad), settings.key_of(id))
         }
     }
 
@@ -183,10 +235,7 @@ impl SettingsUi {
         let changed = if self.selected < PARAM_ROWS {
             match self.selected {
                 0 => {
-                    let i = FOG_CURVES
-                        .iter()
-                        .position(|&c| c == settings.fog_curve)
-                        .unwrap_or(0);
+                    let i = FOG_CURVES.iter().position(|&c| c == settings.fog_curve).unwrap_or(0);
                     let next = (i as i32 + dir).rem_euclid(FOG_CURVES.len() as i32) as usize;
                     settings.fog_curve = FOG_CURVES[next];
                     true
@@ -196,12 +245,7 @@ impl SettingsUi {
                     true
                 }
                 2 | 3 => {
-                    // 整体调亮/调暗雾色（三通道同步 ±8，钳制 0..255）
-                    let c = if self.selected == 2 {
-                        &mut settings.fog_near
-                    } else {
-                        &mut settings.fog_far
-                    };
+                    let c = if self.selected == 2 { &mut settings.fog_near } else { &mut settings.fog_far };
                     for v in c.iter_mut() {
                         *v = (*v as i32 + dir * 8).clamp(0, 255) as u8;
                     }
@@ -218,22 +262,26 @@ impl SettingsUi {
                     true
                 }
                 6 => {
-                    let i = GUI_SCALES
-                        .iter()
-                        .position(|&s| s == settings.gui_scale)
-                        .unwrap_or(1);
+                    let i = GUI_SCALES.iter().position(|&s| s == settings.gui_scale).unwrap_or(1);
                     let next = (i as i32 + dir).rem_euclid(GUI_SCALES.len() as i32) as usize;
                     settings.gui_scale = GUI_SCALES[next];
+                    true
+                }
+                7 => {
+                    settings.language = settings.language.toggle();
+                    true
+                }
+                8 => {
+                    settings.auto_step = !settings.auto_step;
                     true
                 }
                 _ => false,
             }
         } else {
-            // 绑定行：Enter 进入按键捕获；左右键不改值（滚轮方向由左右键单独切换）
             false
         };
         if changed {
-            self.message = "SAVED".to_string();
+            self.message = Some(FootKey::Saved);
         }
         changed
     }
@@ -249,7 +297,6 @@ impl SettingsUi {
 
     /// 键盘事件处理：返回 `(consumed, settings_changed)`；`key` 为规范键名（如 `KeyW`/`F5`），
     /// `Escape` 由调用方先行处理，不传到这里。
-    /// `key` 为规范键名；滚轮方向切换使用 "ScrollUp" / "ScrollDown"。
     pub fn handle_key(&mut self, settings: &mut Settings, key: &str) -> (bool, bool) {
         if self.capturing {
             self.capturing = false;
@@ -261,10 +308,10 @@ impl SettingsUi {
                 settings.bind(id, key)
             };
             if ok {
-                self.message = "KEY BOUND".to_string();
+                self.message = Some(FootKey::Bound);
                 return (true, true);
             }
-            self.message = "CONFLICT! ESC FIXED".to_string();
+            self.message = Some(FootKey::Conflict);
             return (true, false);
         }
         match key {
@@ -294,7 +341,7 @@ impl SettingsUi {
             }),
             "Enter" | "NumpadEnter" if self.selected >= PARAM_ROWS => {
                 self.capturing = true;
-                self.message = "PRESS KEY".to_string();
+                self.message = Some(FootKey::Press);
                 (true, false)
             }
             _ => (true, false),
@@ -315,7 +362,7 @@ impl SettingsUi {
             GuiScale::S100 | GuiScale::S125 => 2,
             GuiScale::S150 | GuiScale::S200 => 3,
         };
-        let line_h = 7 * px + 6;
+        let line_h = (12 * px + 6).max(7 * px + 6);
         let panel_w = (58 * 6 * px + 24).min(width.saturating_sub(16));
         let panel_h = (line_h * (VISIBLE_ROWS + 3) as u32 + 16).min(height.saturating_sub(16));
         let x0 = width.saturating_sub(panel_w) / 2;
@@ -325,14 +372,8 @@ impl SettingsUi {
 
         let tx = x0 + 12;
         draw_text(
-            buf,
-            width,
-            height,
-            tx,
-            y0 + 8,
-            "SETTINGS  ARROWS:SELECT/CHANGE  ENTER:BIND  ESC:CLOSE",
-            px,
-            [255, 225, 150],
+            buf, width, height, tx, y0 + 8,
+            i18n::header(settings.language), px, [255, 225, 150],
         );
         let scroll = self.selected.saturating_sub(VISIBLE_ROWS - 2).min(ROW_COUNT - VISIBLE_ROWS);
         for i in 0..VISIBLE_ROWS {
@@ -349,14 +390,15 @@ impl SettingsUi {
             let color = if sel { [255, 240, 160] } else { [220, 222, 218] };
             draw_text(buf, width, height, tx, ry, &text, px, color);
         }
-        let foot = y0 + panel_h - 7 * px - 6;
-        if !self.message.is_empty() {
-            draw_text(buf, width, height, tx, foot, &self.message, px, [255, 150, 120]);
+        let foot = y0 + panel_h - line_h;
+        let foot_key = if let Some(k) = self.message {
+            k
         } else if self.capturing {
-            draw_text(buf, width, height, tx, foot, "PRESS A NEW KEY", px, [255, 150, 120]);
+            FootKey::Press
         } else {
-            draw_text(buf, width, height, tx, foot, "ESC:CLOSE", px, [160, 165, 160]);
-        }
+            FootKey::Close
+        };
+        draw_text(buf, width, height, tx, foot, i18n::foot(settings.language, foot_key), px, [255, 150, 120]);
     }
 }
 
@@ -366,16 +408,32 @@ mod tests {
 
     #[test]
     fn row_count_and_labels_cover_all_settings() {
-        assert_eq!(ROW_COUNT, 29);
-        let s = Settings::default();
+        assert_eq!(ROW_COUNT, 31);
+        let s = Settings { language: Language::En, ..Settings::default() };
         let ui = SettingsUi::default();
         assert_eq!(ui.row_text(&s, 2, 0), "FOG CURVE     : Linear");
         assert_eq!(ui.row_text(&s, 2, 5), "LOAD RADIUS   : 2 (EFF 2)");
-        assert!(ui.row_text(&s, 2, 7).starts_with("MOVE_UP"));
+        assert_eq!(ui.row_text(&s, 2, 7), "LANGUAGE      : EN");
+        assert_eq!(ui.row_text(&s, 2, 8), "AUTO STEP     : ON");
+        assert!(ui.row_text(&s, 2, 9).starts_with("MOVE_UP"));
     }
 
     #[test]
-    fn adjust_changes_fog_and_load_and_gui() {
+    fn chinese_labels_render_with_cjk_glyphs() {
+        let mut s = Settings::default();
+        s.language = Language::Zh;
+        let ui = SettingsUi::default();
+        let row = ui.row_text(&s, 2, 7);
+        assert!(row.contains("语言") && row.contains("中文"), "{row}");
+        assert!(row.contains("自动跳格") || ui.row_text(&s, 2, 8).contains("自动跳格"));
+        // 中文渲染必须真的画出像素
+        let mut buf = vec![0u8; 320 * 200 * 3];
+        ui.draw(&mut buf, 320, 200, &s, 2);
+        assert!(buf.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn adjust_changes_fog_and_load_and_gui_and_new_options() {
         let mut s = Settings::default();
         let mut ui = SettingsUi::default();
         assert_eq!(s.fog_curve, FogCurve::Linear);
@@ -383,10 +441,20 @@ mod tests {
         assert_eq!(s.fog_curve, FogCurve::Log);
         ui.selected = 5;
         assert!(ui.adjust(&mut s, 2));
-        assert_eq!(s.load_radius, 3); // adjust 按方向符号步进 1
+        assert_eq!(s.load_radius, 3);
         ui.selected = 6;
         assert!(ui.adjust(&mut s, -1));
         assert_eq!(s.gui_scale, GuiScale::S075);
+        ui.selected = 7;
+        assert!(ui.adjust(&mut s, 1));
+        assert_eq!(s.language, Language::En);
+        assert!(ui.adjust(&mut s, -1));
+        assert_eq!(s.language, Language::Zh);
+        ui.selected = 8;
+        assert!(ui.adjust(&mut s, 1));
+        assert!(!s.auto_step);
+        assert!(ui.adjust(&mut s, -1));
+        assert!(s.auto_step);
     }
 
     #[test]
@@ -398,7 +466,6 @@ mod tests {
         assert_eq!(ui.handle_key(&mut s, "KeyZ"), (true, true));
         assert_eq!(s.key_of(BindingId::MoveUp), "KeyZ");
         assert!(!ui.capturing);
-        // 绑定到已被占用的 Escape 被拒绝，原键保留
         assert_eq!(ui.handle_key(&mut s, "Enter"), (true, false));
         assert_eq!(ui.handle_key(&mut s, "Escape"), (true, false));
         assert_eq!(s.key_of(BindingId::MoveUp), "KeyZ");

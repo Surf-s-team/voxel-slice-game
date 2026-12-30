@@ -44,6 +44,15 @@ pub const FOG_D_MAX: f32 = 24.0;
 pub const FOG_SIGMA_MAX: f32 = 2.5;
 /// 剖开面线框的提亮倍数（tile 平均色 × 该值，clamp 到 255）。
 pub const CUTOUT_LINE_GAIN: f32 = 1.45;
+/// 方案 A 分层亮度阶梯：深度 d=1（玩家脚下层）相对 d=0 平面层额外压暗的比例。
+pub const LAYER_STEP_SHADE: f32 = 0.82;
+/// 方案 A 深度等高线颜色（沿每层交界绘制，浅灰白随深度逐渐淡出）。
+pub const CONTOUR_COLOR: [u8; 3] = [200, 205, 208];
+/// 方案 A 等高线宽度（像素）：max(1, tile_px / 16)，随缩放加粗。
+#[inline]
+pub fn contour_line_width(tile_px: u32) -> usize {
+    ((tile_px / 16) as usize).max(1)
+}
 /// 不可操作斜线的颜色（与红框同色）。
 pub const HATCH_COLOR: [u8; 3] = [240, 70, 70];
 
@@ -548,6 +557,7 @@ impl FrameBuffer {
         let ch = rows * tile;
         let mut layer_cutout: Vec<bool> = Vec::with_capacity(cols * rows);
         let mut hits: Vec<Option<core_slice::Sample>> = Vec::with_capacity(cols * rows);
+        let horizontal = camera.mode == core_slice::SliceMode::Horizontal;
         for sy in 0..rows {
             for sx in 0..cols {
                 let [u, v] = camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
@@ -594,6 +604,12 @@ impl FrameBuffer {
                     } else {
                         0.0
                     };
+                    // 方案 A：水平俯视按 d 施加分层亮度阶梯，令同层/脚下一层/更深层一眼可分。
+                    let step_shade = if horizontal && s.depth > 0 {
+                        LAYER_STEP_SHADE.powi(s.depth.min(8))
+                    } else {
+                        1.0
+                    };
                     let fog_c = [
                         params.near[0] as f32 + (params.far[0] as f32 - params.near[0] as f32) * alpha,
                         params.near[1] as f32 + (params.far[1] as f32 - params.near[1] as f32) * alpha,
@@ -616,7 +632,7 @@ impl FrameBuffer {
                             let o = (oy * cw + ox) * 3;
                             for c in 0..3 {
                                 let base = atlas[ai + c] as f32;
-                                let col = base + (fog_c[c] - base) * alpha;
+                                let col = (base * step_shade) + (fog_c[c] - base * step_shade) * alpha;
                                 fogged[o + c] = if blend < 1.0 {
                                     col * blend + fogged[o + c] * (1.0 - blend)
                                 } else {
@@ -828,6 +844,55 @@ impl FrameBuffer {
                     for k in 0..line_w {
                         for xx in 0..tile {
                             put(self, x0 + xx, y0 + tile - 1 - k);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 第 5.5 步（方案 A 深度等高线）：水平俯视下，沿相邻格深度变化处画细轮廓线，
+        // 突出「同层 / 脚下一层 / 更深层」的地层分界；颜色随深度向 CONTOUR_COLOR 淡出，
+        // 不覆盖剖开块亮边（剖开块内部仍为黑底）。
+        if horizontal {
+            let clw = contour_line_width(tile_px);
+            let depth_of = |sx: usize, sy: usize| -> Option<i32> {
+                hits.get(sy * cols + sx).and_then(|h| h.as_ref()).map(|s| s.depth)
+            };
+            for sy in 0..rows {
+                for sx in 0..cols {
+                    let d = depth_of(sx, sy).unwrap_or(0);
+                    let boundary = [(sx + 1, sy), (sx, sy + 1), (sx + 1, sy + 1)]
+                        .into_iter()
+                        .any(|(nx, ny)| {
+                            depth_of(nx, ny).is_some_and(|nd| nd.max(d) - nd.min(d) >= 1)
+                        });
+                    if !boundary {
+                        continue;
+                    }
+                    let a = fog_alpha_curve(params.curve, d as f32, params.d_max);
+                    let col: [u8; 3] = [
+                        (CONTOUR_COLOR[0] as f32 * (1.0 - a * 0.35)).round() as u8,
+                        (CONTOUR_COLOR[1] as f32 * (1.0 - a * 0.35)).round() as u8,
+                        (CONTOUR_COLOR[2] as f32 * (1.0 - a * 0.35)).round() as u8,
+                    ];
+                    let x0 = sx * tile;
+                    let y0 = sy * tile;
+                    for k in 0..clw.min(tile) {
+                        for dx in 0..tile {
+                            let x = x0 + dx;
+                            let y = y0 + tile - 1 - k;
+                            if x < w && y < h {
+                                let o = (y * w + x) * 3;
+                                self.rgb[o..o + 3].copy_from_slice(&col);
+                            }
+                        }
+                        for dy in 0..tile {
+                            let x = x0 + tile - 1 - k;
+                            let y = y0 + dy;
+                            if x < w && y < h {
+                                let o = (y * w + x) * 3;
+                                self.rgb[o..o + 3].copy_from_slice(&col);
+                            }
                         }
                     }
                 }
@@ -1160,17 +1225,23 @@ mod tests {
     }
 
     /// 与第 2 步同源的雾化像素（不含高斯模糊；测试取大片均匀区域中心，边界影响可忽略）。
-    fn fogged_pixel(base: [u8; 3], depth: i32, params: &FogParams) -> [u8; 3] {
+    /// `horizontal=true` 时叠加方案 A 的分层亮度阶梯。
+    fn fogged_pixel(base: [u8; 3], depth: i32, params: &FogParams, horizontal: bool) -> [u8; 3] {
         let a = fog_alpha_curve(params.curve, depth as f32, params.d_max);
         let fog_c = [
             params.near[0] as f32 + (params.far[0] as f32 - params.near[0] as f32) * a,
             params.near[1] as f32 + (params.far[1] as f32 - params.near[1] as f32) * a,
             params.near[2] as f32 + (params.far[2] as f32 - params.near[2] as f32) * a,
         ];
+        let step_shade = if horizontal && depth > 0 {
+            LAYER_STEP_SHADE.powi(depth.min(8))
+        } else {
+            1.0
+        };
         [
-            (base[0] as f32 + (fog_c[0] - base[0] as f32) * a).round().clamp(0.0, 255.0) as u8,
-            (base[1] as f32 + (fog_c[1] - base[1] as f32) * a).round().clamp(0.0, 255.0) as u8,
-            (base[2] as f32 + (fog_c[2] - base[2] as f32) * a).round().clamp(0.0, 255.0) as u8,
+            ((base[0] as f32 * step_shade) + (fog_c[0] - base[0] as f32 * step_shade) * a).round().clamp(0.0, 255.0) as u8,
+            ((base[1] as f32 * step_shade) + (fog_c[1] - base[1] as f32 * step_shade) * a).round().clamp(0.0, 255.0) as u8,
+            ((base[2] as f32 * step_shade) + (fog_c[2] - base[2] as f32 * step_shade) * a).round().clamp(0.0, 255.0) as u8,
         ]
     }
 
@@ -1267,7 +1338,7 @@ mod tests {
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8);
         assert_near(
             fb_px(&fb, gcell[0] as usize * 16 + 8, gcell[1] as usize * 16 + 8),
-            fogged_pixel(stone, 8, &FogParams::default()),
+            fogged_pixel(stone, 8, &FogParams::default(), true),
             3,
             "fogged ground at depth 8",
         );
@@ -1317,7 +1388,7 @@ mod tests {
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8);
         assert_near(
             fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
-            fogged_pixel(stone, 3, &FogParams::default()),
+            fogged_pixel(stone, 3, &FogParams::default(), false),
             3,
             "fogged stone at depth 3",
         );
@@ -1476,6 +1547,7 @@ mod tests {
             atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8),
             3,
             &FogParams::default(),
+            false,
         );
         let expected_water = [
             (water_center[0] as f32 * 0.65 + stone_behind[0] as f32 * 0.35).round() as u8,
@@ -1525,7 +1597,7 @@ mod tests {
         let [u, v] = cam.world_to_plane(0, 6, -3).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
         let water = atlas_px(&atlas, BlockId::Water.atlas_tile(false), 8, 8);
-        let expected = fogged_pixel(water, 3, &FogParams::default());
+        let expected = fogged_pixel(water, 3, &FogParams::default(), false);
         assert_near(
             fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
             expected,
@@ -1564,7 +1636,7 @@ mod tests {
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8);
         assert_near(
             fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
-            fogged_pixel(stone, 6, &params),
+            fogged_pixel(stone, 6, &params, false),
             3,
             "overridden quad curve/d_max/near/far applied",
         );
@@ -1581,7 +1653,7 @@ mod tests {
                 world.set_block(x, 3, z, BlockId::Stone);
             }
         }
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 5, 0]);
         for tile_px in [16u32, 32, 48] {
             let (hw, hh) = viewport_half_extents(512, 384, tile_px);
             let mut fb = FrameBuffer::with_tile_px(512, 384, tile_px);
@@ -1594,5 +1666,68 @@ mod tests {
             let outside = cx - (tile_px as f32 * 0.4) as usize;
             assert_ne!(fb_px(&fb, outside, cy), [255, 220, 80], "tile_px={tile_px}: 0.6 width");
         }
+    }
+
+    #[test]
+    fn horizontal_layer_shades_and_contours_distinguish_depth_layers() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        // 玩家 y=4、头层 y_plane=5（空）；z≥3 为 y=4 Dirt（d=1），z≤2 只有 y=2 Stone（d=3）。
+        for x in -8..=8 {
+            for z in -8..=8 {
+                world.set_block(x, 2, z, BlockId::Stone);
+                if z >= 3 {
+                    world.set_block(x, 4, z, BlockId::Dirt);
+                }
+            }
+        }
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]);
+        let mut fb = FrameBuffer::new(256, 192);
+        let params = FogParams {
+            sigma_max: 0.0,
+            ..FogParams::default()
+        };
+        // 水平 center=[player.x, player.z]，故 plane (0,z)→screen (8,z+6)。
+        let [s1x, s1y] = cam.plane_to_screen_cell(0, 4, 8, 6);
+        let [s3x, s3y] = cam.plane_to_screen_cell(0, 2, 8, 6);
+        fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(params.clone()));
+        assert_eq!(LAYER_STEP_SHADE, 0.82);
+        let want_d1 = fogged_pixel(atlas_px(&atlas, BlockId::Dirt.atlas_tile(true), 8, 8), 1, &params, true);
+        let want_d3 = fogged_pixel(atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8), 3, &params, true);
+        let sample_cell = |sx: i32, sy: i32| -> [u8; 3] {
+            let mut sum = [0u32; 3];
+            for dy in 4..12 {
+                for dx in 4..12 {
+                    let p = fb_px(&fb, sx as usize * 16 + dx, sy as usize * 16 + dy);
+                    for c in 0..3 { sum[c] += p[c] as u32; }
+                }
+            }
+            [(sum[0] / 64) as u8, (sum[1] / 64) as u8, (sum[2] / 64) as u8]
+        };
+        let d1 = sample_cell(s1x, s1y);
+        let d3 = sample_cell(s3x, s3y);
+        assert_near(
+            d1,
+            want_d1,
+            3,
+            "d=1 layer shade",
+        );
+        assert_near(
+            d3,
+            want_d3,
+            3,
+            "d=3 layer shade",
+        );
+        assert!(d1[0] > d3[0] + 10, "shallower layer should be brighter than deeper layer");
+        // 深度从 d=1 变到 d=3 的交界处有等高线（与 CONTOUR_COLOR 同量级，不是普通地形色）
+        assert_eq!(contour_line_width(16), 1);
+        assert_eq!(contour_line_width(48), 3);
+        let contour = fb_px(&fb, s3x as usize * 16 + 8, s3y as usize * 16 + 15);
+        assert!(
+            contour.iter().all(|&c| c > 180),
+            "contour at depth boundary should be light grey-white, got {contour:?}"
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! 设置模块：雾化参数、GUI 缩放、加载半径与按键绑定的持久化（settings.toml）。
+//! 设置模块：雾化参数、GUI 缩放、加载半径、语言、自动跳格与按键绑定的持久化（settings.toml）。
 //! 零新依赖：手写极简 TOML 解析/序列化。
 
 use std::path::Path;
@@ -85,6 +85,43 @@ impl GuiScale {
             Self::S125 => "S125",
             Self::S150 => "S150",
             Self::S200 => "S200",
+        }
+    }
+}
+
+/// 界面语言：中文 / 英文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Zh,
+    En,
+}
+
+impl Default for Language {
+    fn default() -> Self {
+        Self::Zh
+    }
+}
+
+impl Language {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "zh" | "zh-cn" | "cn" | "中文" => Some(Self::Zh),
+            "en" | "en-us" | "english" => Some(Self::En),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Zh => "zh",
+            Self::En => "en",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Zh => Self::En,
+            Self::En => Self::Zh,
         }
     }
 }
@@ -343,6 +380,8 @@ pub struct Settings {
     pub fog_sigma_max: f32,
     pub load_radius: i32,
     pub gui_scale: GuiScale,
+    pub language: Language,
+    pub auto_step: bool,
     pub bindings: Bindings,
 }
 
@@ -356,6 +395,8 @@ impl Default for Settings {
             fog_sigma_max: DEFAULT_FOG_SIGMA_MAX,
             load_radius: DEFAULT_LOAD_RADIUS,
             gui_scale: GuiScale::default(),
+            language: Language::default(),
+            auto_step: true,
             bindings: Bindings::default(),
         }
     }
@@ -476,11 +517,26 @@ impl Settings {
                     }
                     _ => {}
                 },
-                "ui" if key == "gui_scale" => {
-                    if let Some(s) = parse_string(val) {
-                        if let Some(scale) = GuiScale::from_name(&s) {
-                            out.gui_scale = scale;
+                "ui" => match key {
+                    "gui_scale" => {
+                        if let Some(s) = parse_string(val) {
+                            if let Some(scale) = GuiScale::from_name(&s) {
+                                out.gui_scale = scale;
+                            }
                         }
+                    }
+                    "language" => {
+                        if let Some(s) = parse_string(val) {
+                            if let Some(lang) = Language::from_name(&s) {
+                                out.language = lang;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                "gameplay" if key == "auto_step" => {
+                    if let Some(b) = parse_bool(val) {
+                        out.auto_step = b;
                     }
                 }
                 "load" if key == "radius" => {
@@ -503,11 +559,11 @@ impl Settings {
         out
     }
 
-    /// 序列化为可读 TOML（含 `[fog]` `[ui]` `[load]` `[bindings]` 段）。
+    /// 序列化为可读 TOML（含 `[fog]` `[ui]` `[gameplay]` `[load]` `[bindings]` 段）。
     pub fn to_toml_string(&self) -> String {
         let mut s = String::new();
         s.push_str("# 体素切片游戏设置（settings.toml）\n");
-        s.push_str("# 曲线：Linear / Log / Quad；GUI 缩放：S075 / S100 / S125 / S150 / S200\n\n");
+        s.push_str("# 曲线：Linear / Log / Quad；GUI 缩放：S075 / S100 / S125 / S150 / S200；语言：zh / en\n\n");
         s.push_str("[fog]\n");
         s.push_str(&format!("curve = \"{}\"\n", self.fog_curve.name()));
         s.push_str(&format!("d_max = {}\n", fmt_f32(self.fog_d_max)));
@@ -515,7 +571,10 @@ impl Settings {
         s.push_str(&format!("far = [{}, {}, {}]\n", self.fog_far[0], self.fog_far[1], self.fog_far[2]));
         s.push_str(&format!("sigma_max = {}\n\n", fmt_f32(self.fog_sigma_max)));
         s.push_str("[ui]\n");
-        s.push_str(&format!("gui_scale = \"{}\"\n\n", self.gui_scale.name()));
+        s.push_str(&format!("gui_scale = \"{}\"\n", self.gui_scale.name()));
+        s.push_str(&format!("language = \"{}\"\n\n", self.language.name()));
+        s.push_str("[gameplay]\n");
+        s.push_str(&format!("auto_step = {}\n\n", self.auto_step));
         s.push_str("[load]\n");
         s.push_str(&format!("radius = {}\n\n", self.load_radius));
         s.push_str("# 按键绑定（winit KeyCode 命名；Escape 固定为设置菜单开关，不可绑定）\n");
@@ -600,6 +659,14 @@ fn parse_f32(val: &str) -> Option<f32> {
 
 fn parse_i32(val: &str) -> Option<i32> {
     val.parse::<i32>().ok()
+}
+
+fn parse_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn parse_rgb(val: &str) -> Option<[u8; 3]> {
@@ -695,6 +762,8 @@ mod tests {
         assert_eq!(s.fog_sigma_max, 2.5);
         assert_eq!(s.load_radius, 2);
         assert_eq!(s.gui_scale, GuiScale::S100);
+        assert_eq!(s.language, Language::Zh);
+        assert!(s.auto_step);
         assert_eq!(s.gui_scale.factor(), 1.0);
         assert_eq!(GuiScale::S075.factor(), 0.75);
         assert_eq!(GuiScale::S125.factor(), 1.25);
@@ -712,11 +781,13 @@ mod tests {
         s.fog_sigma_max = 3.25;
         s.load_radius = 5;
         s.gui_scale = GuiScale::S150;
+        s.language = Language::En;
+        s.auto_step = false;
         assert!(s.bind(BindingId::Jump, "KeyJ"));
         let p = temp_path("roundtrip");
         s.save_to(&p).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
-        for section in ["[fog]", "[ui]", "[load]", "[bindings]"] {
+        for section in ["[fog]", "[ui]", "[gameplay]", "[load]", "[bindings]"] {
             assert!(text.contains(section), "missing section {section}");
         }
         assert!(text.contains('#'), "saved TOML should be human readable with comments");
@@ -728,6 +799,8 @@ mod tests {
         assert_eq!(loaded.fog_sigma_max, s.fog_sigma_max);
         assert_eq!(loaded.load_radius, s.load_radius);
         assert_eq!(loaded.gui_scale, s.gui_scale);
+        assert_eq!(loaded.language, s.language);
+        assert_eq!(loaded.auto_step, s.auto_step);
         assert_eq!(loaded.bindings, s.bindings);
         let _ = std::fs::remove_file(&p);
     }
@@ -759,6 +832,9 @@ mod tests {
             "radius = 0\n",
             "[ui]\n",
             "gui_scale = \"S200\"\n",
+            "language = \"fr\"\n",
+            "[gameplay]\n",
+            "auto_step = \"maybe\"\n",
         );
         std::fs::write(&p, text).unwrap();
         let s = Settings::from_file(&p);
@@ -769,6 +845,8 @@ mod tests {
         assert_eq!(s.fog_sigma_max, 0.0, "sigma clamped");
         assert_eq!(s.load_radius, 1, "radius clamped");
         assert_eq!(s.gui_scale, GuiScale::S200, "valid gui scale kept");
+        assert_eq!(s.language, Language::Zh, "unknown language falls back");
+        assert!(s.auto_step, "invalid auto_step falls back");
         assert_eq!(s.bindings, Bindings::default(), "missing bindings fall back");
         let _ = std::fs::remove_file(&p);
     }

@@ -4,7 +4,7 @@ pub const PLAYER_HALF_W: f32 = 0.3;
 pub const PLAYER_HEIGHT: f32 = 1.7;
 pub const MOVE_SPEED: f32 = 4.5; // 格/秒
 pub const GRAVITY: f32 = 14.0;   // 格/秒²
-pub const JUMP_SPEED: f32 = 5.2915; // 格/秒；v²/(2g) ≈ 1.0 格
+pub const JUMP_SPEED: f32 = 6.4807; // 格/秒；v²/(2g) ≈ 1.5 格（留 0.5 格余量越过 1 格方块）
 pub const TERMINAL_VY: f32 = -24.0;
 pub const STEP_HEIGHT: f32 = 1.25; // 自动跨 1 格台阶的最大抬升高度
 /// 玩家可操作方块的半径（格）：操作中心到目标方块 AABB 最近点的 3D 距离 <= REACH_RADIUS。
@@ -18,8 +18,10 @@ pub const VIEW_HALF_H: i32 = 18;
 use core_gen::inventory::HOTBAR_SLOTS;
 use core_gen::save::{spawn_position, PlayerSave, Streamer};
 use core_gen::GenConfig;
+pub(crate) mod cjk_font;
 pub mod drop;
 pub mod hud;
+pub mod i18n;
 pub mod inventory;
 pub mod settings;
 pub mod settings_ui;
@@ -81,6 +83,8 @@ pub struct Game {
     last_stream_chunk: (i32, i32),
     /// 玩家累计存活秒数（HUD 展示）
     pub elapsed: f32,
+    /// 水平俯视模式下是否启用自动跳上一格高方块（设置面板可关闭，默认开启）
+    pub auto_step: bool,
 }
 
 impl Game {
@@ -111,6 +115,7 @@ impl Game {
             streamer,
             last_stream_chunk: (cell[0].div_euclid(16), cell[2].div_euclid(16)),
             elapsed: 0.0,
+            auto_step: true,
         }
     }
 
@@ -388,7 +393,7 @@ impl Game {
             self.vel_y = JUMP_SPEED;
             self.on_ground = false;
         }
-        self.move_horiz(dx, dz, horizontal);
+        self.move_horiz(dx, dz, horizontal && self.auto_step);
 
         self.climbing = !horizontal && self.overlaps_ladder()
             && (self.input.is_down(Action::MoveUp) || self.input.is_down(Action::MoveDown)
@@ -808,12 +813,45 @@ mod tests {
             g.tick();
             peak = peak.max(g.pos[1]);
         }
-        assert!(peak > 6.5, "should rise above ground, peak={peak}");
+        assert!(peak > 7.4 && peak < 7.7, "jump apex should be ~1.5 blocks, peak={peak}");
         for _ in 0..60 {
             g.apply_input(&[]);
             g.tick();
         }
         assert!((g.pos[1] - 6.0).abs() < 0.05, "should land back on ground, got {}", g.pos[1]);
+    }
+
+    #[test]
+    fn jump_of_1_5_blocks_clears_one_block_step_without_auto_step() {
+        let mut g = ground_game();
+        g.camera.set_mode(SliceMode::Horizontal);
+        // 玩家位于 (0.5, 6.0, 0.5) 单列占格，前方 +X 放一格实心台阶 y=6
+        for x in 0..=8 {
+            for z in 0..=8 {
+                g.world.set_block(x, 6, z, BlockId::Air);
+            }
+        }
+        for z in 0..=8 {
+            g.world.set_block(1, 6, z, BlockId::Stone);
+        }
+        g.apply_input(&[]);
+        g.tick();
+        assert!(g.on_ground);
+        // 无自动跳格：直接向 +X 移动被挡住
+        for _ in 0..6 {
+            g.apply_input(&[Action::MoveRight]);
+            g.tick();
+        }
+        assert!(g.pos[0] < 1.0, "without auto step the 1-block wall blocks movement");
+        // 起跳并持续向 +X 移动，应越过台阶落到 y=7.0
+        g.apply_input(&[Action::Jump, Action::MoveRight]);
+        g.tick();
+        for _ in 0..40 {
+            g.apply_input(&[Action::MoveRight]);
+            g.tick();
+        }
+        assert!(g.pos[0] > 1.0, "jump should clear the 1-block wall, x={}", g.pos[0]);
+        assert!(g.pos[1] > 6.9, "jump arc should stay above the 1-block step, y={}", g.pos[1]);
     }
 
     #[test]
