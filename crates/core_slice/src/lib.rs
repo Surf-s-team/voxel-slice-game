@@ -242,6 +242,48 @@ impl SliceCamera {
         [u - self.center[0] + half_w, v - self.center[1] + half_h]
     }
 
+    /// 物理像素（相对视口左上角）-> 屏幕格坐标。
+    /// 与 render_wgpu::FrameBuffer 的 `sx * TILE_PX` 绘制规则互逆，并做边界钳制。
+    /// 视口不是整格倍数时，先按 `half_w*2 * TILE_PX` 居中留出左右/上下边距，
+    /// 使鼠标格与 draw_slice_with_marker 的格坐标完全对齐。
+    pub fn pixel_to_screen_cell(
+        &self,
+        px: f64,
+        py: f64,
+        view_w: u32,
+        view_h: u32,
+        tile_px: u32,
+        half_w: i32,
+        half_h: i32,
+    ) -> [i32; 2] {
+        let tile = tile_px.max(1) as f64;
+        let max_x = (half_w * 2 - 1).max(0);
+        let max_y = (half_h * 2 - 1).max(0);
+        let off_x = ((view_w as f64 - (max_x + 1) as f64 * tile).max(0.0) / 2.0).floor();
+        let off_y = ((view_h as f64 - (max_y + 1) as f64 * tile).max(0.0) / 2.0).floor();
+        let sx = ((px - off_x) / tile).floor() as i32;
+        let sy = ((py - off_y) / tile).floor() as i32;
+        let cap_x = (view_w as f64 / tile).floor() as i32 - 1;
+        let cap_y = (view_h as f64 / tile).floor() as i32 - 1;
+        [sx.clamp(0, cap_x), sy.clamp(0, cap_y)]
+    }
+
+    /// 垂面暗剪影模式下，取当前屏幕格向后扫描到的第一个可见实体格。
+    pub fn sample_after(
+        &self,
+        world: &VoxelWorld,
+        sx: i32,
+        sy: i32,
+        half_w: i32,
+        half_h: i32,
+    ) -> Option<Sample> {
+        let [u, v] = self.screen_cell_to_plane(sx, sy, half_w, half_h);
+        match self.sample(world, u, v) {
+            Some(s) if s.block != BlockId::Air => Some(s),
+            _ => None,
+        }
+    }
+
     /// 采样一个可见格：返回图集 tile 与压暗标志。
     /// 水平面：从天空向下取第一个可见块（俯视投影）；高度层次用轻微明暗表示，
     /// 洞穴模式下掀顶露出的洞底额外压暗以体现洞穴氛围。
@@ -473,5 +515,41 @@ mod tests {
         assert!(s.dim);
         assert_eq!(s.depth, 1);
         assert_eq!(s.tile, BlockId::Stone.atlas_tile(false));
+    }
+
+    #[test]
+    fn pixel_to_screen_cell_centers_and_clamps() {
+        for mode in [SliceMode::Horizontal, SliceMode::Vertical] {
+            let mut cam = SliceCamera::new(mode, [4, 9, -6]);
+            for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
+                cam.facing = facing;
+                cam.sync_to_player();
+                let (hw, hh, tile_px, view_w, view_h) = (30, 18, 16u32, 960u32, 576u32);
+                for (sx, sy) in [(0, 0), (hw, hh), (hw * 2 - 1, hh * 2 - 1), (7, 12)] {
+                    let px = (sx * tile_px as i32) as f64 + 8.0;
+                    let py = (sy * tile_px as i32) as f64 + 8.0;
+                    assert_eq!(
+                        cam.pixel_to_screen_cell(px, py, view_w, view_h, tile_px, hw, hh),
+                        [sx, sy],
+                        "{mode:?} {facing:?} cell ({sx},{sy})"
+                    );
+                    let off_px = ((sx * tile_px as i32) as f64 + 8.0) + 3.0;
+                    let off_py = ((sy * tile_px as i32) as f64 + 8.0) + 5.0;
+                    assert_eq!(
+                        cam.pixel_to_screen_cell(off_px, off_py, view_w + 6, view_h + 10, tile_px, hw, hh),
+                        [sx, sy],
+                        "non-tile-multiple viewport {mode:?} {facing:?} cell ({sx},{sy})"
+                    );
+                    // 屏幕格 <-> 平面格互逆
+                    let plane = cam.screen_cell_to_plane(sx, sy, hw, hh);
+                    assert_eq!(cam.plane_to_screen_cell(plane[0], plane[1], hw, hh), [sx, sy]);
+                }
+                assert_eq!(cam.pixel_to_screen_cell(-100.0, -100.0, view_w, view_h, tile_px, hw, hh), [0, 0]);
+                assert_eq!(
+                    cam.pixel_to_screen_cell(9999.0, 9999.0, view_w, view_h, tile_px, hw, hh),
+                    [hw * 2 - 1, hh * 2 - 1]
+                );
+            }
+        }
     }
 }

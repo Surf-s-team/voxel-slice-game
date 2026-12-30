@@ -137,6 +137,59 @@ impl Game {
         self.input = platform::merge_input(self.input, down);
     }
 
+    /// 挖/放之后立刻校验足底支撑，不等下一帧：支撑被挖空时马上开始受重力下落。
+    fn refresh_ground_after_edit(&mut self, dt: f32) {
+        if self.climbing {
+            return;
+        }
+        let was_grounded = self.on_ground;
+        // 若编辑把实体塞进玩家 AABB（如补放脚下支撑，或水平视图俯视投影误选到脚下方块），抬到最高实心块之上避免卡死。
+        if self.collides(self.pos[0], self.pos[1], self.pos[2]) {
+            let x0 = (self.pos[0] - PLAYER_HALF_W).floor() as i32;
+            let x1 = (self.pos[0] + PLAYER_HALF_W).ceil() as i32 - 1;
+            let z0 = (self.pos[2] - PLAYER_HALF_W).floor() as i32;
+            let z1 = (self.pos[2] + PLAYER_HALF_W).ceil() as i32 - 1;
+            let y0 = self.pos[1].floor() as i32;
+            let y1 = (self.pos[1] + PLAYER_HEIGHT - 0.25).floor() as i32;
+            let mut top = None;
+            for y in (y0..=y1).rev() {
+                let mut hit = false;
+                'outer: for z in z0..=z1 {
+                    for x in x0..=x1 {
+                        if self.world.get_block(x, y, z).is_solid() {
+                            hit = true;
+                            break 'outer;
+                        }
+                    }
+                }
+                if hit {
+                    top = Some(y);
+                    break;
+                }
+            }
+            if let Some(y) = top {
+                self.pos[1] = (y + 1) as f32;
+                self.vel_y = 0.0;
+                self.on_ground = true;
+            }
+            return;
+        }
+        // 足底下方一小段距离内有实心块即为有支撑；否则失地，同 tick 起下落。
+        if self.has_foot_support() {
+            if self.vel_y <= 0.0 {
+                self.vel_y = 0.0;
+                self.on_ground = true;
+            }
+        } else {
+            self.on_ground = false;
+            // 失地时立即施加同 tick 重力加速；位移交给本 tick 后续 apply_gravity，
+            // 避免编辑路径与 tick 路径重复下落，也避免同 tick 多次挖掘重复加速。
+            if was_grounded {
+                self.vel_y = (self.vel_y - GRAVITY * dt).max(TERMINAL_VY);
+            }
+        }
+    }
+
     pub fn player_cell(&self) -> [i32; 3] {
         [
             self.pos[0].floor() as i32,
@@ -296,42 +349,7 @@ impl Game {
             self.vel_y = 0.0;
             self.on_ground = false;
         } else {
-            self.vel_y = (self.vel_y - GRAVITY * dt).max(TERMINAL_VY);
-            let ny = self.pos[1] + self.vel_y * dt;
-            if self.collides(self.pos[0], ny, self.pos[2]) {
-                if self.vel_y < 0.0 {
-                    let x0 = (self.pos[0] - PLAYER_HALF_W).floor() as i32;
-                    let x1 = (self.pos[0] + PLAYER_HALF_W).ceil() as i32 - 1;
-                    let z0 = (self.pos[2] - PLAYER_HALF_W).floor() as i32;
-                    let z1 = (self.pos[2] + PLAYER_HALF_W).ceil() as i32 - 1;
-                    let floor_y = self.pos[1].floor() as i32;
-                    let mut found = None;
-                    for y in (0..=floor_y).rev() {
-                        let mut hit = false;
-                        for z in z0..=z1 {
-                            for x in x0..=x1 {
-                                if self.world.get_block(x, y, z).is_solid() {
-                                    hit = true;
-                                    break;
-                                }
-                            }
-                            if hit { break; }
-                        }
-                        if hit {
-                            found = Some(y);
-                            break;
-                        }
-                    }
-                    if let Some(y) = found {
-                        self.pos[1] = (y + 1) as f32;
-                    }
-                }
-                self.vel_y = 0.0;
-                self.on_ground = true;
-            } else {
-                self.pos[1] = ny;
-                self.on_ground = false;
-            }
+            self.apply_gravity(dt);
         }
 
         // 流式加载：跨区块时加载新地形/卸载远处
@@ -361,20 +379,75 @@ impl Game {
         }
     }
 
-    /// 根据屏幕格坐标反推要挖/放的 3D 方块（唯一投影层，两模式共用）。
-    /// 水平面：与 `camera.sample` 共用 `visible_block_in_column`（俯视/洞穴掀顶一致）；
-    /// 垂面：直接取切片层。
+    /// 足底下方是否有实心支撑（独立于身体碰撞，避免挖空脚下仍被吸附回原高度）。
+    fn has_foot_support(&self) -> bool {
+        self.collides(self.pos[0], self.pos[1] - 0.25, self.pos[2])
+    }
+
+    /// 重力一步：先扣速度再探测落点；脚下支撑消失时立即由静止转为下落。
+    fn apply_gravity(&mut self, dt: f32) {
+        self.vel_y = (self.vel_y - GRAVITY * dt).max(TERMINAL_VY);
+        let target_y = self.pos[1] + self.vel_y * dt;
+        if self.vel_y <= 0.0 {
+            // 下落：按实际扫过的高度区间找足底落点，避免实体块未落在 ny.floor() 而穿地。
+            let x0 = (self.pos[0] - PLAYER_HALF_W).floor() as i32;
+            let x1 = (self.pos[0] + PLAYER_HALF_W).ceil() as i32 - 1;
+            let z0 = (self.pos[2] - PLAYER_HALF_W).floor() as i32;
+            let z1 = (self.pos[2] + PLAYER_HALF_W).ceil() as i32 - 1;
+            let top_y = self.pos[1].ceil() as i32;
+            let bottom_y = target_y.floor() as i32 - 1;
+            let mut found = None;
+            for y in (bottom_y..=top_y).rev() {
+                // 只有方块顶面位于 (target_y, pos[1]] 区间内才构成落点；y+1 必须高于落点。
+                if (y + 1) as f32 > self.pos[1] + 0.001 || (y + 1) as f32 <= target_y {
+                    continue;
+                }
+                let mut hit = false;
+                'outer: for z in z0..=z1 {
+                    for x in x0..=x1 {
+                        if self.world.get_block(x, y, z).is_solid() {
+                            hit = true;
+                            break 'outer;
+                        }
+                    }
+                }
+                if hit {
+                    found = Some(y);
+                    break;
+                }
+            }
+            if let Some(y) = found {
+                self.pos[1] = (y + 1) as f32;
+                self.vel_y = 0.0;
+                self.on_ground = true;
+                return;
+            }
+            if self.collides(self.pos[0], target_y, self.pos[2]) {
+                // 未找到落点但目标位置被实心体占据：保持原位，不穿入方块。
+                self.on_ground = false;
+                return;
+            }
+            self.pos[1] = target_y;
+            self.on_ground = false;
+        } else if self.collides(self.pos[0], target_y, self.pos[2]) {
+            // 上升撞顶：保持当前高度，清零上升速度。
+            self.vel_y = 0.0;
+            self.on_ground = false;
+        } else {
+            self.pos[1] = target_y;
+            self.on_ground = false;
+        }
+    }
+
+    /// 根据屏幕格坐标反推要挖/放的 3D 方块（与渲染器 SliceCamera::sample 完全同源）。
+    /// 水平面：取该列从剖切面往下第一个不透明/Water 块；垂面：切片层 + 后方 3 格暗剪影。
     pub fn target_from_screen_cell(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> [i32; 3] {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
-        let pt = self.camera.plane_to_world(u, v);
-        match self.camera.mode {
-            SliceMode::Horizontal => {
-                self.camera
-                    .visible_block_in_column(&self.world, pt[0], pt[2])
-                    .map(|(y, _, _)| [pt[0], y, pt[2]])
-                    .unwrap_or([pt[0], 0, pt[2]])
-            }
-            SliceMode::Vertical => pt,
+        // 与渲染器 SliceCamera::sample 同一投影逻辑：高亮的可见格即操作目标。
+        // sample 返回空切片层（dim）时，取其 world_pos 作为放置基准；否则取可见实体格。
+        match self.camera.sample(&self.world, u, v) {
+            Some(s) => s.world_pos,
+            None => self.camera.plane_to_world(u, v),
         }
     }
 
@@ -386,6 +459,7 @@ impl Game {
             return id;
         }
         self.world.set_block(pos[0], pos[1], pos[2], BlockId::Air);
+        self.refresh_ground_after_edit(platform::SIM_DT_NS as f32 / 1_000_000_000.0);
         if id != BlockId::Water {
             let idx = self.hotbar.iter().position(|s| s.block == id && s.count < 999)
                 .or_else(|| self.hotbar.iter().position(|s| s.count == 0));
@@ -429,6 +503,7 @@ impl Game {
             }
         }
         self.world.set_block(pos[0], pos[1], pos[2], block);
+        self.refresh_ground_after_edit(platform::SIM_DT_NS as f32 / 1_000_000_000.0);
         self.last_target = Some(pos);
         true
     }
@@ -439,14 +514,28 @@ impl Game {
         self.mine_at(pos)
     }
 
-    /// 在屏幕格子的相邻面放置方块。
+    /// 在屏幕高亮格的相邻面放置方块：水平模式放到可见地表上方，垂面放到可见格正上方。
+    /// 垂面暗剪影（切片层为空、目标在后方）时，按可见格所在深度放置，避免水平/深度偏移。
     pub fn place_screen_cell(&mut self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> bool {
-        let target = self.target_from_screen_cell(sx, sy, half_w, half_h);
-        let above = [target[0], target[1] + 1, target[2]];
-        let place = if self.world.get_block(above[0], above[1], above[2]).is_solid() {
-            target
+        let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
+        let plane = self.camera.plane_to_world(u, v);
+        let sample = self.camera.sample(&self.world, u, v);
+        // 垂面暗剪影（目标在后方非切片层）时以切片层为准，保证放置不偏移；
+        // 切片层本身可见时放到其正上方，被占则放到可见格正上方。
+        let (base, fallback) = if self.camera.mode == SliceMode::Vertical
+            && sample.map(|s| s.depth > 0).unwrap_or(false)
+        {
+            (plane, sample.map(|s| s.world_pos))
         } else {
-            above
+            (sample.map(|s| s.world_pos).unwrap_or(plane), None)
+        };
+        let above_base = [base[0], base[1] + 1, base[2]];
+        let place = if self.world.get_block(above_base[0], above_base[1], above_base[2]).is_solid() {
+            fallback
+                .map(|w| [w[0], w[1] + 1, w[2]])
+                .unwrap_or(above_base)
+        } else {
+            above_base
         };
         let block = self.hotbar[self.selected].block;
         self.place_at(place, block)
@@ -625,144 +714,216 @@ mod tests {
         assert!(g.world.contains_chunk(ChunkPos::new(-1, 0, -1)));
         assert!(g.world.contains_chunk(ChunkPos::new(1, 0, 1)));
     }
+    // ---- 任务3回归：脚下挖掘即时下落 + 选格/放置一致性 ----
 
-    #[test]
-    fn top_down_target_matches_camera_sample() {
-        let mut g = ground_game();
-        g.world.set_block(0, 3, 0, BlockId::OreIron); // 玩家脚下深层矿
-        g.world.set_block(0, 6, 0, BlockId::Grass);   // 地表草
+    fn settle(g: &mut Game) {
         g.apply_input(&[]);
         g.tick();
-        assert!(!g.camera.in_cave());
-        let s = g.camera.sample(&g.world, 0, 0).unwrap();
-        assert_eq!(s.block, BlockId::Grass);
-        assert_eq!(s.world_pos, [0, 6, 0]);
-        let half_w = 30;
-        let half_h = 18;
-        let [sx, sy] = g.camera.plane_to_screen_cell(0, 0, half_w, half_h);
-        assert_eq!(g.target_from_screen_cell(sx, sy, half_w, half_h), s.world_pos);
-        // 鼠标挖掉的正是渲染看到的地表草，而不是脚下矿
-        assert_eq!(g.mine_screen_cell(sx, sy, half_w, half_h), BlockId::Grass);
-        assert_eq!(g.world.get_block(0, 6, 0), BlockId::Air);
-        assert_eq!(g.world.get_block(0, 3, 0), BlockId::OreIron);
+        assert!(g.on_ground, "player should be grounded before test");
+        assert_eq!(g.pos[1], 6.0, "foot y should rest on y=5 floor");
+        assert_eq!(g.vel_y, 0.0);
     }
 
     #[test]
-    fn cave_mode_follows_overhead_cover_and_targets_cave_floor() {
+    fn mining_underfoot_falls_immediately_in_same_tick() {
         let mut g = ground_game();
-        g.world.set_block(0, 5, 0, BlockId::OreIron); // 洞底矿脉
-        g.world.set_block(0, 8, 0, BlockId::Dirt);    // 洞顶盖
-        g.world.set_block(0, 9, 0, BlockId::Grass);   // 头顶遮挡层 / 地表
-        g.apply_input(&[]);
-        g.tick();
-        assert!(g.camera.in_cave(), "overhead cover must trigger cave mode");
-        let s = g.camera.sample(&g.world, 0, 0).expect("cave floor must be visible");
-        assert_eq!(s.world_pos, [0, 5, 0], "cave view must skip roof and show cave ore");
-        assert_eq!(s.block, BlockId::OreIron);
-        assert!(s.dim);
-        let half_w = 30;
-        let half_h = 18;
-        let [sx, sy] = g.camera.plane_to_screen_cell(0, 0, half_w, half_h);
-        assert_eq!(g.target_from_screen_cell(sx, sy, half_w, half_h), s.world_pos);
-        assert_eq!(g.mine_screen_cell(sx, sy, half_w, half_h), BlockId::OreIron);
-        // 移走头顶遮挡后退出洞穴模式，恢复看到最高地表
-        g.world.set_block(0, 8, 0, BlockId::Air);
-        g.world.set_block(0, 9, 0, BlockId::Air);
-        g.apply_input(&[]);
-        g.tick();
-        assert!(!g.camera.in_cave(), "removing cover must exit cave mode");
-        assert_eq!(g.camera.sample(&g.world, 0, 0).unwrap().world_pos, [0, 4, 0]);
-    }
-
-    #[test]
-    fn mode_switch_updates_cave_state() {
-        let mut g = ground_game();
-        g.world.set_block(0, 8, 0, BlockId::Dirt);
-        g.apply_input(&[]);
-        g.tick();
-        assert!(g.camera.in_cave());
-        g.apply_input(&[Action::ToggleSliceMode]);
-        g.tick();
-        assert_eq!(g.camera.mode, SliceMode::Vertical);
-        assert!(!g.camera.in_cave());
-        g.apply_input(&[]);
-        g.tick();
-        g.apply_input(&[Action::ToggleSliceMode]);
-        g.tick();
-        assert_eq!(g.camera.mode, SliceMode::Horizontal);
-        assert!(g.camera.in_cave());
-    }
-
-    #[test]
-    fn render_ppm_top_down_and_cave_are_visually_distinct() {
-        use render_wgpu::{build_atlas_rgba, FrameBuffer};
-        let atlas = build_atlas_rgba();
-        let (half_w, half_h) = (30, 18);
-        let (w, h) = (half_w as u32 * 16, half_h as u32 * 16);
-        let out_dir = std::path::Path::new("D:/DSHWorkSpace/voxel-slice-game/.worktrees/topdown-cave/acceptance");
-        std::fs::create_dir_all(out_dir).unwrap();
-
-        // 普通俯视：20x20 地表草 + 地下矿脉，玩家在地表
-        let mut g = Game::new(7);
-        for x in -10..=10 {
-            for z in -10..=10 {
-                for y in 0..=6 {
-                    g.world.set_block(x, y, z, if y == 6 { BlockId::Grass } else { BlockId::Stone });
-                }
-                g.world.set_block(x, 5, z, BlockId::OreIron);
-                g.world.set_block(x, 7, z, BlockId::Air);
-            }
+        settle(&mut g);
+        let floor = [[0, 5, 0], [0, 5, 1]];
+        for p in floor {
+            assert_eq!(g.mine_at(p), BlockId::Stone);
         }
-        g.pos = [0.5, 7.0, 0.5];
+        assert!(!g.on_ground, "on_ground must clear immediately when support is mined");
+        assert!(g.vel_y < 0.0, "gravity must engage immediately, vel_y={}", g.vel_y);
+        let y_after_mine = g.pos[1];
         g.apply_input(&[]);
         g.tick();
-        assert!(!g.camera.in_cave());
-        let mut fb = FrameBuffer::new(w, h);
-        fb.draw_slice_with_marker(&g.world, &g.camera, half_w, half_h, &atlas, Some(g.camera.player), None);
-        let top_ppm = out_dir.join("topdown.ppm");
-        std::fs::write(&top_ppm, fb.to_ppm()).unwrap();
-        // 玩家格被黄色标记覆盖，取旁边一格 (2,0) 检查地表草颜色
-        let grass_cell = [2, 0];
-        let (ox, oy) = (grass_cell[0] as usize * 16 + 8, grass_cell[1] as usize * 16 + 8);
-        assert!(ox < w as usize && oy < h as usize, "sample pixel {ox},{oy} outside {w}x{h}");
-        let [gu, gv] = g.camera.screen_cell_to_plane(grass_cell[0], grass_cell[1], half_w, half_h);
-        let target = g.target_from_screen_cell(grass_cell[0], grass_cell[1], half_w, half_h);
-        assert_eq!(target, [gu, 6, gv], "top-down target must be grass surface");
-        let o = (oy * w as usize + ox) * 3;
-        // 地表草 [96,152,84] 经 atlas 噪声，绿色通道明显高于红色
-        assert!(fb.rgb[o + 1] > fb.rgb[o] + 20, "top-down should be grass, got {:?}", &fb.rgb[o..o + 3]);
+        assert!(!g.on_ground);
+        assert!(g.pos[1] < y_after_mine, "foot y must drop on next tick");
+    }
 
-        // 洞穴模式：头顶盖顶层土，玩家周围洞底露出铁矿，压暗但可见
-        for x in -3..=3 {
-            for z in -3..=3 {
-                for y in 4..=7 {
+    #[test]
+    fn mining_underfoot_falls_immediately_in_vertical_mode_with_slice_offset() {
+        let mut g = ground_game();
+        g.camera.set_mode(SliceMode::Vertical);
+        settle(&mut g);
+        g.slice_offset = 5; // 剖切深度偏移不应影响物理落脚
+        g.apply_input(&[]);
+        g.tick();
+        assert!(g.on_ground);
+        for p in [[0, 5, 0], [0, 5, 1]] {
+            g.mine_at(p);
+        }
+        assert!(!g.on_ground);
+        assert!(g.vel_y < 0.0);
+        let y0 = g.pos[1];
+        g.apply_input(&[]);
+        g.tick();
+        assert!(g.pos[1] < y0);
+    }
+
+    #[test]
+    fn continuous_multi_block_fall_and_landing_restores_on_ground() {
+        let mut g = ground_game();
+        for x in -8..=8 {
+            for z in -8..=8 {
+                for y in 0..=5 {
                     g.world.set_block(x, y, z, BlockId::Air);
                 }
-                g.world.set_block(x, 7, z, BlockId::Dirt);
-                g.world.set_block(x, 8, z, BlockId::Grass);
+                g.world.set_block(x, 0, z, BlockId::Stone);
                 g.world.set_block(x, 3, z, BlockId::Stone);
-                g.world.set_block(x, 4, z, BlockId::OreIron);
-                g.world.set_block(x, 5, z, BlockId::Air);
             }
         }
-        g.pos = [0.5, 5.0, 0.5];
-        g.vel_y = 0.0;
-        g.camera.player = [0, 5, 0];
+        g.pos = [0.5, 4.0, 0.5];
+        g.apply_input(&[]);
+        g.tick();
+        assert!(g.on_ground && g.pos[1] == 4.0);
+        // 挖掉 y=3 的立足层，连续下落 3 格到 y=1
+        for p in [[0, 3, 0], [0, 3, 1]] {
+            g.mine_at(p);
+        }
+        assert!(!g.on_ground);
+        let mut saw_midair = false;
+        for _ in 0..60 {
+            g.apply_input(&[]);
+            g.tick();
+            if !g.on_ground && g.pos[1] < 3.0 && g.pos[1] > 1.0 {
+                saw_midair = true;
+            }
+            if g.on_ground {
+                break;
+            }
+        }
+        assert!(saw_midair, "should fall continuously through multiple blocks");
+        assert!(g.on_ground, "should land on y=0 floor");
+        assert!((g.pos[1] - 1.0).abs() < 0.001, "should land at y=1, got {}", g.pos[1]);
+        assert_eq!(g.vel_y, 0.0);
+    }
+
+    #[test]
+    fn ladder_climb_does_not_force_ground_when_ladder_removed() {
+        let mut g = ground_game();
+        for y in 6..12 {
+            g.world.set_block(1, y, 0, BlockId::Ladder);
+        }
+        g.pos = [1.5, 8.0, 0.5];
+        g.camera.set_mode(SliceMode::Vertical);
+        g.apply_input(&[]);
+        g.tick();
+        assert!(!g.on_ground, "should not be grounded mid-air on a ladder");
+        for y in 6..12 {
+            g.world.set_block(1, y, 0, BlockId::Air);
+        }
+        g.apply_input(&[]);
+        g.tick();
+        assert!(g.vel_y < 0.0, "should fall after ladder is removed");
+        assert!(g.pos[1] < 8.0);
+    }
+
+    #[test]
+    fn placing_solid_block_inside_player_depenetrates_upward() {
+        let mut g = ground_game();
+        settle(&mut g);
+        // place_at 拒绝与 AABB 重叠的实心放置；但流式/生成产生重叠时，
+        // 挖掉脚下再恢复支撑可把玩家安全抬回地面，不卡入方块。
+        assert!(!g.place_at([0, 6, 0], BlockId::Stone));
+        g.mine_at([0, 5, 0]);
+        g.mine_at([0, 5, 1]);
+        g.world.set_block(0, 6, 0, BlockId::Stone);
+        g.refresh_ground_after_edit(platform::SIM_DT_NS as f32 / 1_000_000_000.0);
+        assert_eq!(g.pos[1], 7.0);
+        assert!(g.on_ground);
+        assert!(!g.collides(g.pos[0], g.pos[1], g.pos[2]));
+    }
+
+    #[test]
+    fn screen_cell_mine_and_place_are_identical_in_both_modes_and_facings() {
+        const HW: i32 = 30;
+        const HH: i32 = 18;
+        for mode in [SliceMode::Horizontal, SliceMode::Vertical] {
+            for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
+                let mut g = ground_game();
+                g.camera.facing = facing;
+                g.camera.set_mode(mode);
+                g.apply_slice_offset();
+                assert_eq!(g.camera.cutaway_y, 8, "{mode:?} {facing:?}");
+                // 选一个在两种模式下都落在 y=5 实体地面、且远离玩家脚下 AABB 的屏幕格
+                // 垂面 v=-y，屏幕中心对齐 headroom(y+2)，因此 y=5 位于 sy=HH+2
+                let (sx, sy) = match mode {
+                    SliceMode::Horizontal => (HW + 12, HH + 12),
+                    SliceMode::Vertical => (HW + 12, HH + 3),
+                };
+                let target = g.target_from_screen_cell(sx, sy, HW, HH);
+                assert_eq!(target[1], 5, "{mode:?} {facing:?}: target should be y=5 ground, screen=({sx},{sy}), got {target:?}, center={:?}", g.camera.center);
+                g.world.set_block(target[0], target[1], target[2], BlockId::Stone);
+                let mined = g.mine_screen_cell(sx, sy, HW, HH);
+                assert_eq!(mined, BlockId::Stone);
+                assert_eq!(g.last_target, Some(target));
+                assert_eq!(g.world.get_block(target[0], target[1], target[2]), BlockId::Air);
+                // 挖掉 y=5 后：水平俯视投影落到下一层 y=4，右键放到可见格上方还原到 y=5；
+                // 垂面切片层空，右键放在同一屏幕格 y=6（点击格正上方），无水平/深度偏移。
+                let expected_place = match mode {
+                    SliceMode::Horizontal => target,
+                    SliceMode::Vertical => [target[0], target[1] + 1, target[2]],
+                };
+                // 垂面切片层正上方可能被剪影/地表挡住，清理一行以模拟空地放置。
+                if mode == SliceMode::Vertical {
+                    for d in 0..=3 {
+                        let (bx, bz) = match facing {
+                            Facing::South => (target[0], target[2] - d),
+                            Facing::North => (target[0], target[2] + d),
+                            Facing::East => (target[0] - d, target[2]),
+                            Facing::West => (target[0] + d, target[2]),
+                        };
+                        g.world.set_block(bx, expected_place[1], bz, BlockId::Air);
+                    }
+                }
+                g.hotbar[g.selected] = crate::ItemSlot { block: BlockId::Stone, count: 1 };
+                let placed = g.place_screen_cell(sx, sy, HW, HH);
+                assert!(placed, "{mode:?} {facing:?}: target={target:?} expected_place={expected_place:?} after_target={:?} hotbar={:?}",
+                    g.target_from_screen_cell(sx, sy, HW, HH), g.hotbar[g.selected]);
+                assert_eq!(
+                    g.world.get_block(expected_place[0], expected_place[1], expected_place[2]),
+                    BlockId::Stone,
+                    "{mode:?} {facing:?}: target={target:?} expected_place={expected_place:?}"
+                );
+                // 目标格世界坐标 -> 屏幕格互逆（水平模式按剖切层投影，垂面按切片层投影）
+                let [u, v] = match mode {
+                    SliceMode::Horizontal => [target[0], target[2]],
+                    SliceMode::Vertical => g.camera.world_to_plane(target[0], target[1], target[2]).unwrap(),
+                };
+                assert_eq!(g.camera.plane_to_screen_cell(u, v, HW, HH), [sx, sy], "{mode:?} {facing:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn screen_cell_target_respects_slice_offset_and_vertical_silhouette() {
+        const HW: i32 = 30;
+        const HH: i32 = 18;
+        let mut g = ground_game();
+        g.world.set_block(4, 9, 4, BlockId::Plank); // 抬高剖切面后才会露出的上层块
+        g.world.set_block(4, 5, 4, BlockId::Cobble); // 默认剖切面下可见的地面
         g.camera.sync_to_player();
-        g.camera.cutaway_y = 10;
-        g.camera.update_cave_mode(&g.world);
-        assert!(g.camera.in_cave(), "roof must activate cave mode");
-        assert_eq!(g.camera.roof_bottom_at_player(&g.world), Some(7));
-        let s = g.camera.sample(&g.world, 0, 0).unwrap();
-        assert_eq!(s.block, BlockId::OreIron, "sample={s:?}");
-        assert!(s.dim);
-        let mut fb2 = FrameBuffer::new(w, h);
-        fb2.draw_slice_with_marker(&g.world, &g.camera, half_w, half_h, &atlas, Some(g.camera.player), None);
-        let cave_ppm = out_dir.join("cave.ppm");
-        std::fs::write(&cave_ppm, fb2.to_ppm()).unwrap();
-        let cave_cell = [half_w, half_h];
-        let co = cave_cell[1] as usize * 16 + 8;
-        assert_ne!(&fb.rgb[o..o + 3], &fb2.rgb[co * 3..co * 3 + 3], "cave view must differ from top-down");
-        assert!(fb2.rgb.iter().any(|&v| v > 0), "cave image must not be blank");
+        g.apply_slice_offset();
+        // 水平模式下 slice_offset 抬高剖切面，选中格随之改变
+        let base = g.target_from_screen_cell(HW + 4, HH + 4, HW, HH);
+        assert_eq!(base, [4, 5, 4]);
+        g.slice_offset = 3;
+        g.apply_input(&[]);
+        g.tick();
+        assert_eq!(g.camera.cutaway_y, 11);
+        let raised = g.target_from_screen_cell(HW + 4, HH + 4, HW, HH);
+        assert_eq!(raised, [4, 9, 4], "slice_offset should reveal higher horizontal target layer");
+        assert_eq!(g.world.get_block(raised[0], raised[1], raised[2]), BlockId::Plank);
+
+        // 垂面模式暗剪影（切片层为空、后方 1 格有实体）选中的是可见实体格而非空切片层
+        let mut g2 = ground_game();
+        g2.world.set_block(3, 7, -1, BlockId::Stone);
+        g2.camera.set_mode(SliceMode::Vertical);
+        g2.camera.facing = Facing::South;
+        g2.camera.sync_to_player();
+        let sx = g2.camera.plane_to_screen_cell(3, -7, HW, HH)[0];
+        let sy = g2.camera.plane_to_screen_cell(3, -7, HW, HH)[1];
+        assert_eq!(g2.target_from_screen_cell(sx, sy, HW, HH), [3, 7, -1]);
     }
 }

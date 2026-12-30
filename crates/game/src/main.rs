@@ -9,8 +9,8 @@ use winit::keyboard::{Key, KeyCode, PhysicalKey};
 use winit::window::WindowBuilder;
 
 use render_wgpu::{
-    cell_to_screen_pixel, center_for_zoom_anchor, clamp_tile_px, screen_pixel_to_cell, zoom_factor,
-    zoom_step, DEFAULT_TILE_PX,
+    center_for_zoom_anchor, clamp_tile_px, screen_pixel_to_cell, zoom_factor, zoom_step,
+    DEFAULT_TILE_PX,
 };
 
 const VIEW_W: u32 = 960;
@@ -44,7 +44,7 @@ fn main() {
     let demo = std::env::var_os("VOXEL_M0_DEMO").is_some();
     let mut mouse_pos: Option<(f64, f64)> = None;
     let capture_dir = std::env::var_os("VOXEL_CAPTURE_DIR").map(std::path::PathBuf::from);
-    let mut pending_snapshot = None;
+    let mut pending_snapshot: Option<u32> = None;
 
     event_loop.run(move |event, elwt| {
         elwt.set_control_flow(ControlFlow::Poll);
@@ -65,24 +65,10 @@ fn main() {
                             }
                             // 小键盘加/减与 F10 重置
                             KeyCode::NumpadAdd => {
-                                apply_zoom(
-                                    &mut tile_px,
-                                    1,
-                                    &mut g,
-                                    &buffer,
-                                    mouse_pos,
-                                    &window,
-                                );
+                                apply_zoom(&mut tile_px, 1, &mut g, &buffer, mouse_pos, &window);
                             }
                             KeyCode::NumpadSubtract => {
-                                apply_zoom(
-                                    &mut tile_px,
-                                    -1,
-                                    &mut g,
-                                    &buffer,
-                                    mouse_pos,
-                                    &window,
-                                );
+                                apply_zoom(&mut tile_px, -1, &mut g, &buffer, mouse_pos, &window);
                             }
                             KeyCode::F10 => {
                                 if tile_px != DEFAULT_TILE_PX {
@@ -131,7 +117,9 @@ fn main() {
                         KeyCode::Tab => Some(platform::Action::ToggleSliceMode),
                         KeyCode::KeyR => Some(platform::Action::RotateFacing),
                         KeyCode::Space => Some(platform::Action::Jump),
-                        KeyCode::BracketLeft | KeyCode::PageDown => Some(platform::Action::SliceDown),
+                        KeyCode::BracketLeft | KeyCode::PageDown => {
+                            Some(platform::Action::SliceDown)
+                        }
                         KeyCode::BracketRight | KeyCode::PageUp => Some(platform::Action::SliceUp),
                         KeyCode::KeyQ => Some(platform::Action::SelectPrev),
                         KeyCode::KeyE => Some(platform::Action::SelectNext),
@@ -155,16 +143,29 @@ fn main() {
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
+                    // CursorMoved 是物理像素；渲染缓冲是逻辑像素，需按 DPI 缩放换算。
                     mouse_pos = Some(logical_cursor(position, scale_factor));
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let steps = match delta {
                         MouseScrollDelta::LineDelta(_, y) => {
-                            if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 }
+                            if y > 0.0 {
+                                1
+                            } else if y < 0.0 {
+                                -1
+                            } else {
+                                0
+                            }
                         }
                         MouseScrollDelta::PixelDelta(p) => {
                             let y = p.y / scale_factor;
-                            if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 }
+                            if y > 0.0 {
+                                1
+                            } else if y < 0.0 {
+                                -1
+                            } else {
+                                0
+                            }
                         }
                     };
                     if steps != 0 {
@@ -174,7 +175,7 @@ fn main() {
                 WindowEvent::MouseInput { state, button, .. } => {
                     if state.is_pressed() {
                         if let Some((half_w, half_h)) = view_half_extents(&buffer) {
-                            let (sx, sy) = pointer_cell(mouse_pos, tile_px);
+                            let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
                             match button {
                                 winit::event::MouseButton::Left => {
                                     g.mine_screen_cell(sx, sy, half_w, half_h);
@@ -207,7 +208,7 @@ fn main() {
                         Some((tile_px, half_w, half_h)),
                     );
                     if mouse_pos.is_some() {
-                        let (sx, sy) = pointer_cell(mouse_pos, tile_px);
+                        let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
                         buffer.draw_outline(sx, sy, [255, 255, 255]);
                     }
                     let (bw, bh) = (buffer.width, buffer.height);
@@ -260,7 +261,7 @@ fn main() {
                 while acc_ns >= platform::SIM_DT_NS && steps < 6 {
                     g.apply_input(&down);
                     if let Some((half_w, half_h)) = view_half_extents(&buffer) {
-                        let (sx, sy) = pointer_cell(mouse_pos, tile_px);
+                        let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
                         if down.contains(&platform::Action::Mine) {
                             g.mine_screen_cell(sx, sy, half_w, half_h);
                         }
@@ -285,7 +286,7 @@ fn main() {
 
 fn title(tile_px: u32) -> String {
     format!(
-        "Voxel Slice — M2 无限地形与资源分布 | 缩放 {:.2}x ({}px/格) | +/- 或滚轮缩放, F10 重置",
+        "Voxel Slice — 俯视投影/洞穴模式 | 缩放 {:.2}x ({}px/格) | +/- 或滚轮缩放, F10 重置",
         zoom_factor(tile_px),
         tile_px,
     )
@@ -303,9 +304,19 @@ fn logical_cursor(position: winit::dpi::PhysicalPosition<f64>, scale_factor: f64
     (lp.x.max(0.0), lp.y.max(0.0))
 }
 
-fn pointer_cell(mouse_pos: Option<(f64, f64)>, tile_px: u32) -> (i32, i32) {
+/// 逻辑像素 -> 屏幕格坐标（与 FrameBuffer 的 `sx * tile_px` 绘制规则互逆），并钳制到可见格范围。
+fn pointer_cell(
+    mouse_pos: Option<(f64, f64)>,
+    tile_px: u32,
+    buffer: &render_wgpu::FrameBuffer,
+) -> (i32, i32) {
     let (x, y) = mouse_pos.unwrap_or((0.0, 0.0));
-    screen_pixel_to_cell(x, y, tile_px)
+    let (sx, sy) = screen_pixel_to_cell(x, y, tile_px);
+    let (hw, hh) = buffer.half_extents();
+    (
+        sx.clamp(0, (hw * 2 - 1).max(0)),
+        sy.clamp(0, (hh * 2 - 1).max(0)),
+    )
 }
 
 fn apply_zoom(
