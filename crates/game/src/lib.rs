@@ -41,7 +41,8 @@ pub struct Game {
     pub climbing: bool,
     pub hotbar: [ItemSlot; 9],
     pub selected: usize,
-    /// 水平模式楼层偏移（相对玩家足底），垂面模式切片深度偏移
+    /// 水平模式俯视搜索高度上限偏移（相对玩家足底+2，用于上下楼层浏览），
+    /// 垂面模式切片深度偏移
     pub slice_offset: i32,
     /// 最近一次挖掘/放置的目标，供 UI 与测试观测
     pub last_target: Option<[i32; 3]>,
@@ -340,14 +341,19 @@ impl Game {
         self.camera.player = cell;
         self.camera.sync_to_player();
         self.apply_slice_offset();
+        // 每帧根据头顶遮挡刷新洞穴模式，避免移动/挖掘/切换后状态滞留
+        self.camera.update_cave_mode(&self.world);
         // just_pressed 在本 tick 已被消费，清掉上升沿
         self.input.pressed = 0;
     }
 
-    /// 在相机同步到玩家后，按当前 slice_offset 调整剖切面（水平调楼层，垂面调深度）。
+    /// 在相机同步到玩家后，按当前 slice_offset 调整俯视搜索上限（水平）或切片深度（垂面）。
     fn apply_slice_offset(&mut self) {
         match self.camera.mode {
-            SliceMode::Horizontal => self.camera.cutaway_y += self.slice_offset,
+            SliceMode::Horizontal => {
+                self.camera.cutaway_y = (self.camera.cutaway_y + self.slice_offset)
+                    .clamp(1, core_slice::TOP_DOWN_SEARCH_TOP);
+            }
             SliceMode::Vertical => match self.camera.facing {
                 Facing::South | Facing::North => self.camera.cutaway_z -= self.slice_offset,
                 Facing::East | Facing::West => self.camera.cutaway_x -= self.slice_offset,
@@ -356,19 +362,17 @@ impl Game {
     }
 
     /// 根据屏幕格坐标反推要挖/放的 3D 方块（唯一投影层，两模式共用）。
-    /// 水平面：取该列从剖切面往下第一个非空气块；垂面：直接取切片层。
+    /// 水平面：与 `camera.sample` 共用 `visible_block_in_column`（俯视/洞穴掀顶一致）；
+    /// 垂面：直接取切片层。
     pub fn target_from_screen_cell(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> [i32; 3] {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
         let pt = self.camera.plane_to_world(u, v);
         match self.camera.mode {
             SliceMode::Horizontal => {
-                for y in (0..=self.camera.cutaway_y).rev() {
-                    let id = self.world.get_block(pt[0], y, pt[2]);
-                    if id.is_opaque() || id == BlockId::Water {
-                        return [pt[0], y, pt[2]];
-                    }
-                }
-                [pt[0], 0, pt[2]]
+                self.camera
+                    .visible_block_in_column(&self.world, pt[0], pt[2])
+                    .map(|(y, _, _)| [pt[0], y, pt[2]])
+                    .unwrap_or([pt[0], 0, pt[2]])
             }
             SliceMode::Vertical => pt,
         }
@@ -620,5 +624,145 @@ mod tests {
         assert!(g.world.contains_chunk(ChunkPos::new(0, 0, 0)));
         assert!(g.world.contains_chunk(ChunkPos::new(-1, 0, -1)));
         assert!(g.world.contains_chunk(ChunkPos::new(1, 0, 1)));
+    }
+
+    #[test]
+    fn top_down_target_matches_camera_sample() {
+        let mut g = ground_game();
+        g.world.set_block(0, 3, 0, BlockId::OreIron); // 玩家脚下深层矿
+        g.world.set_block(0, 6, 0, BlockId::Grass);   // 地表草
+        g.apply_input(&[]);
+        g.tick();
+        assert!(!g.camera.in_cave());
+        let s = g.camera.sample(&g.world, 0, 0).unwrap();
+        assert_eq!(s.block, BlockId::Grass);
+        assert_eq!(s.world_pos, [0, 6, 0]);
+        let half_w = 30;
+        let half_h = 18;
+        let [sx, sy] = g.camera.plane_to_screen_cell(0, 0, half_w, half_h);
+        assert_eq!(g.target_from_screen_cell(sx, sy, half_w, half_h), s.world_pos);
+        // 鼠标挖掉的正是渲染看到的地表草，而不是脚下矿
+        assert_eq!(g.mine_screen_cell(sx, sy, half_w, half_h), BlockId::Grass);
+        assert_eq!(g.world.get_block(0, 6, 0), BlockId::Air);
+        assert_eq!(g.world.get_block(0, 3, 0), BlockId::OreIron);
+    }
+
+    #[test]
+    fn cave_mode_follows_overhead_cover_and_targets_cave_floor() {
+        let mut g = ground_game();
+        g.world.set_block(0, 5, 0, BlockId::OreIron); // 洞底矿脉
+        g.world.set_block(0, 8, 0, BlockId::Dirt);    // 洞顶盖
+        g.world.set_block(0, 9, 0, BlockId::Grass);   // 头顶遮挡层 / 地表
+        g.apply_input(&[]);
+        g.tick();
+        assert!(g.camera.in_cave(), "overhead cover must trigger cave mode");
+        let s = g.camera.sample(&g.world, 0, 0).expect("cave floor must be visible");
+        assert_eq!(s.world_pos, [0, 5, 0], "cave view must skip roof and show cave ore");
+        assert_eq!(s.block, BlockId::OreIron);
+        assert!(s.dim);
+        let half_w = 30;
+        let half_h = 18;
+        let [sx, sy] = g.camera.plane_to_screen_cell(0, 0, half_w, half_h);
+        assert_eq!(g.target_from_screen_cell(sx, sy, half_w, half_h), s.world_pos);
+        assert_eq!(g.mine_screen_cell(sx, sy, half_w, half_h), BlockId::OreIron);
+        // 移走头顶遮挡后退出洞穴模式，恢复看到最高地表
+        g.world.set_block(0, 8, 0, BlockId::Air);
+        g.world.set_block(0, 9, 0, BlockId::Air);
+        g.apply_input(&[]);
+        g.tick();
+        assert!(!g.camera.in_cave(), "removing cover must exit cave mode");
+        assert_eq!(g.camera.sample(&g.world, 0, 0).unwrap().world_pos, [0, 4, 0]);
+    }
+
+    #[test]
+    fn mode_switch_updates_cave_state() {
+        let mut g = ground_game();
+        g.world.set_block(0, 8, 0, BlockId::Dirt);
+        g.apply_input(&[]);
+        g.tick();
+        assert!(g.camera.in_cave());
+        g.apply_input(&[Action::ToggleSliceMode]);
+        g.tick();
+        assert_eq!(g.camera.mode, SliceMode::Vertical);
+        assert!(!g.camera.in_cave());
+        g.apply_input(&[]);
+        g.tick();
+        g.apply_input(&[Action::ToggleSliceMode]);
+        g.tick();
+        assert_eq!(g.camera.mode, SliceMode::Horizontal);
+        assert!(g.camera.in_cave());
+    }
+
+    #[test]
+    fn render_ppm_top_down_and_cave_are_visually_distinct() {
+        use render_wgpu::{build_atlas_rgba, FrameBuffer};
+        let atlas = build_atlas_rgba();
+        let (half_w, half_h) = (30, 18);
+        let (w, h) = (half_w as u32 * 16, half_h as u32 * 16);
+        let out_dir = std::path::Path::new("D:/DSHWorkSpace/voxel-slice-game/.worktrees/topdown-cave/acceptance");
+        std::fs::create_dir_all(out_dir).unwrap();
+
+        // 普通俯视：20x20 地表草 + 地下矿脉，玩家在地表
+        let mut g = Game::new(7);
+        for x in -10..=10 {
+            for z in -10..=10 {
+                for y in 0..=6 {
+                    g.world.set_block(x, y, z, if y == 6 { BlockId::Grass } else { BlockId::Stone });
+                }
+                g.world.set_block(x, 5, z, BlockId::OreIron);
+                g.world.set_block(x, 7, z, BlockId::Air);
+            }
+        }
+        g.pos = [0.5, 7.0, 0.5];
+        g.apply_input(&[]);
+        g.tick();
+        assert!(!g.camera.in_cave());
+        let mut fb = FrameBuffer::new(w, h);
+        fb.draw_slice_with_marker(&g.world, &g.camera, half_w, half_h, &atlas, Some(g.camera.player));
+        let top_ppm = out_dir.join("topdown.ppm");
+        std::fs::write(&top_ppm, fb.to_ppm()).unwrap();
+        // 玩家格被黄色标记覆盖，取旁边一格 (2,0) 检查地表草颜色
+        let grass_cell = [2, 0];
+        let (ox, oy) = (grass_cell[0] as usize * 16 + 8, grass_cell[1] as usize * 16 + 8);
+        assert!(ox < w as usize && oy < h as usize, "sample pixel {ox},{oy} outside {w}x{h}");
+        let [gu, gv] = g.camera.screen_cell_to_plane(grass_cell[0], grass_cell[1], half_w, half_h);
+        let target = g.target_from_screen_cell(grass_cell[0], grass_cell[1], half_w, half_h);
+        assert_eq!(target, [gu, 6, gv], "top-down target must be grass surface");
+        let o = (oy * w as usize + ox) * 3;
+        // 地表草 [96,152,84] 经 atlas 噪声，绿色通道明显高于红色
+        assert!(fb.rgb[o + 1] > fb.rgb[o] + 20, "top-down should be grass, got {:?}", &fb.rgb[o..o + 3]);
+
+        // 洞穴模式：头顶盖顶层土，玩家周围洞底露出铁矿，压暗但可见
+        for x in -3..=3 {
+            for z in -3..=3 {
+                for y in 4..=7 {
+                    g.world.set_block(x, y, z, BlockId::Air);
+                }
+                g.world.set_block(x, 7, z, BlockId::Dirt);
+                g.world.set_block(x, 8, z, BlockId::Grass);
+                g.world.set_block(x, 3, z, BlockId::Stone);
+                g.world.set_block(x, 4, z, BlockId::OreIron);
+                g.world.set_block(x, 5, z, BlockId::Air);
+            }
+        }
+        g.pos = [0.5, 5.0, 0.5];
+        g.vel_y = 0.0;
+        g.camera.player = [0, 5, 0];
+        g.camera.sync_to_player();
+        g.camera.cutaway_y = 10;
+        g.camera.update_cave_mode(&g.world);
+        assert!(g.camera.in_cave(), "roof must activate cave mode");
+        assert_eq!(g.camera.roof_bottom_at_player(&g.world), Some(7));
+        let s = g.camera.sample(&g.world, 0, 0).unwrap();
+        assert_eq!(s.block, BlockId::OreIron, "sample={s:?}");
+        assert!(s.dim);
+        let mut fb2 = FrameBuffer::new(w, h);
+        fb2.draw_slice_with_marker(&g.world, &g.camera, half_w, half_h, &atlas, Some(g.camera.player));
+        let cave_ppm = out_dir.join("cave.ppm");
+        std::fs::write(&cave_ppm, fb2.to_ppm()).unwrap();
+        let cave_cell = [half_w, half_h];
+        let co = cave_cell[1] as usize * 16 + 8;
+        assert_ne!(&fb.rgb[o..o + 3], &fb2.rgb[co * 3..co * 3 + 3], "cave view must differ from top-down");
+        assert!(fb2.rgb.iter().any(|&v| v > 0), "cave image must not be blank");
     }
 }

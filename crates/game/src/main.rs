@@ -15,7 +15,7 @@ fn main() {
 
     let event_loop = EventLoop::new().expect("event loop");
     let window = WindowBuilder::new()
-        .with_title("Voxel Slice — M2 无限地形与资源分布")
+        .with_title("Voxel Slice — 俯视投影 / 洞穴模式")
         .with_inner_size(LogicalSize::new(VIEW_W, VIEW_H))
         .build(&event_loop)
         .expect("window");
@@ -35,6 +35,7 @@ fn main() {
     let atlas = render_wgpu::build_atlas_rgba();
     let mut frame = 0u32;
     let demo = std::env::var_os("VOXEL_M0_DEMO").is_some();
+    let capture_dir = std::env::var_os("VOXEL_CAPTURE_DIR").map(std::path::PathBuf::from);
     let mut mouse_cell: Option<(i32, i32)> = None;
     let mut pending_snapshot = None;
 
@@ -151,16 +152,23 @@ fn main() {
                         g.tick();
                         pending_snapshot = Some(frame + 1);
                     }
-                    if frame == 3 || (demo && frame == 45) || pending_snapshot.is_some() {
-                        let tag = if g.camera.mode == core_slice::SliceMode::Horizontal {
+                    let want_normal = frame == 3 || frame == 8 || pending_snapshot.is_some();
+                    if want_normal {
+                        let tag = if g.camera.in_cave() {
+                            "cave"
+                        } else if g.camera.mode == core_slice::SliceMode::Horizontal {
                             "horizontal"
                         } else {
                             "vertical"
                         };
-                        let _ = std::fs::write(
-                            format!("D:/DSHWorkSpace/voxel-slice-game/m1-{tag}-{frame}.ppm"),
-                            buffer.to_ppm(),
-                        );
+                        let path = if let Some(dir) = &capture_dir {
+                            dir.join(format!("m1-{tag}-{frame}.ppm"))
+                        } else {
+                            std::path::PathBuf::from(format!(
+                                "D:/DSHWorkSpace/voxel-slice-game/m1-{tag}-{frame}.ppm"
+                            ))
+                        };
+                        let _ = std::fs::write(path, buffer.to_ppm());
                     }
                     pending_snapshot = None;
                 }
