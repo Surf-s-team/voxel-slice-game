@@ -1,6 +1,6 @@
 fn main() {
     use std::time::{Duration, Instant};
-    use winit::dpi::LogicalSize;
+    use winit::dpi::{LogicalPosition, LogicalSize};
     use winit::event::{Event, WindowEvent};
     use winit::event_loop::{ControlFlow, EventLoop};
     use winit::keyboard::{KeyCode, PhysicalKey};
@@ -9,9 +9,7 @@ fn main() {
 
     const VIEW_W: u32 = 960;
     const VIEW_H: u32 = 576;
-    const TILE_PX: u32 = 16;
-    const HALF_W: i32 = (VIEW_W / TILE_PX / 2) as i32;
-    const HALF_H: i32 = (VIEW_H / TILE_PX / 2) as i32;
+    const TILE_PX: u32 = render_wgpu::TILE_PX;
 
     let event_loop = EventLoop::new().expect("event loop");
     let window = WindowBuilder::new()
@@ -19,6 +17,7 @@ fn main() {
         .with_inner_size(LogicalSize::new(VIEW_W, VIEW_H))
         .build(&event_loop)
         .expect("window");
+    let scale_factor = window.scale_factor();
     let window = std::rc::Rc::new(window);
     let ctx = softbuffer::Context::new(window.clone()).expect("softbuffer context");
     let mut surface = softbuffer::Surface::new(&ctx, window.clone()).expect("softbuffer surface");
@@ -90,20 +89,34 @@ fn main() {
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
-                    mouse_cell = Some((
-                        position.x as i32 / TILE_PX as i32,
-                        position.y as i32 / TILE_PX as i32,
-                    ));
+                    // CursorMoved 是物理像素；渲染缓冲是逻辑像素，需按 DPI 缩放换算。
+                    let logical = position.to_logical::<f64>(scale_factor);
+                    let inner = window.inner_size();
+                    let bw = inner.width.max(1);
+                    let bh = inner.height.max(1);
+                    let [sx, sy] = g.camera.pixel_to_screen_cell(
+                        logical.x,
+                        logical.y,
+                        bw,
+                        bh,
+                        TILE_PX,
+                        (bw / TILE_PX / 2) as i32,
+                        (bh / TILE_PX / 2) as i32,
+                    );
+                    mouse_cell = Some((sx, sy));
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     if state.is_pressed() {
                         if let Some((sx, sy)) = mouse_cell {
+                            let inner = window.inner_size();
+                            let hw = (inner.width.max(1) / TILE_PX / 2) as i32;
+                            let hh = (inner.height.max(1) / TILE_PX / 2) as i32;
                             match button {
                                 winit::event::MouseButton::Left => {
-                                    g.mine_screen_cell(sx, sy, HALF_W, HALF_H);
+                                    g.mine_screen_cell(sx, sy, hw, hh);
                                 }
                                 winit::event::MouseButton::Right => {
-                                    g.place_screen_cell(sx, sy, HALF_W, HALF_H);
+                                    g.place_screen_cell(sx, sy, hw, hh);
                                 }
                                 _ => {}
                             }
@@ -115,24 +128,28 @@ fn main() {
                         NonZeroU32::new(window.inner_size().width.max(1)),
                         NonZeroU32::new(window.inner_size().height.max(1)),
                     ) {
+                        let dw = w.get();
+                        let dh = h.get();
                         surface.resize(w, h).expect("resize");
-                        if buffer.width != w.get() || buffer.height != h.get() {
-                            buffer = render_wgpu::FrameBuffer::new(w.get(), h.get());
+                        if buffer.width != dw || buffer.height != dh {
+                            buffer = render_wgpu::FrameBuffer::new(dw, dh);
                         }
                     }
                     buffer.clear();
                     buffer.draw_slice_with_marker(
                         &g.world,
                         &g.camera,
-                        HALF_W,
-                        HALF_H,
+                        (buffer.width / TILE_PX / 2) as i32,
+                        (buffer.height / TILE_PX / 2) as i32,
                         &atlas,
                         Some(g.camera.player),
                     );
-                    if let Some((sx, sy)) = mouse_cell {
-                        buffer.draw_outline(sx, sy, [255, 255, 255]);
-                    }
-                    let (bw, bh) = (buffer.width, buffer.height);
+                    let bw = buffer.width.max(1);
+                    let bh = buffer.height.max(1);
+                    let hw = (bw / TILE_PX / 2) as i32;
+                    let hh = (bh / TILE_PX / 2) as i32;
+                    let off_x = ((bw - (hw * 2) as u32 * TILE_PX) / 2) as usize;
+                    let off_y = ((bh - (hh * 2) as u32 * TILE_PX) / 2) as usize;
                     // softbuffer 像素为 0x00RRGGBB（Win32 BI_BITFIELDS）
                     if let Ok(mut sb) = surface.buffer_mut() {
                         let dst = &mut *sb;
@@ -142,6 +159,19 @@ fn main() {
                             dst[i] = ((buffer.rgb[o] as u32) << 16)
                                 | ((buffer.rgb[o + 1] as u32) << 8)
                                 | buffer.rgb[o + 2] as u32;
+                        }
+                        if let Some((sx, sy)) = mouse_cell {
+                            let x0 = off_x + sx as usize * TILE_PX as usize;
+                            let y0 = off_y + sy as usize * TILE_PX as usize;
+                            for k in 0..TILE_PX as usize {
+                                for &(ox, oy) in &[(k, 0), (k, TILE_PX as usize - 1), (0, k), (TILE_PX as usize - 1, k)] {
+                                    let (x, y) = (x0 + ox, y0 + oy);
+                                    if x < bw as usize && y < bh as usize {
+                                        let i = y * bw as usize + x;
+                                        dst[i] = 0x00FF_FFFF;
+                                    }
+                                }
+                            }
                         }
                         let _ = sb.present();
                     }
@@ -166,8 +196,11 @@ fn main() {
                 }
                 _ => {}
             },
-            Event::AboutToWait => {
-                let now = Instant::now();
+                Event::AboutToWait => {
+                    let inner = window.inner_size();
+                    let hw = (inner.width.max(1) / TILE_PX / 2) as i32;
+                    let hh = (inner.height.max(1) / TILE_PX / 2) as i32;
+                    let now = Instant::now();
                 let dt = now.duration_since(last).min(Duration::from_millis(100));
                 last = now;
                 acc_ns = acc_ns.saturating_add(dt.as_nanos() as u64);
@@ -175,12 +208,12 @@ fn main() {
                 while acc_ns >= platform::SIM_DT_NS && steps < 6 {
                     g.apply_input(&down);
                     if down.contains(&platform::Action::Mine) {
-                        let (sx, sy) = mouse_cell.unwrap_or((HALF_W, HALF_H));
-                        g.mine_screen_cell(sx, sy, HALF_W, HALF_H);
+                        let (sx, sy) = mouse_cell.unwrap_or((hw.max(0), hh.max(0)));
+                        g.mine_screen_cell(sx, sy, hw, hh);
                     }
                     if down.contains(&platform::Action::Place) {
-                        let (sx, sy) = mouse_cell.unwrap_or((HALF_W, HALF_H));
-                        g.place_screen_cell(sx, sy, HALF_W, HALF_H);
+                        let (sx, sy) = mouse_cell.unwrap_or((hw.max(0), hh.max(0)));
+                        g.place_screen_cell(sx, sy, hw, hh);
                     }
                     g.tick();
                     acc_ns -= platform::SIM_DT_NS;
