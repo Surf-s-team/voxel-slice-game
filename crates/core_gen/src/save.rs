@@ -3,7 +3,7 @@
 //! - 流式加载/卸载：以玩家为中心按区块半径加载，走远后卸载（已改动的区块保留在内存中直到存档）。
 
 use crate::{generate_chunk, surface_height, GenConfig};
-use core_world::{BlockId, Chunk, ChunkPos, VoxelWorld, CHUNK_SIZE, CHUNK_VOLUME};
+use core_world::{Chunk, ChunkPos, VoxelWorld, CHUNK_SIZE, CHUNK_VOLUME};
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
@@ -11,6 +11,20 @@ use std::path::Path;
 pub const SAVE_MAGIC: &[u8; 8] = b"VXSL0002";
 /// M1 旧版存档魔数（无生存状态），仍可读取。
 pub const SAVE_MAGIC_V1: &[u8; 8] = b"VXSL0001";
+/// 带掉落物扩展段的新版存档魔数；旧版读取器会忽略尾部扩展段。
+pub const SAVE_MAGIC_V3: &[u8; 8] = b"VXSL0003";
+/// 掉落物扩展段魔数 "DROP"。
+const DROP_EXT_MAGIC: u32 = u32::from_le_bytes(*b"DROP");
+
+/// 掉落物的纯数据存档表示（core_gen 不依赖 game）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropSave {
+    pub block: u16,
+    pub count: u16,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub age: f32,
+}
 
 /// 玩家位置存档信息。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,6 +121,11 @@ fn read_u32(data: &[u8], off: &mut usize) -> Option<u32> {
     *off += 4;
     Some(u32::from_le_bytes(b))
 }
+fn read_u16(data: &[u8], off: &mut usize) -> Option<u16> {
+    let b: [u8; 2] = data.get(*off..*off + 2)?.try_into().ok()?;
+    *off += 2;
+    Some(u16::from_le_bytes(b))
+}
 fn read_i32(data: &[u8], off: &mut usize) -> Option<i32> {
     Some(read_u32(data, off)? as i32)
 }
@@ -150,10 +169,41 @@ pub fn encode_save(world: &VoxelWorld, cfg: GenConfig, player: PlayerSave) -> Ve
     buf
 }
 
-/// 反序列化存档：返回 (世界, 生成配置, 玩家)。
-/// 兼容 v1/v2；尾部若存在扩展段则忽略。
-pub fn decode_save(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave)> {
-    if data.len() < 8 || (&data[..8] != SAVE_MAGIC && &data[..8] != SAVE_MAGIC_V1) {
+/// 序列化存档并附带掉落物扩展段（旧版解析器忽略尾部扩展段）。
+pub fn encode_save_with_drops(
+    world: &VoxelWorld,
+    cfg: GenConfig,
+    player: PlayerSave,
+    drops: &[DropSave],
+) -> Vec<u8> {
+    let mut buf = encode_save(world, cfg, player);
+    buf[..8].copy_from_slice(SAVE_MAGIC_V3);
+    if !drops.is_empty() {
+        push_u32(&mut buf, DROP_EXT_MAGIC);
+        push_u32(&mut buf, drops.len() as u32);
+        for d in drops {
+            buf.extend_from_slice(&d.block.to_le_bytes());
+            buf.extend_from_slice(&d.count.to_le_bytes());
+            for v in d.pos {
+                push_f32(&mut buf, v);
+            }
+            for v in d.vel {
+                push_f32(&mut buf, v);
+            }
+            push_f32(&mut buf, d.age);
+        }
+    }
+    buf
+}
+
+/// 反序列化存档主体，并返回读到的字节偏移供扩展段解析。
+/// 兼容 v1/v2/v3。
+fn decode_save_inner(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave, usize)> {
+    if data.len() < 8
+        || (&data[..8] != SAVE_MAGIC
+            && &data[..8] != SAVE_MAGIC_V1
+            && &data[..8] != SAVE_MAGIC_V3)
+    {
         return None;
     }
     let mut off = 8usize;
@@ -201,7 +251,53 @@ pub fn decode_save(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave)> {
             selected,
             slice_mode,
         },
+        off,
     ))
+}
+
+/// 反序列化存档：返回 (世界, 生成配置, 玩家)。
+/// 兼容 v1/v2/v3；尾部若存在扩展段则忽略。
+pub fn decode_save(data: &[u8]) -> Option<(VoxelWorld, GenConfig, PlayerSave)> {
+    let (world, cfg, player, _) = decode_save_inner(data)?;
+    Some((world, cfg, player))
+}
+
+/// 反序列化存档并返回掉落物列表；v1/v2 旧存档返回空列表。
+pub fn decode_save_with_drops(
+    data: &[u8],
+) -> Option<(VoxelWorld, GenConfig, PlayerSave, Vec<DropSave>)> {
+    let (world, cfg, player, mut off) = decode_save_inner(data)?;
+    let mut drops = Vec::new();
+    if data.get(..8) == Some(SAVE_MAGIC_V3.as_slice())
+        && read_u32(data, &mut off) == Some(DROP_EXT_MAGIC)
+    {
+        let count = read_u32(data, &mut off)? as usize;
+        if count <= 65536 {
+            for _ in 0..count {
+                let block = read_u16(data, &mut off)?;
+                let item_count = read_u16(data, &mut off)?;
+                let pos = [
+                    read_f32(data, &mut off)?,
+                    read_f32(data, &mut off)?,
+                    read_f32(data, &mut off)?,
+                ];
+                let vel = [
+                    read_f32(data, &mut off)?,
+                    read_f32(data, &mut off)?,
+                    read_f32(data, &mut off)?,
+                ];
+                let age = read_f32(data, &mut off)?;
+                drops.push(DropSave {
+                    block,
+                    count: item_count,
+                    pos,
+                    vel,
+                    age,
+                });
+            }
+        }
+    }
+    Some((world, cfg, player, drops))
 }
 
 pub fn save_to_file(path: &Path, world: &VoxelWorld, cfg: GenConfig, player: PlayerSave) -> io::Result<()> {
@@ -209,9 +305,30 @@ pub fn save_to_file(path: &Path, world: &VoxelWorld, cfg: GenConfig, player: Pla
     std::fs::write(path, data)
 }
 
+pub fn save_to_file_with_drops(
+    path: &Path,
+    world: &VoxelWorld,
+    cfg: GenConfig,
+    player: PlayerSave,
+    drops: &[DropSave],
+) -> io::Result<()> {
+    let data = encode_save_with_drops(world, cfg, player, drops);
+    std::fs::write(path, data)
+}
+
 pub fn load_from_file(path: &Path) -> io::Result<Option<(VoxelWorld, GenConfig, PlayerSave)>> {
     match std::fs::read(path) {
         Ok(data) => Ok(decode_save(&data)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn load_from_file_with_drops(
+    path: &Path,
+) -> io::Result<Option<(VoxelWorld, GenConfig, PlayerSave, Vec<DropSave>)>> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(decode_save_with_drops(&data)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -235,6 +352,7 @@ pub fn verify_chunk_matches_generator(world: &VoxelWorld, cfg: GenConfig, pos: C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_world::BlockId;
 
     #[test]
     fn streamer_loads_and_unloads_by_radius() {
@@ -300,6 +418,54 @@ mod tests {
     fn corrupt_or_foreign_file_is_rejected() {
         assert!(decode_save(b"not a save").is_none());
         assert!(decode_save(b"VXSL0001").is_none());
+        assert!(decode_save_with_drops(b"VXSL0001").is_none());
+    }
+
+    #[test]
+    fn drop_extension_roundtrip_and_old_save_compat() {
+        let cfg = GenConfig::default();
+        let mut world = VoxelWorld::new();
+        let mut s = Streamer::new(1);
+        s.load_around(&mut world, cfg, [0, 8, 0]);
+        let player = PlayerSave {
+            pos: [0.5, 9.0, 0.5],
+            selected: 2,
+            slice_mode: 0,
+        };
+        let drops = vec![
+            DropSave {
+                block: BlockId::Stone as u16,
+                count: 1,
+                pos: [3.5, 9.0, -2.5],
+                vel: [0.1, -0.2, 0.0],
+                age: 0.75,
+            },
+            DropSave {
+                block: BlockId::Wood as u16,
+                count: 3,
+                pos: [-4.25, 10.0, 5.0],
+                vel: [0.0, 0.0, 0.0],
+                age: 2.0,
+            },
+        ];
+        let data = encode_save_with_drops(&world, cfg, player, &drops);
+        assert_eq!(&data[..8], SAVE_MAGIC_V3);
+        // 旧版读取器忽略尾部扩展段，仍可读出主体
+        let (mut w_old, cfg_old, p_old) = decode_save(&data).expect("old reader should decode v3");
+        assert_eq!(p_old, player);
+        assert_eq!(cfg_old.seed, cfg.seed);
+        s.load_around(&mut w_old, cfg, [0, 8, 0]);
+        // 新版读取器恢复掉落物
+        let (_, _, p_new, d_new) = decode_save_with_drops(&data).expect("decode v3 drops");
+        assert_eq!(p_new, player);
+        assert_eq!(d_new, drops);
+        // 旧版存档返回空掉落物列表
+        let old_data = encode_save(&world, cfg, player);
+        let (_, _, _, d_empty) = decode_save_with_drops(&old_data).expect("decode v2");
+        assert!(d_empty.is_empty());
+        // 截断的扩展段不应导致 panic
+        let truncated = &data[..data.len() - 3];
+        assert!(decode_save_with_drops(truncated).is_none());
     }
 
     #[test]

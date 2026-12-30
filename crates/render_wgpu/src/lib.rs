@@ -312,6 +312,54 @@ impl FrameBuffer {
         }
     }
 
+    /// 在屏幕格 (sx,sy) 叠加一个缩小的方块图案（掉落物图标）。
+    /// 取图集中对应 tile 的中心像素并缩放到 10x10，外圈加亮/暗像素描边，
+    /// 与底层方块区分开；超出画面自动裁剪。
+    pub fn draw_drop_icon(
+        &mut self,
+        sx: i32,
+        sy: i32,
+        tile: u16,
+        atlas: &[u8],
+        horizontal: bool,
+    ) {
+        const ICON_PX: usize = 10;
+        if sx < 0 || sy < 0 {
+            return;
+        }
+        let scaled_tile = (tile as u32) % (ATLAS_COLS * ATLAS_ROWS);
+        let tx = (scaled_tile % ATLAS_COLS) as usize * TILE_PX as usize;
+        let ty = (scaled_tile / ATLAS_COLS) as usize * TILE_PX as usize;
+        let x0 = sx as usize * TILE_PX as usize + ((TILE_PX as usize - ICON_PX) / 2);
+        let y0 = sy as usize * TILE_PX as usize + ((TILE_PX as usize - ICON_PX) / 2);
+        for dy in 0..ICON_PX {
+            let oy = y0 + dy;
+            if oy >= self.height as usize {
+                continue;
+            }
+            let ay = ty + 3 + dy / 2;
+            for dx in 0..ICON_PX {
+                let ox = x0 + dx;
+                if ox >= self.width as usize {
+                    continue;
+                }
+                let o = (oy * self.width as usize + ox) * 3;
+                if dx == 0 || dy == 0 || dx == ICON_PX - 1 || dy == ICON_PX - 1 {
+                    // 深色描边让浅色掉落物（如沙子）也能辨认
+                    self.rgb[o..o + 3].copy_from_slice(&[24, 22, 20]);
+                    continue;
+                }
+                let ax = tx + 3 + dx / 2;
+                let ai = (ay * ATLAS_SIZE as usize + ax) * 4;
+                // 轻微提亮 + 暖色描边感，突出「可拾取」而非地形本身
+                for c in 0..3 {
+                    self.rgb[o + c] = (atlas[ai + c] as f32 * if horizontal { 1.12 } else { 1.18 })
+                        .min(255.0) as u8;
+                }
+            }
+        }
+    }
+
     pub fn to_ppm(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.rgb.len() + 32);
         out.extend_from_slice(format!("P6\n{} {}\n255\n", self.width, self.height).as_bytes());
@@ -344,5 +392,25 @@ mod tests {
         let buf = build_atlas_rgba();
         assert_eq!(buf.len(), ATLAS_SIZE as usize * (TILE_PX * ATLAS_ROWS) as usize * 4);
         assert!(buf.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn draw_drop_icon_renders_inside_cell_bounds() {
+        let atlas = build_atlas_rgba();
+        let mut fb = FrameBuffer::new(64, 32);
+        let before = fb.rgb.clone();
+        fb.draw_drop_icon(2, 1, core_world::BlockId::Stone.atlas_tile(true), &atlas, true);
+        assert_ne!(fb.rgb, before, "drop icon should paint pixels");
+        // 图标外的像素应保持原样
+        for y in 0..16usize {
+            for x in 0..32usize {
+                if !(32..48).contains(&x) || !(16..32).contains(&y) {
+                    let o = (y * 64 + x) * 3;
+                    assert_eq!(&fb.rgb[o..o + 3], &before[o..o + 3]);
+                }
+            }
+        }
+        // 越界坐标不应 panic
+        fb.draw_drop_icon(-1, 99, 999, &atlas, false);
     }
 }

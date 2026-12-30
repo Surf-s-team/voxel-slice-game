@@ -129,6 +129,38 @@ fn main() {
                         &atlas,
                         Some(g.camera.player),
                     );
+                    // 掉落物以缩小像素图标叠加在两种切片视图中
+                    let horizontal = g.camera.mode == core_slice::SliceMode::Horizontal;
+                    for d in &g.drops {
+                        let [x, y, z] = [
+                            d.pos[0].floor() as i32,
+                            d.pos[1].floor() as i32,
+                            d.pos[2].floor() as i32,
+                        ];
+                        let plane = match g.camera.mode {
+                            core_slice::SliceMode::Horizontal => {
+                                let cell = g.camera.world_to_plane(x, y, z);
+                                cell.map(|[u, v]| [u, v - 1])
+                            }
+                            core_slice::SliceMode::Vertical => {
+                                let bob = (d.age * 3.0).sin() * 0.18 + 0.18;
+                                g.camera.world_to_plane(x, (d.pos[1] + bob).floor() as i32, z)
+                                    .or_else(|| g.camera.world_to_plane(x, y, z))
+                            }
+                        };
+                        let Some([u, v]) = plane else { continue };
+                        let [sx, sy] = g.camera.plane_to_screen_cell(u, v, HALF_W, HALF_H);
+                        if sx < 0 || sy < 0 || sx >= HALF_W * 2 || sy >= HALF_H * 2 {
+                            continue;
+                        }
+                        buffer.draw_drop_icon(
+                            sx,
+                            sy,
+                            d.block.atlas_tile(horizontal),
+                            &atlas,
+                            horizontal,
+                        );
+                    }
                     if let Some((sx, sy)) = mouse_cell {
                         buffer.draw_outline(sx, sy, [255, 255, 255]);
                     }

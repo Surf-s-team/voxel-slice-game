@@ -1,4 +1,6 @@
-//! 组装层：把世界、切片、生成、玩家物理、渲染数据、输入接在一起（M2 阶段）。
+//! 组装层：把世界、切片、生成、玩家物理、掉落物、渲染数据、输入接在一起（M2 阶段）。
+
+pub mod drop;
 
 pub const PLAYER_HALF_W: f32 = 0.3;
 pub const PLAYER_HEIGHT: f32 = 1.7;
@@ -12,6 +14,7 @@ use core_gen::save::{spawn_position, PlayerSave, Streamer};
 use core_gen::GenConfig;
 use core_slice::{Facing, SliceCamera, SliceMode};
 use core_world::{BlockId, VoxelWorld};
+use drop::{DropItem, PICKUP_RADIUS};
 use platform::{Action, InputState};
 use std::path::Path;
 
@@ -51,6 +54,8 @@ pub struct Game {
     last_stream_chunk: (i32, i32),
     /// 玩家累计存活秒数（HUD 展示）
     pub elapsed: f32,
+    /// 地上的掉落物实体（破坏方块后生成，靠近 2 格内自动拾取）
+    pub drops: Vec<DropItem>,
 }
 
 impl Game {
@@ -85,6 +90,7 @@ impl Game {
             streamer,
             last_stream_chunk: (cell[0].div_euclid(16), cell[2].div_euclid(16)),
             elapsed: 0.0,
+            drops: Vec::new(),
         }
     }
 
@@ -99,17 +105,26 @@ impl Game {
 
     /// 存档到文件（只写改动过的区块 + 种子 + 玩家状态）。
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        core_gen::save::save_to_file(path, &self.world, self.gen, self.player_save())
+        let drops: Vec<_> = self.drops.iter().map(DropItem::to_save).collect();
+        core_gen::save::save_to_file_with_drops(
+            path,
+            &self.world,
+            self.gen,
+            self.player_save(),
+            &drops,
+        )
     }
 
     /// 从存档文件读档；文件不存在或损坏时返回 None。
     pub fn load_from(path: &Path) -> Option<Game> {
-        let (world, gen, player) = core_gen::save::load_from_file(path).ok().flatten()?;
+        let (world, gen, player, drop_saves) =
+            core_gen::save::load_from_file_with_drops(path).ok().flatten()?;
         let mut g = Game::new(gen.seed);
         g.gen = gen;
         g.world = world;
         g.pos = player.pos;
         g.selected = player.selected as usize % 9;
+        g.drops = drop_saves.into_iter().map(DropItem::from_save).collect();
         g.camera = SliceCamera::new(
             if player.slice_mode == 1 { SliceMode::Vertical } else { SliceMode::Horizontal },
             [g.pos[0].floor() as i32, g.pos[1].floor() as i32, g.pos[2].floor() as i32],
@@ -335,6 +350,8 @@ impl Game {
 
         // 流式加载：跨区块时加载新地形/卸载远处
         self.stream_if_needed();
+        // 掉落物物理与靠近自动拾取
+        self.update_drops(dt);
         // 当前切片跟随玩家 + 偏移（水平看楼层，垂面看深度）
         let cell = self.player_cell();
         self.camera.player = cell;
@@ -374,7 +391,55 @@ impl Game {
         }
     }
 
-    /// 挖掘指定 3D 方块，掉落进快捷栏（同物品堆叠）。返回被挖掉的方块。
+    /// 推进掉落物物理，并在玩家距离 <= 2 格时拾取进快捷栏（背包满则保留在地上）。
+    pub fn update_drops(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        for d in &mut self.drops {
+            d.step(&self.world, dt);
+        }
+        let drops = std::mem::take(&mut self.drops);
+        let mut remaining = Vec::with_capacity(drops.len());
+        for d in drops {
+            if d.distance_to_player(self.pos) <= PICKUP_RADIUS && self.add_to_hotbar(d.block, d.count) {
+                // 拾取成功：不推回 remaining
+            } else {
+                remaining.push(d);
+            }
+        }
+        self.drops = remaining;
+    }
+
+    /// 同物品优先堆叠（上限 999），其次空格；返回实际放入的数量。
+    pub fn add_to_hotbar(&mut self, block: BlockId, count: u16) -> bool {
+        if block == BlockId::Air || count == 0 {
+            return false;
+        }
+        let mut left = count;
+        for s in &mut self.hotbar {
+            if s.block == block && s.count < 999 {
+                let add = left.min(999 - s.count);
+                s.count += add;
+                left -= add;
+                if left == 0 {
+                    return true;
+                }
+            }
+        }
+        for s in &mut self.hotbar {
+            if s.count == 0 {
+                s.block = block;
+                let add = left.min(999);
+                s.count = add;
+                left -= add;
+                if left == 0 {
+                    return true;
+                }
+            }
+        }
+        left == 0
+    }
+
+    /// 挖掘指定 3D 方块：在原地生成掉落物（不再直接进快捷栏）。返回被挖掉的方块。
     pub fn mine_at(&mut self, pos: [i32; 3]) -> BlockId {
         let id = self.world.get_block(pos[0], pos[1], pos[2]);
         if id == BlockId::Air || id == BlockId::Bedrock {
@@ -383,15 +448,7 @@ impl Game {
         }
         self.world.set_block(pos[0], pos[1], pos[2], BlockId::Air);
         if id != BlockId::Water {
-            let idx = self.hotbar.iter().position(|s| s.block == id && s.count < 999)
-                .or_else(|| self.hotbar.iter().position(|s| s.count == 0));
-            if let Some(i) = idx {
-                let s = &mut self.hotbar[i];
-                if s.count == 0 {
-                    s.block = id;
-                }
-                s.count += 1;
-            }
+            self.drops.push(DropItem::spawn(&self.world, id, pos, 1));
         }
         self.last_target = Some(pos);
         id
@@ -458,6 +515,7 @@ mod tests {
         let mut g = Game::new(7);
         for x in -8..=8 {
             for z in -8..=8 {
+                g.world.set_block(x, 4, z, BlockId::Stone);
                 g.world.set_block(x, 5, z, BlockId::Stone);
                 for y in 6..=20 {
                     g.world.set_block(x, y, z, BlockId::Air);
@@ -560,12 +618,132 @@ mod tests {
         let mined = g.mine_at([2, 5, 2]);
         assert_eq!(mined, BlockId::Stone);
         assert_eq!(g.world.get_block(2, 5, 2), BlockId::Air);
+        assert_eq!(g.drops.len(), 1, "mined block should become a drop");
+        assert_eq!(g.drops[0].block, BlockId::Stone);
+        // 走近后拾取进快捷栏
+        g.pos = [2.5, 6.0, 2.5];
+        g.update_drops(1.0 / 60.0);
+        assert!(g.drops.is_empty(), "nearby drop should be picked up");
         assert_eq!(g.hotbar.iter().filter(|s| s.block == BlockId::Stone).count(), 1);
         let old = g.selected;
         g.selected = g.hotbar.iter().position(|s| s.block == BlockId::Stone).unwrap();
         assert!(g.place_at([2, 5, 2], BlockId::Stone));
         assert_eq!(g.world.get_block(2, 5, 2), BlockId::Stone);
         g.selected = old;
+    }
+
+    #[test]
+    fn mine_creates_drop_not_instant_hotbar() {
+        let mut g = ground_game();
+        let before: Vec<_> = g.hotbar.iter().map(|s| (s.block, s.count)).collect();
+        assert_eq!(g.mine_at([3, 5, 3]), BlockId::Stone);
+        let after: Vec<_> = g.hotbar.iter().map(|s| (s.block, s.count)).collect();
+        assert_eq!(before, after, "hotbar must not change until pickup");
+        assert_eq!(g.drops.len(), 1);
+        assert_eq!(g.drops[0].block, BlockId::Stone);
+        assert_eq!(g.drops[0].count, 1);
+        // 生成在被破坏方块中心附近
+        assert!((g.drops[0].pos[0] - 3.5).abs() < 0.01);
+        assert!((g.drops[0].pos[2] - 3.5).abs() < 0.01);
+        assert!(g.drops[0].pos[1] >= 5.0);
+    }
+
+    #[test]
+    fn drop_not_picked_up_beyond_two_blocks() {
+        let mut g = ground_game();
+        g.mine_at([5, 5, 5]); // 距玩家 (0.5,6.0,0.5) > 6 格
+        assert_eq!(g.drops.len(), 1);
+        // 让掉落物落地停稳后跑多帧，仍不应拾取
+        for _ in 0..120 {
+            g.tick_dt(1.0 / 60.0);
+        }
+        assert_eq!(g.drops.len(), 1, "far drop must stay on ground");
+        assert_eq!(g.hotbar.iter().map(|s| s.count).sum::<u16>(), 320, "hotbar unchanged");
+    }
+
+    #[test]
+    fn drop_picked_up_within_two_blocks() {
+        let mut g = ground_game();
+        // 距玩家 (0.5,6.0,0.5) 约 2.24 格：超过 2 格阈值
+        g.mine_at([2, 5, 0]);
+        assert_eq!(g.drops.len(), 1);
+        for _ in 0..30 {
+            g.tick_dt(1.0 / 60.0);
+        }
+        assert_eq!(g.drops.len(), 1, "drop beyond 2 blocks should not be picked up yet");
+        // 玩家向掉落物移动约 1.5 格，进入 2 格半径
+        g.apply_input(&[Action::MoveRight]);
+        for _ in 0..25 {
+            g.tick_dt(1.0 / 60.0);
+        }
+        assert!(g.drops.is_empty(), "drop should be picked up once within 2 blocks");
+        assert_eq!(
+            g.hotbar.iter().filter(|s| s.block == BlockId::Stone).map(|s| s.count).sum::<u16>(),
+            1
+        );
+    }
+
+    #[test]
+    fn full_hotbar_keeps_drop_on_ground() {
+        let mut g = ground_game();
+        for s in &mut g.hotbar {
+            s.block = BlockId::Cobble;
+            s.count = 999;
+        }
+        g.mine_at([1, 5, 1]); // 紧贴玩家，落地后距离 < 2
+        for _ in 0..120 {
+            g.tick_dt(1.0 / 60.0);
+        }
+        assert_eq!(g.drops.len(), 1, "full hotbar must not discard drop");
+        assert_eq!(g.drops[0].block, BlockId::Stone);
+    }
+
+    #[test]
+    fn stacked_drop_restores_after_freeing_slot() {
+        let mut g = ground_game();
+        for s in &mut g.hotbar {
+            s.block = BlockId::Cobble;
+            s.count = 999;
+        }
+        g.mine_at([1, 5, 1]);
+        for _ in 0..60 {
+            g.tick_dt(1.0 / 60.0);
+        }
+        assert_eq!(g.drops.len(), 1);
+        g.hotbar[0] = ItemSlot::default();
+        g.tick_dt(1.0 / 60.0);
+        assert!(g.drops.is_empty());
+        assert_eq!(g.hotbar[0].block, BlockId::Stone);
+        assert_eq!(g.hotbar[0].count, 1);
+    }
+
+    #[test]
+    fn save_load_roundtrip_preserves_drops() {
+        let dir = std::env::temp_dir().join("voxel_slice_drop_save_test.sav");
+        let mut g = ground_game();
+        g.mine_at([5, 5, 5]);
+        g.update_drops(1.0 / 60.0);
+        g.save_to(&dir).unwrap();
+        let loaded = Game::load_from(&dir).unwrap();
+        assert_eq!(loaded.drops.len(), 1);
+        assert_eq!(loaded.drops[0].block, BlockId::Stone);
+        assert!((loaded.drops[0].pos[0] - g.drops[0].pos[0]).abs() < 1e-4);
+        assert_eq!(loaded.world.get_block(5, 5, 5), BlockId::Air);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn old_save_without_drops_loads_cleanly() {
+        use core_gen::save::{encode_save, SAVE_MAGIC};
+        let dir = std::env::temp_dir().join("voxel_slice_old_save_test.sav");
+        let g = ground_game();
+        let data = encode_save(&g.world, g.gen, g.player_save());
+        assert_eq!(&data[..8], SAVE_MAGIC);
+        std::fs::write(&dir, &data).unwrap();
+        let loaded = Game::load_from(&dir).unwrap();
+        assert!(loaded.drops.is_empty(), "old save should yield no drops");
+        assert!((loaded.pos[0] - g.pos[0]).abs() < 1e-4);
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]
