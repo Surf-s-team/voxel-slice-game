@@ -235,6 +235,23 @@ impl SliceCamera {
         }
     }
 
+    /// 沿视线朝相机方向走一步的单位格向量（`ray_depth` 恰好减 1）。
+    /// 右键放置新方块时用它把方块放在「命中块与相机之间的紧邻格」：新块投影后仍落在
+    /// 同一个屏幕格（高亮格）里，而不是固定往世界 +Y 上方偏移。
+    /// * 水平俯视：相机在天空，朝相机 = +Y，即命中块正上方一格（新块成为该列新的顶层可见块）；
+    /// * 垂直侧视：朝相机 = 相机所在方位那一侧（South +Z / North -Z / East +X / West -X）。
+    pub fn toward_camera_step(&self) -> [i32; 3] {
+        match self.mode {
+            SliceMode::Horizontal => [0, 1, 0],
+            SliceMode::Vertical => match self.facing {
+                Facing::South => [0, 0, 1],
+                Facing::North => [0, 0, -1],
+                Facing::East => [1, 0, 0],
+                Facing::West => [-1, 0, 0],
+            },
+        }
+    }
+
     /// 屏幕格坐标（相机中心在左上是偏移的）-> 平面格坐标。
     pub fn screen_cell_to_plane(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> [i32; 2] {
         [self.center[0] + sx - half_w, self.center[1] + sy - half_h]

@@ -231,44 +231,17 @@ impl Game {
         self.input = platform::merge_input(self.input, down);
     }
 
-    /// 挖/放之后立刻校验足底支撑，不等下一帧：支撑被挖空时马上开始受重力下落。
+    /// 挖/放之后立刻校验足底支撑，不等下一帧：玩家正下方那一格失去支撑时马上开始受重力下落。
+    ///
+    /// 玩家采用「单列占格」：只与足底中心所在的方块列 `(floor(px), *, floor(pz))` 交互。
+    /// 以前这里按 0.6 宽 AABB 检查碰撞并自动把玩家抬到最高实心块之上——只要身体边缘还压着
+    /// 相邻一格（例如脚踩在 `[0,5,0]` 与 `[0,5,1]` 交界处），挖掉脚下一格后就会被顶回原位，
+    /// 必须连相邻一格一起挖才能下落。现在不再有「自动顶起」，也不再被相邻列吸住。
     fn refresh_ground_after_edit(&mut self, dt: f32) {
         if self.climbing {
             return;
         }
         let was_grounded = self.on_ground;
-        // 若编辑把实体塞进玩家 AABB（如补放脚下支撑，或水平视图俯视投影误选到脚下方块），抬到最高实心块之上避免卡死。
-        if self.collides(self.pos[0], self.pos[1], self.pos[2]) {
-            let x0 = (self.pos[0] - PLAYER_HALF_W).floor() as i32;
-            let x1 = (self.pos[0] + PLAYER_HALF_W).ceil() as i32 - 1;
-            let z0 = (self.pos[2] - PLAYER_HALF_W).floor() as i32;
-            let z1 = (self.pos[2] + PLAYER_HALF_W).ceil() as i32 - 1;
-            let y0 = self.pos[1].floor() as i32;
-            let y1 = (self.pos[1] + PLAYER_HEIGHT - 0.25).floor() as i32;
-            let mut top = None;
-            for y in (y0..=y1).rev() {
-                let mut hit = false;
-                'outer: for z in z0..=z1 {
-                    for x in x0..=x1 {
-                        if self.world.get_block(x, y, z).is_solid() {
-                            hit = true;
-                            break 'outer;
-                        }
-                    }
-                }
-                if hit {
-                    top = Some(y);
-                    break;
-                }
-            }
-            if let Some(y) = top {
-                self.pos[1] = (y + 1) as f32;
-                self.vel_y = 0.0;
-                self.on_ground = true;
-            }
-            return;
-        }
-        // 足底下方一小段距离内有实心块即为有支撑；否则失地，同 tick 起下落。
         if self.has_foot_support() {
             if self.vel_y <= 0.0 {
                 self.vel_y = 0.0;
@@ -292,44 +265,39 @@ impl Game {
         ]
     }
 
-    /// AABB 是否与任何实心体素相交。
+    /// 足底中心 `(x, z)` 所在的方块列（单列占格）。
+    #[inline]
+    fn column_of(x: f32, z: f32) -> (i32, i32) {
+        (x.floor() as i32, z.floor() as i32)
+    }
+
+    /// 玩家身体占据的体素格：足底中心所在列 `(floor(x), floor(z))`，高度从 `floor(y)`
+    /// 到 `floor(y + PLAYER_HEIGHT - ε)`（标准站立高度 1.7 → 2 格，抬头顶天时 3 格）。
+    /// 渲染侧画出的玩家碰撞盒与物理使用同一组格，保证「看到的体积 = 实际碰撞的体积」。
+    #[inline]
+    fn body_cells(&self) -> (i32, i32, i32, i32) {
+        let (cx, cz) = Self::column_of(self.pos[0], self.pos[2]);
+        let y0 = self.pos[1].floor() as i32;
+        let y1 = (self.pos[1] + PLAYER_HEIGHT - 0.25).floor() as i32;
+        (cx, cz, y0, y1)
+    }
+
+    /// 位置 `(x, y, z)` 处的玩家身体是否与任何实心体素相交（单列占格，不再跨相邻列）。
     fn collides(&self, x: f32, y: f32, z: f32) -> bool {
-        let x0 = (x - PLAYER_HALF_W).floor() as i32;
-        let x1 = (x + PLAYER_HALF_W).ceil() as i32 - 1;
+        let (cx, cz) = Self::column_of(x, z);
         let y0 = y.floor() as i32;
         let y1 = (y + PLAYER_HEIGHT - 0.25).floor() as i32;
-        let z0 = (z - PLAYER_HALF_W).floor() as i32;
-        let z1 = (z + PLAYER_HALF_W).ceil() as i32 - 1;
         for by in y0..=y1 {
-            for bz in z0..=z1 {
-                for bx in x0..=x1 {
-                    if self.world.get_block(bx, by, bz).is_solid() {
-                        return true;
-                    }
-                }
+            if self.world.get_block(cx, by, cz).is_solid() {
+                return true;
             }
         }
         false
     }
 
     fn overlaps_ladder(&self) -> bool {
-        let [_, py, _] = self.player_cell();
-        let y0 = py;
-        let y1 = (self.pos[1] + PLAYER_HEIGHT - 0.001).floor() as i32;
-        let x0 = (self.pos[0] - PLAYER_HALF_W).floor() as i32;
-        let x1 = (self.pos[0] + PLAYER_HALF_W).ceil() as i32 - 1;
-        let z0 = (self.pos[2] - PLAYER_HALF_W).floor() as i32;
-        let z1 = (self.pos[2] + PLAYER_HALF_W).ceil() as i32 - 1;
-        for y in y0..=y1 {
-            for z in z0..=z1 {
-                for x in x0..=x1 {
-                    if self.world.get_block(x, y, z).is_climbable() {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        let (cx, cz, y0, y1) = self.body_cells();
+        (y0..=y1).any(|y| self.world.get_block(cx, y, cz).is_climbable())
     }
 
     /// 按轴分离移动；撞墙时尝试自动跨 1 格台阶（星露谷手感），用有限抬升避免悬空。
@@ -495,9 +463,12 @@ impl Game {
         self.inventory.add_item(block, count) == 0
     }
 
-    /// 足底下方是否有实心支撑（独立于身体碰撞，避免挖空脚下仍被吸附回原高度）。
+    /// 足底正下方（玩家所在列、脚下紧邻的一格 `y = floor(y) - 1`）是否有实心支撑。
+    /// 只看这一格：挖掉它，无论相邻列是否还有方块，玩家都立即失去支撑开始下落。
     fn has_foot_support(&self) -> bool {
-        self.collides(self.pos[0], self.pos[1] - 0.25, self.pos[2])
+        let (cx, cz) = Self::column_of(self.pos[0], self.pos[2]);
+        let below = self.pos[1].floor() as i32 - 1;
+        self.world.get_block(cx, below, cz).is_solid()
     }
 
     /// 重力一步：先扣速度再探测落点；脚下支撑消失时立即由静止转为下落。
@@ -506,10 +477,8 @@ impl Game {
         let target_y = self.pos[1] + self.vel_y * dt;
         if self.vel_y <= 0.0 {
             // 下落：按实际扫过的高度区间找足底落点，避免实体块未落在 ny.floor() 而穿地。
-            let x0 = (self.pos[0] - PLAYER_HALF_W).floor() as i32;
-            let x1 = (self.pos[0] + PLAYER_HALF_W).ceil() as i32 - 1;
-            let z0 = (self.pos[2] - PLAYER_HALF_W).floor() as i32;
-            let z1 = (self.pos[2] + PLAYER_HALF_W).ceil() as i32 - 1;
+            // 单列占格：只落在玩家足底中心所在列的实心块顶面。
+            let (cx, cz) = Self::column_of(self.pos[0], self.pos[2]);
             let top_y = self.pos[1].ceil() as i32;
             let bottom_y = target_y.floor() as i32 - 1;
             let mut found = None;
@@ -518,16 +487,7 @@ impl Game {
                 if (y + 1) as f32 > self.pos[1] + 0.001 || (y + 1) as f32 <= target_y {
                     continue;
                 }
-                let mut hit = false;
-                'outer: for z in z0..=z1 {
-                    for x in x0..=x1 {
-                        if self.world.get_block(x, y, z).is_solid() {
-                            hit = true;
-                            break 'outer;
-                        }
-                    }
-                }
-                if hit {
+                if self.world.get_block(cx, y, cz).is_solid() {
                     found = Some(y);
                     break;
                 }
@@ -607,14 +567,9 @@ impl Game {
             self.reject_action(ActionRejectReason::Occupied);
             return false;
         }
-        // AABB 碰撞检测：不允许把自己埋进实心方块
-        let half = PLAYER_HALF_W;
-        let overlap = ((pos[0] + 1) as f32 > self.pos[0] - half)
-            && ((pos[0] as f32) < self.pos[0] + half)
-            && ((pos[2] + 1) as f32 > self.pos[2] - half)
-            && ((pos[2] as f32) < self.pos[2] + half)
-            && ((pos[1] + 1) as f32 > self.pos[1])
-            && ((pos[1] as f32) < self.pos[1] + PLAYER_HEIGHT);
+        // 与物理同一套碰撞：不允许把实心方块放进玩家身体占据的格（单列占格）。
+        let (cx, cz, y0, y1) = self.body_cells();
+        let overlap = pos[0] == cx && pos[2] == cz && pos[1] >= y0 && pos[1] <= y1;
         if block.is_solid() && overlap {
             self.reject_action(ActionRejectReason::PlayerOverlap);
             return false;
@@ -635,20 +590,49 @@ impl Game {
         self.mine_at(pos)
     }
 
-    /// 在屏幕高亮格放置方块：以该格投影第一命中块 `sample.world_pos` 为基准，放到它正上方
-    /// （两种模式一致；无命中时退回 `plane_to_world` 参考格）。是否允许取决于 `place_at` 的
-    /// reach / 占用 / 玩家重叠检查。
-    pub fn place_screen_cell(&mut self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> bool {
+    /// 右键放置方块会落到哪一格：屏幕格投影第一命中块 `sample.world_pos` 沿视线朝相机
+    /// 方向的紧邻格（`camera.toward_camera_step()`）。新块成为该屏幕格新的第一命中，
+    /// 即**直接落在高亮格里**：
+    /// * 水平俯视：命中块正上方一格（+Y），它仍是同一列，俯视下占据的就是鼠标指着的格；
+    /// * 垂直侧视：命中块朝相机一侧的相邻格（如朝南看时是 +Z），它仍投影在同一屏幕格，
+    ///   不再错误地落到世界 +Y 上方。
+    /// 整条射线都没有命中时没有可依附的命中块，返回 None（不放置）。
+    pub fn place_target_from_screen_cell(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> Option<[i32; 3]> {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
-        let plane = self.camera.plane_to_world(u, v);
-        let sample = self.camera.sample(&self.world, u, v);
-        let base = sample.map(|s| s.world_pos).unwrap_or(plane);
-        let above_base = [base[0], base[1] + 1, base[2]];
+        let hit = self.camera.sample(&self.world, u, v)?.world_pos;
+        let step = self.camera.toward_camera_step();
+        Some([hit[0] + step[0], hit[1] + step[1], hit[2] + step[2]])
+    }
+
+    /// 选中框颜色：目标方块在可操作半径 `REACH_RADIUS` 内为绿色（可挖/可互动），
+    /// 超出范围为红色（点击会被 `OutOfReach` 拒绝）。
+    #[inline]
+    pub fn selection_color(&self, target: [i32; 3]) -> [u8; 3] {
+        if self.in_reach(target) {
+            SELECTION_IN_REACH
+        } else {
+            SELECTION_OUT_OF_REACH
+        }
+    }
+
+    /// 在屏幕高亮格放置方块：放到 `place_target_from_screen_cell` 给出的格子（直接占据高亮格）。
+    /// 是否允许取决于 `place_at` 的 reach / 占用（高亮格必须为空）/ 玩家重叠检查。
+    pub fn place_screen_cell(&mut self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> bool {
+        let target = self.place_target_from_screen_cell(sx, sy, half_w, half_h).unwrap_or_else(|| {
+            // 整条射线没有命中：退回相机侧边界参考格（天空顶 / 扫描远端），必在 reach 之外被拒绝。
+            let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
+            self.camera.plane_to_world(u, v)
+        });
         self.inventory.refill_selected_from_backpack();
         let block = self.inventory.selected_block();
-        self.place_at(above_base, block)
+        self.place_at(target, block)
     }
 }
+
+/// 选中框（半径内）：绿色。
+pub const SELECTION_IN_REACH: [u8; 3] = [90, 230, 120];
+/// 选中框（半径外）：红色。
+pub const SELECTION_OUT_OF_REACH: [u8; 3] = [240, 70, 70];
 
 #[cfg(test)]
 mod tests {
@@ -1086,19 +1070,48 @@ mod tests {
     }
 
     #[test]
-    fn placing_solid_block_inside_player_depenetrates_upward() {
+    fn placing_solid_block_inside_player_is_rejected_and_adjacent_column_is_not_body() {
         let mut g = ground_game();
         settle(&mut g);
-        // place_at 拒绝与 AABB 重叠的实心放置；但流式/生成产生重叠时，
-        // 挖掉脚下再恢复支撑可把玩家安全抬回地面，不卡入方块。
+        // 单列占格：玩家身体占 (0,6,0)、(0,7,0)；放实心块进身体格被拒绝
         assert!(!g.place_at([0, 6, 0], BlockId::Stone));
-        g.mine_at([0, 5, 0]);
-        g.mine_at([0, 5, 1]);
-        g.world.set_block(0, 6, 0, BlockId::Stone);
-        g.refresh_ground_after_edit(platform::SIM_DT_NS as f32 / 1_000_000_000.0);
-        assert_eq!(g.pos[1], 7.0);
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::PlayerOverlap));
+        assert!(!g.place_at([0, 7, 0], BlockId::Stone));
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::PlayerOverlap));
+        assert_eq!(g.world.get_block(0, 6, 0), BlockId::Air);
+        // 相邻列 (1,6,0) 不在玩家身体列内，不再被 0.6 宽 AABB 误判重叠
+        assert!(g.place_at([1, 6, 0], BlockId::Dirt)); // 相邻列不在玩家身体列内，旧 AABB 会误判 PlayerOverlap
+        assert!(!g.last_action_rejected);
+    }
+
+    #[test]
+    fn digging_only_the_block_underfoot_starts_falling_without_auto_lift() {
+        let mut g = ground_game();
+        settle(&mut g);
+        assert_eq!(g.pos, [0.5, 6.0, 0.5]);
         assert!(g.on_ground);
-        assert!(!g.collides(g.pos[0], g.pos[1], g.pos[2]));
+        // 只挖脚底中心正下方那一格 [0,5,0]，相邻列 [0,5,1] 保持实心
+        assert_eq!(g.mine_at([0, 5, 0]), BlockId::Stone);
+        assert_eq!(g.world.get_block(0, 5, 1), BlockId::Stone);
+        assert!(!g.on_ground, "must lose ground support after mining the single block underfoot");
+        assert!(g.vel_y < 0.0, "gravity must apply in the same tick as the edit");
+        // 编辑路径只给初速度，不下沉位置；下一 tick 由 apply_gravity 位移
+        assert_eq!(g.pos[1], 6.0);
+        let mut saw_midair = false;
+        for _ in 0..40 {
+            g.apply_input(&[]);
+            g.tick();
+            if !g.on_ground && g.pos[1] < 6.0 {
+                saw_midair = true;
+            }
+            if g.on_ground {
+                break;
+            }
+        }
+        assert!(saw_midair, "player should visibly fall after the edit");
+        assert!(g.on_ground, "should land on the next solid block below");
+        assert!((g.pos[1] - 5.0).abs() < 0.001, "expected to land at y=5, got {}", g.pos[1]);
+        assert_eq!(g.vel_y, 0.0);
     }
 
     #[test]
@@ -1138,11 +1151,14 @@ mod tests {
                 assert_eq!(mined, BlockId::Stone);
                 assert_eq!(g.last_target, Some(target));
                 assert_eq!(g.world.get_block(target[0], target[1], target[2]), BlockId::Air);
-                // 挖掉命中块后，右键放到当前投影第一命中块的正上方：
-                // 水平投影落到下一层 y=4，放在 y=5 还原地面；
-                // 垂直投影沿同一射线落到更远一列的 y=5 地面，放在那一列上方 y=6。
+                // 挖掉命中块后，右键直接放到「高亮格」= 当前投影第一命中块朝相机方向的紧邻格：
+                // 水平俯视 → 命中块正上方一格（同一列），放下后该列顶层又回到 y=8 的石头（还原被挖块）；
+                // 垂直侧视 → 命中块朝相机一侧的相邻格（如朝南看是 +Z），不再错误地放到世界 +Y 上方。
                 let base_after = g.target_from_screen_cell(sx, sy, HW, HH);
-                let expected_place = [base_after[0], base_after[1] + 1, base_after[2]];
+                let expected_place = g.place_target_from_screen_cell(sx, sy, HW, HH).expect("ray still hits");
+                let step = g.camera.toward_camera_step();
+                assert_eq!(expected_place, [base_after[0] + step[0], base_after[1] + step[1], base_after[2] + step[2]]);
+                // 放到高亮格后，该屏幕格的投影第一命中就是新放的块本身
                 g.world.set_block(expected_place[0], expected_place[1], expected_place[2], BlockId::Air);
                 g.inventory.hotbar[g.inventory.selected] = ItemStack::new(BlockId::Stone, 1);
                 let placed = g.place_screen_cell(sx, sy, HW, HH);
@@ -1153,6 +1169,19 @@ mod tests {
                     BlockId::Stone,
                     "{mode:?} {facing:?}: target={target:?} expected_place={expected_place:?}"
                 );
+                assert_eq!(
+                    g.target_from_screen_cell(sx, sy, HW, HH),
+                    expected_place,
+                    "{mode:?} {facing:?}: placed block must occupy the highlighted cell"
+                );
+                if mode == SliceMode::Horizontal {
+                    assert_eq!(expected_place, target, "top-down place restores the mined column top");
+                } else {
+                    // 垂直：放置方向是朝相机的水平一步，绝不是世界 +Y
+                    assert_eq!(expected_place[1], base_after[1], "vertical place keeps world Y of the hit");
+                    assert_eq!(expected_place[0] + expected_place[2], base_after[0] + base_after[2] + step[0] + step[2]);
+                    assert_eq!(expected_place[1], target[1], "vertical place is on the same screen row");
+                }
                 // 目标格世界坐标 -> 屏幕格互逆（水平模式按剖切层投影，垂面按切片层投影）
                 let [u, v] = match mode {
                     SliceMode::Horizontal => [target[0], target[2]],
@@ -1227,6 +1256,65 @@ mod tests {
         let far_vert = [4, 9, 1];
         assert!(g.reach_distance(far_vert) > REACH_RADIUS);
         assert!(!g.in_reach(far_vert));
+    }
+
+    #[test]
+    fn selection_color_is_green_within_reach_and_red_outside() {
+        for mode in [SliceMode::Horizontal, SliceMode::Vertical] {
+            let mut g = ground_game();
+            g.camera.set_mode(mode);
+            g.camera.sync_to_player();
+            // 半径内：脚下地面 [0,5,0]（距离 1.5）、边界 [3,7,0]（距离 2.5）→ 绿色
+            assert!(g.in_reach([0, 5, 0]));
+            assert_eq!(g.selection_color([0, 5, 0]), SELECTION_IN_REACH, "{mode:?}");
+            assert!(g.in_reach([3, 7, 0]));
+            assert_eq!(g.selection_color([3, 7, 0]), SELECTION_IN_REACH, "{mode:?}");
+            assert_eq!(SELECTION_IN_REACH, [90, 230, 120]);
+            // 半径外：[4,7,0]（距离 3.5）→ 红色
+            assert!(!g.in_reach([4, 7, 0]));
+            assert_eq!(g.selection_color([4, 7, 0]), SELECTION_OUT_OF_REACH, "{mode:?}");
+            assert_eq!(SELECTION_OUT_OF_REACH, [240, 70, 70]);
+        }
+    }
+
+    #[test]
+    fn selection_color_follows_the_actual_screen_cell_target() {
+        const HW: i32 = 30;
+        const HH: i32 = 18;
+        let mut g = ground_game();
+        // 在玩家列 (0,0) 旁放一根石柱，并让近处有可放置的命中块
+        g.world.set_block(4, 7, 0, BlockId::Stone);
+        g.camera.sync_to_player();
+        // 水平：屏幕格偏移 dx 对应世界列 x=dx。x=0 地面在半径内（绿），x=4 石柱在半径外（红）
+        let near = g.target_from_screen_cell(HW, HH, HW, HH);
+        let far = g.target_from_screen_cell(HW + 4, HH, HW, HH);
+        assert_eq!(near, [0, 5, 0]);
+        assert_eq!(far, [4, 7, 0]);
+        assert_eq!(g.selection_color(near), SELECTION_IN_REACH);
+        assert_eq!(g.selection_color(far), SELECTION_OUT_OF_REACH);
+        // 把鼠标往右移到 x=4 与 x=3 之间，验证颜色跟着屏幕格的目标走
+        let boundary = g.target_from_screen_cell(HW + 3, HH, HW, HH);
+        assert_eq!(boundary, [3, 5, 0]);
+        assert!(g.in_reach(boundary));
+        assert_eq!(g.selection_color(boundary), SELECTION_IN_REACH);
+        // 垂直（朝南）：屏幕格 (HW+4, HH) 对应 x=4, y=8 → 石柱在半径外 → 红
+        g.camera.set_mode(SliceMode::Vertical);
+        g.camera.facing = Facing::South;
+        g.camera.sync_to_player();
+        // 清空 y=8 整层，避免远处生成地形的树叶/树干进入垂直射线
+        for x in -8..=8 {
+            for z in -8..=8 {
+                g.world.set_block(x, 8, z, BlockId::Air);
+            }
+        }
+        g.world.set_block(4, 8, 0, BlockId::Stone);
+        g.world.set_block(0, 8, 0, BlockId::Stone);
+        let far_v = g.target_from_screen_cell(HW + 4, HH, HW, HH);
+        assert_eq!(far_v, [4, 8, 0]);
+        assert_eq!(g.selection_color(far_v), SELECTION_OUT_OF_REACH);
+        let near_v = g.target_from_screen_cell(HW, HH, HW, HH);
+        assert!(g.in_reach(near_v), "near vertical target {near_v:?}");
+        assert_eq!(g.selection_color(near_v), SELECTION_IN_REACH);
     }
 
     #[test]

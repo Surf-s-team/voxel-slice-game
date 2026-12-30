@@ -1,0 +1,159 @@
+# Voxel Slice
+
+三维体素世界 × 二维正交投影的开放世界生存建造游戏（Rust 实现，面向 Windows / macOS / Linux 桌面，架构上保留移动端与 Web 的抽象边界）。
+
+- **唯一数据源**：整个世界是一个三维体素网格 `world.get_block(x, y, z)`；二维画面只是它的一次正交投影，两个视图模式绝不各存一份地图。
+- **两种观察模式**：`Tab` 切换「水平面（从天空向下俯视）」与「垂面（从屏幕外向世界内看）」；重力恒为 `-Y`，与模式无关。
+- **当前阶段**：M0–M2（切片投影 / 玩家物理与双模式操作 / 确定性无限地形、流式加载、稀疏 diff 存档）+ 背包、缩放、掉落物、操作半径、选中框等交互功能。
+
+> 规划与机制说明见 [docs/00-实现路线.md](docs/00-实现路线.md)；引擎选型与跨平台性能架构见 [docs/01-全平台极致性能架构.md](docs/01-全平台极致性能架构.md)。
+
+---
+
+## 1. 当前已实现功能
+
+| 模块 | 内容 |
+|---|---|
+| 世界数据 | 16×16×16 区块、`VoxelWorld`、确定性整数噪声地形（高度图 / 生物群系 / 洞穴 / 矿脉 / 树木与浆果丛） |
+| 流式加载 | `Streamer` 按玩家水平半径 2 加载/卸载区块；已修改区块保留待存档 |
+| 投影视图 | `core_slice::SliceCamera`：水平面自上而下扫描可见顶层方块；垂面从相机一侧向世界内扫描首个可见方块，按朝向（北/南/东/西）选择投影轴 |
+| 玩家物理 | 碰撞体宽 `0.6`、高 `1.7`，单列占格（只与足底所在列 `(floor(x), floor(z))` 交互，不再被相邻列「吸住」）、60Hz 固定步长、重力 `-Y`、自动跨 1 格台阶、梯子攀爬、移除脚下支撑当 tick 立即下落、落地吸附 |
+| 挖放与交互 | 鼠标左键挖掘 / 右键放置，`F` / `G` 对鼠标指向格操作；操作中心 `pos + [0, 1.5, 0]`，到方块 AABB 最近点距离 ≤ 3.0 格；超距或非法操作被拒绝并记录 `ActionRejectReason` |
+| 选中框 | 鼠标指向的可见方块：在 3 格操作半径内画绿色边框 `[90,230,120]`，超出画红色边框 `[240,70,70]`；由 `Game::selection_color(target)` 与 `in_reach` 同源计算 |
+| 玩家体积显示 | 渲染层把碰撞体按正交投影画在玩家位置：俯视是列中心 `0.6×0.6` 格的小方块，侧视是宽 `0.6`、高 `1.7` 格的竖矩形；未被地形遮挡为亮黄实心，被更近方块挡住只画橙色描边 |
+| 掉落物 | 挖掉的方块变成掉落物（受重力、碰撞、地面静止），玩家 2 格内自动拾取进背包，满则留地；随存档持久化 |
+| 背包 | 快捷栏 9 格 + 背包 27 格，单格堆叠上限 999；`I` / `Esc` 打开面板，左键拾取/放置/交换，右键拆半或放 1 个 |
+| 缩放 | `+` / `-` / 小键盘加减小键盘 / 滚轮缩放，`F10` 重置；`tile_px` 范围 8–48，以鼠标所在格为锚点，窗口标题实时显示倍率 |
+| 存档 | 二进制 `VXSL0003`（魔数 + 种子 + 玩家状态 + 背包 + 掉落物 + 改动区块 diff），兼容读取 `VXSL0001` / `VXSL0002` 旧档 |
+
+---
+
+## 2. 快速开始
+
+### 环境要求
+
+- Rust 工具链（`cargo` / `rustc`；本项目在 `rustc 1.101.0` 下开发，edition 2021）。
+- 依赖均为纯 Rust crates（`wgpu`、`winit`、`softbuffer`、`bytemuck` 等），首次构建需要联网拉取 crates.io。
+- **Windows GNU 工具链**：仓库根目录的 `.cargo/config.toml` 写死了本机 `llvm-mingw` 与 `mingw` 的绝对路径（`D:\Apps\...`）。在别的 Windows 机器上请改成自己的路径，或改用 MSVC 工具链并删除该文件的 `[target.x86_64-pc-windows-gnu]` 段；Linux / macOS 会忽略这个 Windows 专用段，无需改动。
+
+### 构建与运行
+
+```powershell
+# 在仓库根目录
+cargo build -p game        # 产出 target/debug/game.exe
+cargo run -p game          # 启动窗口（默认尝试读取 world.sav，不存在则新建世界）
+```
+
+可选环境变量：
+
+| 变量 | 作用 |
+|---|---|
+| `VOXEL_NO_LOAD=1` | 忽略 `world.sav`，直接以默认种子新建世界 |
+| `VOXEL_CAPTURE_DIR=<目录>` | 自动截图（PPM）输出目录；不设置时写到 `D:/DSHWorkSpace/voxel-slice-game/`（仅调试用，请勿提交） |
+| `VOXEL_M0_DEMO=1` | 第 40 帧自动按一次 `Tab` 并截图，用于冒烟验证（切到垂面后在下一帧截 `m1-vertical-41.ppm`） |
+
+### 测试
+
+```powershell
+cargo test --workspace
+```
+
+纯 CPU 单测覆盖：`core_world`（区块索引/方块属性）、`core_slice`（投影/反投影往返、俯视扫描、朝向）、`core_gen`（生成确定性、存档编解码与旧档兼容、背包）、`render_wgpu`（图集/缩放/帧缓冲/绘制）、`platform`（输入边沿、固定步长）、`ui`（双布局）、`game`（物理、挖放、reach、掉落、背包、存档回归）。
+
+---
+
+## 3. 操作说明
+
+| 按键 | 功能 |
+|---|---|
+| `W` `A` `S` `D` / 方向键 | 移动（水平模式在 XZ 平面；垂面模式沿屏幕水平轴 + 跳跃） |
+| `Space` | 跳跃 / 攀爬梯子时上升 |
+| `Tab` | 切换水平面 / 垂面模式 |
+| `R` | 垂面模式下旋转朝向（北 → 东 → 南 → 西） |
+| 鼠标左键 / `F` | 挖掘鼠标指向的可见方块 |
+| 鼠标右键 / `G` | 在鼠标指向的格放置当前选中的方块（即高亮格本身；目标被占用或与玩家重叠则拒绝） |
+| `Q` / `E` | 切换快捷栏选中格 |
+| `I` / `Esc` | 打开/关闭背包面板（打开时屏蔽挖放） |
+| `+` `=` / `-` `_` / 小键盘 `+` `-` / 滚轮 | 缩放（以鼠标所在格为锚点） |
+| `F10` | 重置缩放 |
+| `F5` / `F9` | 存档 / 读档（`world.sav`） |
+| `[` `]` / `PageUp` `PageDown` | 已移除：投影不再有剖面层/深度偏移，俯视始终从天空向下扫描，垂面始终从相机侧向内扫描 |
+
+> 选中框颜色 = 当前指向方块是否在 3 格操作半径内（绿色 = 可操作，红色 = 超距）。
+
+---
+
+## 4. 仓库结构
+
+```
+voxel-slice-game/
+├── Cargo.toml                     # workspace 与共享依赖
+├── .cargo/config.toml             # 本机 GNU 链接器路径 + 别名（跨平台见上）
+├── docs/
+│   ├── 00-实现路线.md              # 机制、坐标与投影、里程碑、踩坑
+│   └── 01-全平台极致性能架构.md      # 跨平台矩阵、性能硬规则、长期架构
+└── crates/
+    ├── core_world/                # BlockId、Chunk、VoxelWorld（纯逻辑，零依赖）
+    ├── core_slice/                # SliceCamera、投影/反投影、俯视扫描（纯逻辑）
+    ├── core_gen/                  # 地形生成、Streamer、存档编解码、背包纯数据
+    ├── render_wgpu/               # FrameBuffer、图集、TileInstance、缩放换算、wgpu 管线
+    ├── platform/                  # Action 输入动作、InputState、FrameClock（60Hz）
+    ├── ui/                        # 桌面/移动 HUD 布局描述（纯数据）
+    └── game/                      # 组装层：Game 状态机、物理、挖放、HUD、窗口入口
+```
+
+**依赖方向**：`core_world` ← `core_slice` / `core_gen` ← `render_wgpu` / `game`；`platform`、`ui` 不依赖其它 crate。`core_*` 不碰图形或 OS API，可纯 CPU 单测，并计划一起编译到 `wasm32-unknown-unknown`。
+
+### 各 crate 要点
+
+- **core_world**：`BlockId`（Air/Dirt/Grass/Stone/Wood/Plank/Cobble/Sand/Water/矿/基岩/梯子/树苗/树叶/浆果丛）、`Chunk`（16³ 稠密数组，`local_index = y*256 + z*16 + x`，含 `modified` 标记）、`VoxelWorld`（`HashMap<ChunkPos, Chunk>`，未加载区块返回 Air）。
+- **core_slice**：`SliceCamera { mode, facing, player, center, cave_mode }`、`plane_to_world` / `world_to_plane` / `plane_to_screen_cell` / `sample` / `visible_block_in_column` / `ray_depth` / `toward_camera_step`。水平模式从 `TOP_DOWN_SEARCH_TOP = 48` 向下找第一个 `is_visible_from_above` 的方块（不透明或水）；垂面模式沿朝向反方向、在玩家深度两侧各 `VERTICAL_SCAN_DEPTH = 64` 格内扫描首个可见方块。`cave_mode` 仅作「玩家头顶是否被遮挡」的提示，不改变采样与着色。
+- **core_gen**：`GenConfig { seed, sea_level, base_height }`、`generate_chunk`、`surface_height`、`biome_at`；`save.rs` 提供 `encode_save_with_drops` / `decode_save_with_drops` / `save_to_file_with_drops` / `load_from_file_with_drops`；`inventory.rs` 提供 `InventorySave` / `ItemStack` / 堆叠上限。
+- **render_wgpu**：`FrameBuffer`（CPU 像素缓冲 + `softbuffer` 呈现）与 `TileInstance`（32 字节实例，面向后续 wgpu instanced 绘制）；`build_atlas_rgba` 生成 128×64 图集；`clamp_tile_px` / `zoom_step` / `viewport_half_extents` / `screen_pixel_to_cell` / `center_for_zoom_anchor` 等缩放换算；`draw_slice_with_marker` 画地形与玩家碰撞体投影（`player: Option<[f32; 3]>` 为足底中心世界坐标），`draw_outline` 画选中框，`draw_drop_icon_px` 画掉落物。
+- **platform**：`Action` 枚举（移动/跳跃/挖放/切模式/旋转/缩放选格/背包/暂停）、`merge_input`（上升沿检测）、`FrameClock`（60Hz 累加，最多追 5 步）。
+- **ui**：`compute_hud(w, h, touch)` 给出快捷栏、模式指示与触控区的布局矩形。
+- **game**：`Game` 持有世界、相机、物理、背包、掉落物、流式管理器；`tick_dt` 为固定步进主循环；`drop.rs` 掉落物物理与拾取；`hud.rs` 快捷栏/背包像素绘制与命中检测；`inventory.rs` 槽位操作；`main.rs` 是 winit 事件循环、输入映射与 softbuffer 呈现。
+
+---
+
+## 5. 关键机制备忘
+
+- **投影语义**：水平面 = 从天空 `-Y` 方向正交俯视，每个 `(x, z)` 列取最上方可见方块；垂面 = 相机在命名方位那一侧（`Facing::South` 在 `+Z` 看向 `-Z`，`u=+x`；North 在 `-Z` 看向 `+Z`，`u=-x`；East 在 `+X` 看向 `-X`，`u=-z`；West 在 `-X` 看向 `+X`，`u=+z`；两种朝向 `v=-y`），取首个可见方块。不存在「固定高度的剖面」，也没有后方剪影压暗；`[` `]` 不再切换剖面层。
+- **挖放坐标**：鼠标屏幕格 → 平面格 → 世界坐标统一走 `SliceCamera`；左键挖 `sample(world,u,v).world_pos`，右键放 `place_target_from_screen_cell` = 同一命中块再沿 `toward_camera_step`（水平 `+Y`、垂直朝相机一侧一步）退一格，因此新方块在屏幕上正好落在鼠标高亮格，再左键点它又挖回同一格。目标被占用（已有实心块）或与玩家重叠则拒绝。
+- **操作半径**：`reach_origin = pos + [0, 1.5, 0]`，到目标方块 AABB 最近点的 3D 距离 ≤ `REACH_RADIUS = 3.0`；`in_reach(target)` 同时驱动挖放判定与选中框颜色。
+- **物理**：`tick_dt` 中先处理水平移动/攀爬/跳跃，再做竖直重力积分；`collides` / `has_foot_support` / `apply_gravity` / `place_at` 统一使用单列占格：列 `(floor(x), floor(z))`，高度 `floor(y)..=floor(y + 1.7 - 0.25)`。`refresh_ground_after_edit` 在挖放后只重算脚下支撑，不再把玩家自动顶到相邻块上，因此只挖脚下一格就会当 tick 失地并下落；`place_at` 会拒绝与玩家占格重叠的放置。
+- **存档**：`VXSL0003`；旧档缺少背包/掉落物段时用默认值补齐。
+
+---
+
+## 6. 协作指南
+
+### 分支与工作流
+
+- `main` 保持可构建、测试全绿；功能开发在独立分支或 `git worktree`（`.worktrees/<name>`）中进行，完成后由维护者合并。
+- 提交信息用 `feat(scope): …` / `fix(scope): …` / `docs: …` / `merge: …` 前缀，一个提交只做一件事。
+- 合并前必须跑 `cargo test --workspace`，并在 `docs/00-实现路线.md` 的批次表格追加一行（需求 / 实现要点 / 验证）。
+
+### 修改约定
+
+- 改投影/坐标语义时，同步更新 `core_slice` 与 `game` 中相关测试（很多回归测试断言了具体坐标）。
+- 改存档格式必须新增魔数版本并保留旧版本读取分支，同时补旧档兼容测试。
+- 改 `core_gen` 生成逻辑会影响确定性，务必保证同一 `GenConfig` 在不同平台产出相同区块。
+- 新增方块：`BlockId` 枚举 + `from_raw` + 属性（`is_solid` / `is_opaque` / `atlas_tile`）+ 图集绘制。
+
+### 不要提交
+
+`target/`、`.worktrees/`、`*.ppm`、`*.png`、`*.exe`、`*.pdb`、`*.log`、`.env*`、`*.key`、`*.pem`、`world.sav`（已在 `.gitignore`）。
+
+### 远程仓库
+
+- 私有备份：`origin` = `https://github.com/Surf-personal/voxel-slice-game`
+- 团队协作：`https://github.com/Surf-s-team/voxel-slice-game`（只在功能分支上推送，不直接推 `main`）
+
+---
+
+## 7. 已知限制与后续方向
+
+- 渲染当前用 CPU `FrameBuffer` + `softbuffer` 呈现，`render_wgpu` 里的 `wgpu` 实例化管线（`TileInstance`）已定义但尚未接入主循环；后续按 `docs/01-全平台极致性能架构.md` 接入。
+- 移动端 / Web 只保留了 `platform::Action` 与 `ui::compute_hud` 抽象，尚未做触控映射与 wasm 构建。
+- M3 及以后的生存/工厂规划已按用户要求取消，后续功能由用户逐项指定。

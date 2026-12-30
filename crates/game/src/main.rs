@@ -46,6 +46,7 @@ fn main() {
     let mut mouse_px: Option<(u32, u32)> = None;
     let capture_dir = std::env::var_os("VOXEL_CAPTURE_DIR").map(std::path::PathBuf::from);
     let mut pending_snapshot: Option<u32> = None;
+    let mut demo_done = false;
 
     event_loop.run(move |event, elwt| {
         elwt.set_control_flow(ControlFlow::Poll);
@@ -252,7 +253,7 @@ fn main() {
                         half_w,
                         half_h,
                         &atlas,
-                        Some(g.camera.player),
+                        Some(g.pos),
                         Some((tile_px, half_w, half_h)),
                     );
                     // 掉落物以缩小像素图标叠加在两种切片视图中
@@ -290,7 +291,9 @@ fn main() {
                     }
                     if mouse_pos.is_some() {
                         let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
-                        buffer.draw_outline(sx, sy, [255, 255, 255]);
+                        // 选中框：目标高亮格在可操作半径内为绿色，超出范围为红色
+                        let target = g.target_from_screen_cell(sx, sy, half_w, half_h);
+                        buffer.draw_outline(sx, sy, g.selection_color(target));
                     }
                     game::hud::draw_inventory(
                         &mut buffer.rgb,
@@ -314,12 +317,14 @@ fn main() {
                         let _ = sb.present();
                     }
                     frame += 1;
-                    if demo && frame == 40 {
+                    if demo && frame == 40 && !demo_done {
+                        demo_done = true;
                         g.apply_input(&[platform::Action::ToggleSliceMode]);
                         g.tick();
+                        // 下一帧重绘后再截图：本帧的缓冲仍是切换前的水平俯视画面。
                         pending_snapshot = Some(frame + 1);
                     }
-                    let want_normal = frame == 3 || frame == 8 || pending_snapshot.is_some();
+                    let want_normal = frame == 3 || frame == 8 || pending_snapshot == Some(frame);
                     if want_normal {
                         let tag = if g.camera.in_cave() {
                             "cave"
@@ -336,8 +341,8 @@ fn main() {
                             ))
                         };
                         let _ = std::fs::write(path, buffer.to_ppm());
+                        pending_snapshot = None;
                     }
-                    pending_snapshot = None;
                 }
                 _ => {}
             },

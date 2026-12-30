@@ -16,6 +16,12 @@ pub const ATLAS_COLS: u32 = 8;
 pub const ATLAS_ROWS: u32 = 8;
 pub const ATLAS_SIZE: u32 = TILE_PX * ATLAS_COLS; // 128x64
 pub const MAX_INSTANCES: u32 = 200_000;
+/// 玩家碰撞体积高度（格），与 `game::PLAYER_HEIGHT` 一致。
+pub const PLAYER_HEIGHT: f32 = 1.7;
+/// 玩家碰撞体宽度（格），与 `game::PLAYER_HALF_W * 2` 一致。
+pub const PLAYER_WIDTH: f32 = 0.6;
+/// 碰撞高度判定的容差（格），与 `game` 侧 `y + PLAYER_HEIGHT - 0.25` 的取整规则一致。
+pub const PLAYER_HEIGHT_EPS: f32 = 0.25;
 
 /// 32 字节 GPU 实例，#[repr(C)] 对齐安全。
 #[repr(C)]
@@ -318,16 +324,19 @@ impl FrameBuffer {
         self.draw_slice_with_marker(world, camera, half_w, half_h, atlas, None, None);
     }
 
-    /// 在投影画面之上叠加玩家标记，方便无头验收与调试。
+    /// 在投影画面之上叠加玩家碰撞体积（`player: Option<[f32; 3]>` = 足底中心浮点世界坐标），
+    /// 方便无头验收与调试。
     /// `zoom` 传 Some((tile_px, half_w, half_h)) 时按运行时缩放绘制；None 保持旧 16px 行为。
     /// `half_w/half_h` 为相机中心格半径（与 `camera.screen_cell_to_plane` 一致），
     /// `zoom.1/zoom.2` 为当前视口与缩放对应的可见格半径。
     ///
-    /// 玩家标记画在玩家位置经 `world_to_plane` 投影得到的屏幕格：
-    /// * 未被遮挡（从天空俯视时玩家列上方没有更近的可见块；侧视时第一命中块不在玩家之前）
-    ///   → 亮黄色实心方块；
-    /// * 被更近的方块挡住 → 橙色描边（仅描边，中间保留地形像素）。
-    /// 标记格落在视口外（含负坐标）时直接跳过，不 panic。
+    /// 绘制的体积与物理碰撞一致：玩家占足底所在列 `(floor(px), floor(pz))`，
+    /// 高度 `[py, py + PLAYER_HEIGHT]`（1.7 格），宽 `PLAYER_WIDTH`（0.6 格）。
+    /// 屏幕上画的是该碰撞体的正交投影：
+    /// * 水平俯视 → 列中心 0.6×0.6 格的实心小方块；
+    /// * 垂直侧视 → 宽 0.6 格、高 1.7 格的竖矩形（脚底到头顶）。
+    /// 未被遮挡 → 亮黄色实心；被更近的方块挡住 → 橙色描边（仅描边，中间保留地形像素）。
+    /// 视口外的部分自动裁剪，不 panic。
     pub fn draw_slice_with_marker(
         &mut self,
         world: &core_world::VoxelWorld,
@@ -335,7 +344,7 @@ impl FrameBuffer {
         half_w: i32,
         half_h: i32,
         atlas: &[u8],
-        marker: Option<[i32; 3]>,
+        player: Option<[f32; 3]>,
         zoom: Option<(u32, i32, i32)>,
     ) {
         let (tile_px, view_half_w, view_half_h) = zoom.unwrap_or((TILE_PX, half_w, half_h));
@@ -377,56 +386,85 @@ impl FrameBuffer {
                 }
             }
         }
-        // 玩家标记：两种模式都按 world_to_plane 投影到玩家所在屏幕格；
-        // 若该格的投影命中块比玩家更靠近相机，则玩家被遮挡，只画橙色描边。
-        if let Some(p) = marker {
-            let plane = camera.world_to_plane(p[0], p[1], p[2]);
-            let [mu, mv] = match plane {
-                Some(uv) => uv,
-                None => match camera.mode {
-                    core_slice::SliceMode::Horizontal => [p[0], p[2]],
-                    core_slice::SliceMode::Vertical => [p[0], -p[1]],
-                },
+        // 玩家碰撞体积：与 game::Game 的占格碰撞同源——占足底所在列 (floor(px), floor(pz))，
+        // 高度 [py, py + PLAYER_HEIGHT]。在屏幕上绘制的是这个碰撞体的正交投影（不是整格标记）：
+        // * 水平俯视：该列中心、边长 PLAYER_WIDTH=0.6 的方块（0.6×0.6 格）；
+        // * 垂直侧视：宽 0.6 格、高 1.7 格的竖矩形（脚底到头顶）。
+        // 未被地形遮挡 → 亮黄色实心；被更近的方块挡住 → 只画橙色描边。
+        if let Some(p) = player {
+            let half = PLAYER_WIDTH * 0.5;
+            let tile = tile_px as f32;
+            // 平面坐标 u → 屏幕像素 x：u 所在格 k 的屏幕格为 k - center + view_half。
+            let u_to_px = |u: f32| -> f32 { (u - camera.center[0] as f32 + view_half_w as f32) * tile };
+            let v_to_px = |v: f32| -> f32 { (v - camera.center[1] as f32 + view_half_h as f32) * tile };
+            let cx = p[0].floor() as i32;
+            let cz = p[2].floor() as i32;
+            let py = p[1];
+            // 玩家在平面上的占格中心：水平取所在列中心 (cx+0.5, cz+0.5)；垂直水平轴同理。
+            let (u_mid, v_mid, v_top, v_bot) = match camera.mode {
+                core_slice::SliceMode::Horizontal => (cx as f32 + 0.5, cz as f32 + 0.5, 0.0, 0.0),
+                core_slice::SliceMode::Vertical => {
+                    let axis = match camera.facing {
+                        core_slice::Facing::South | core_slice::Facing::North => cx as f32 + 0.5,
+                        core_slice::Facing::East | core_slice::Facing::West => cz as f32 + 0.5,
+                    };
+                    (axis, 0.0, -(py + PLAYER_HEIGHT), -py)
+                }
             };
-            let mx = mu - camera.center[0] + view_half_w;
-            let my = mv - camera.center[1] + view_half_h;
-            // 视口外的标记格（包括负坐标）直接跳过，避免无符号下溢。
-            if mx < 0 || my < 0 || mx >= view_half_w * 2 || my >= view_half_h * 2 {
-                return;
-            }
+            let (x0, x1, y0, y1) = match camera.mode {
+                core_slice::SliceMode::Horizontal => (
+                    u_to_px(u_mid - half),
+                    u_to_px(u_mid + half),
+                    v_to_px(v_mid - half),
+                    v_to_px(v_mid + half),
+                ),
+                core_slice::SliceMode::Vertical => (
+                    u_to_px(u_mid - half),
+                    u_to_px(u_mid + half),
+                    v_to_px(v_top),
+                    v_to_px(v_bot),
+                ),
+            };
+            let foot_y = py.floor() as i32;
+            let head_y = (py + PLAYER_HEIGHT - PLAYER_HEIGHT_EPS).floor() as i32;
             let occluded = match camera.mode {
                 core_slice::SliceMode::Horizontal => {
-                    // 俯视：玩家列上存在比玩家更靠近天空相机的可见块（即位于玩家之上）。
-                    match camera.visible_block_in_column(world, p[0], p[2]) {
-                        Some((hit_y, _)) => hit_y > p[1],
+                    // 玩家列上方（更靠近天空相机）存在可见块。
+                    match camera.visible_block_in_column(world, cx, cz) {
+                        Some((hit_y, _)) => hit_y > foot_y,
                         None => false,
                     }
                 }
                 core_slice::SliceMode::Vertical => {
-                    // 侧视：玩家所在屏幕格的第一命中块位于玩家深度之前（更靠近相机）。
-                    match camera.sample(world, mu, mv) {
-                        Some(s) => s.depth < camera.ray_depth(p),
-                        None => false,
-                    }
+                    // 脚格或头格的射线第一命中在玩家这一格深度之前（更靠近相机）。
+                    (foot_y..=head_y).any(|wy| {
+                        camera
+                            .world_to_plane(cx, wy, cz)
+                            .and_then(|[mu, mv]| camera.sample(world, mu, mv))
+                            .is_some_and(|s| s.depth < camera.ray_depth([cx, wy, cz]))
+                    })
                 }
             };
             let color = if occluded { [255, 120, 60] } else { [255, 220, 80] };
-            let tile = tile_px as i32;
-            let x0 = mx * tile;
-            let y0 = my * tile;
-            let inset = (tile_px / 8).max(1) as i32;
+            let (ix0, iy0) = (x0.round() as i32, y0.round() as i32);
+            let (ix1, iy1) = (x1.round() as i32, y1.round() as i32);
             let edge_w = (tile_px / 4).max(1) as i32;
-            for dy in inset..tile - inset {
-                for dx in inset..tile - inset {
-                    let oy = y0 + dy;
-                    let ox = x0 + dx;
-                    if oy < 0 || ox < 0 || oy >= self.height as i32 || ox >= self.width as i32 {
+            for oy in iy0..iy1 {
+                if oy < 0 || oy >= self.height as i32 {
+                    continue;
+                }
+                for ox in ix0..ix1 {
+                    if ox < 0 || ox >= self.width as i32 {
                         continue;
                     }
-                    let edge = dy < inset + edge_w || dy >= tile - inset - edge_w
-                        || dx < inset + edge_w || dx >= tile - inset - edge_w;
-                    if occluded && !edge {
-                        continue;
+                    if occluded {
+                        let edge = ox - ix0 < edge_w
+                            || ix1 - ox <= edge_w
+                            || oy - iy0 < edge_w
+                            || iy1 - oy <= edge_w;
+                        if !edge {
+                            continue;
+                        }
                     }
                     let o = (oy as usize * self.width as usize + ox as usize) * 3;
                     self.rgb[o..o + 3].copy_from_slice(&color);
@@ -757,15 +795,16 @@ mod tests {
         // 水平：玩家脚下地面之上 → 未被遮挡，黄色实心标记
         let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
         let mut fb = FrameBuffer::new(256, 192);
-        fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(cam.player), None);
+        fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
         let c = cam.plane_to_screen_cell(0, 0, 8, 6);
         assert_eq!(fb_px(&fb, c[0] as usize * 16 + 8, c[1] as usize * 16 + 8), [255, 220, 80]);
         // 玩家钻到石头下面（y=1 < 命中 y=3）→ 被遮挡，只画橙色描边，中间保留地形像素
         cam.player = [0, 1, 0];
         cam.sync_to_player();
-        fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(cam.player), None);
+        fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 1.0, 0.5]), None);
         assert_eq!(fb_px(&fb, c[0] as usize * 16 + 8, c[1] as usize * 16 + 8), atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8));
-        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 2, c[1] as usize * 16 + 2), [255, 120, 60]);
+        // 0.6 格宽的碰撞体投影：格中心 ±4.8px，即 131..141；描边宽 4px
+        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 4, c[1] as usize * 16 + 4), [255, 120, 60]);
 
         // 垂直：玩家 (0,6,0)，朝南；z=3 的墙挡在相机与玩家之间 → 橙色描边
         let mut vworld = VoxelWorld::new();
@@ -778,17 +817,18 @@ mod tests {
         let vcam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
         let cell = vcam.plane_to_screen_cell(0, -6, 8, 6);
         assert_eq!(cell, [8, 8]);
-        fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some(vcam.player), None);
+        fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
         assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 + 8), atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 8, 8));
-        assert_eq!(fb_px(&fb, 8 * 16 + 2, 8 * 16 + 2), [255, 120, 60], "hidden player gets orange outline");
+        // 侧视碰撞体：宽 0.6 格（131..141px）、高 1.7 格（y 101..128px），描边 4px
+        assert_eq!(fb_px(&fb, 8 * 16 + 4, 8 * 16 - 24), [255, 120, 60], "hidden player gets orange outline");
         // 移走近墙：玩家所在格的第一命中变为身后的石块（在玩家深度之后）→ 玩家可见，黄色实心
         for x in -3..=3 {
             for y in 4..=9 {
                 vworld.set_block(x, y, 3, BlockId::Air);
             }
         }
-        fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some(vcam.player), None);
-        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 + 8), [255, 220, 80]);
+        fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
+        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 - 20), [255, 220, 80]);
     }
 
     #[test]
@@ -804,7 +844,7 @@ mod tests {
             fb.draw_slice(&world, &cam, 8, 6, &atlas);
             let baseline = fb.rgb.clone();
             // 缩放后可见半径小于相机中心半径：标记格为负屏幕坐标 → 跳过
-            fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(cam.player), Some((16, 100, 100)));
+            fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), Some((16, 100, 100)));
             assert_eq!(fb.rgb, baseline, "{mode:?}");
             // 标记格的屏幕坐标落在视口外（负坐标或超出右下边界）→ 跳过
             let markers: &[[i32; 3]] = match mode {
@@ -821,12 +861,20 @@ mod tests {
                 ],
             };
             for &marker in markers {
-                fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(marker), Some((16, 8, 6)));
+                fb.draw_slice_with_marker(
+                    &world,
+                    &cam,
+                    8,
+                    6,
+                    &atlas,
+                    Some([marker[0] as f32, marker[1] as f32, marker[2] as f32]),
+                    Some((16, 8, 6)),
+                );
                 assert_eq!(fb.rgb, baseline, "{mode:?} marker {marker:?}");
             }
             // 大缩放档（32px）下在视口内的标记正常绘制
             let mut big = FrameBuffer::with_tile_px(512, 384, 32);
-            big.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some(cam.player), Some((32, 8, 6)));
+            big.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), Some((32, 8, 6)));
             assert!(big.rgb.iter().any(|&b| b != 0), "{mode:?}");
         }
     }
