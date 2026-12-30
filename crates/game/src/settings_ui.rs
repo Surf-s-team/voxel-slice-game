@@ -1,0 +1,415 @@
+//! 设置菜单：在 CPU 帧缓冲上绘制可调参数与按键绑定，并把结果持久化到 settings.toml。
+//! 无外部字体/UI 依赖：内置 5×7 ASCII 点阵字，绘制与交互共用同一套行布局。
+
+use crate::settings::{BindingId, FogCurve, GuiScale, Settings};
+
+/// 5×7 点阵字（每行 5 bit，bit4 为最左列）。
+const FONT: &[(u8, [u8; 7])] = &[
+    (b' ', [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    (b'A', [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]),
+    (b'B', [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E]),
+    (b'C', [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E]),
+    (b'D', [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E]),
+    (b'E', [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F]),
+    (b'F', [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10]),
+    (b'G', [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F]),
+    (b'H', [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]),
+    (b'I', [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E]),
+    (b'J', [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C]),
+    (b'K', [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11]),
+    (b'L', [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F]),
+    (b'M', [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11]),
+    (b'N', [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11]),
+    (b'O', [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]),
+    (b'P', [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10]),
+    (b'Q', [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D]),
+    (b'R', [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11]),
+    (b'S', [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E]),
+    (b'T', [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]),
+    (b'U', [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]),
+    (b'V', [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04]),
+    (b'W', [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11]),
+    (b'X', [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11]),
+    (b'Y', [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04]),
+    (b'Z', [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F]),
+    (b'0', [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E]),
+    (b'1', [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E]),
+    (b'2', [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F]),
+    (b'3', [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E]),
+    (b'4', [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02]),
+    (b'5', [0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x1E]),
+    (b'6', [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E]),
+    (b'7', [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08]),
+    (b'8', [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E]),
+    (b'9', [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E]),
+    (b'.', [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C]),
+    (b':', [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00]),
+    (b'/', [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10]),
+    (b'-', [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00]),
+    (b'+', [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00]),
+    (b'=', [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00]),
+    (b'<', [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02]),
+    (b'>', [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08]),
+    (b'[', [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E]),
+    (b']', [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E]),
+    (b'!', [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04]),
+    (b'_', [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F]),
+];
+
+/// 设置菜单状态。
+#[derive(Clone, Debug)]
+pub struct SettingsUi {
+    /// 当前选中的行（见 `row_label`）
+    pub selected: usize,
+    /// 正在等待捕获新按键（绑定行按 Enter 进入）
+    pub capturing: bool,
+    /// 最近一次操作提示（冲突拒绝、保存成功等）
+    pub message: String,
+}
+
+impl Default for SettingsUi {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            capturing: false,
+            message: String::new(),
+        }
+    }
+}
+
+/// 总行数：7 个参数行 + 22 个绑定行。
+pub const ROW_COUNT: usize = 7 + BindingId::ALL.len();
+const PARAM_ROWS: usize = 7;
+const VISIBLE_ROWS: usize = 14;
+
+fn glyph(ch: u8) -> Option<[u8; 7]> {
+    FONT.iter().find(|(c, _)| *c == ch).map(|(_, g)| *g)
+}
+
+fn draw_char(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, ch: u8, scale: u32, color: [u8; 3]) {
+    let Some(rows) = glyph(ch.to_ascii_uppercase()) else { return };
+    for gy in 0..7u32 {
+        for gx in 0..5 {
+            if rows[gy as usize] & (1 << (4 - gx)) == 0 {
+                continue;
+            }
+            for sy in 0..scale {
+                for sx in 0..scale {
+                    let px = x + gx * scale + sx;
+                    let py = y + gy * scale + sy;
+                    if px < w && py < h {
+                        let o = (py as usize * w as usize + px as usize) * 3;
+                        buf[o..o + 3].copy_from_slice(&color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_text(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, text: &str, scale: u32, color: [u8; 3]) {
+    let step = 6 * scale;
+    for (i, ch) in text.bytes().enumerate() {
+        draw_char(buf, w, h, x + i as u32 * step, y, ch, scale, color);
+    }
+}
+
+fn fill_rect(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32, color: [u8; 3], alpha: f32) {
+    for py in y..y.saturating_add(rh).min(h) {
+        for px in x..x.saturating_add(rw).min(w) {
+            let o = (py as usize * w as usize + px as usize) * 3;
+            for c in 0..3 {
+                buf[o + c] = (buf[o + c] as f32 * (1.0 - alpha) + color[c] as f32 * alpha) as u8;
+            }
+        }
+    }
+}
+
+fn border_rect(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32, color: [u8; 3]) {
+    fill_rect(buf, w, h, x, y, rw, 1, color, 1.0);
+    fill_rect(buf, w, h, x, y + rh - 1, rw, 1, color, 1.0);
+    fill_rect(buf, w, h, x, y, 1, rh, color, 1.0);
+    fill_rect(buf, w, h, x + rw - 1, y, 1, rh, color, 1.0);
+}
+
+const FOG_CURVES: [FogCurve; 3] = [FogCurve::Linear, FogCurve::Log, FogCurve::Quad];
+const GUI_SCALES: [GuiScale; 5] = [
+    GuiScale::S075,
+    GuiScale::S100,
+    GuiScale::S125,
+    GuiScale::S150,
+    GuiScale::S200,
+];
+
+impl SettingsUi {
+    /// 返回当前选中行的展示文本（标签 + 值）。
+    pub fn row_text(&self, settings: &Settings, eff_radius: i32, row: usize) -> String {
+        if row < PARAM_ROWS {
+            let (label, value) = match row {
+                0 => ("FOG CURVE", settings.fog_curve.name().to_string()),
+                1 => ("FOG D MAX", format!("{}", settings.fog_d_max.round() as i32)),
+                2 => (
+                    "FOG NEAR",
+                    format!(
+                        "{},{},{}",
+                        settings.fog_near[0], settings.fog_near[1], settings.fog_near[2]
+                    ),
+                ),
+                3 => (
+                    "FOG FAR",
+                    format!(
+                        "{},{},{}",
+                        settings.fog_far[0], settings.fog_far[1], settings.fog_far[2]
+                    ),
+                ),
+                4 => ("FOG BLUR", format!("{}", settings.fog_sigma_max)),
+                5 => ("LOAD RADIUS", format!("{} (EFF {})", settings.load_radius, eff_radius)),
+                6 => ("GUI SCALE", format!("{:.2}X", settings.gui_scale.factor())),
+                _ => unreachable!(),
+            };
+            format!("{:14}: {}", label, value)
+        } else {
+            let id = BindingId::ALL[row - PARAM_ROWS];
+            format!("{:14}: {}", id.toml_key().to_uppercase(), settings.key_of(id))
+        }
+    }
+
+    /// 左右键改值；返回是否改了需要保存的设置。
+    pub fn adjust(&mut self, settings: &mut Settings, dir: i32) -> bool {
+        if self.capturing || dir == 0 {
+            return false;
+        }
+        let dir = dir.signum();
+        let changed = if self.selected < PARAM_ROWS {
+            match self.selected {
+                0 => {
+                    let i = FOG_CURVES
+                        .iter()
+                        .position(|&c| c == settings.fog_curve)
+                        .unwrap_or(0);
+                    let next = (i as i32 + dir).rem_euclid(FOG_CURVES.len() as i32) as usize;
+                    settings.fog_curve = FOG_CURVES[next];
+                    true
+                }
+                1 => {
+                    settings.fog_d_max = (settings.fog_d_max + dir as f32 * 2.0).clamp(4.0, 64.0);
+                    true
+                }
+                2 | 3 => {
+                    // 整体调亮/调暗雾色（三通道同步 ±8，钳制 0..255）
+                    let c = if self.selected == 2 {
+                        &mut settings.fog_near
+                    } else {
+                        &mut settings.fog_far
+                    };
+                    for v in c.iter_mut() {
+                        *v = (*v as i32 + dir * 8).clamp(0, 255) as u8;
+                    }
+                    true
+                }
+                4 => {
+                    settings.fog_sigma_max =
+                        ((settings.fog_sigma_max + dir as f32 * 0.5) * 2.0).round() / 2.0;
+                    settings.fog_sigma_max = settings.fog_sigma_max.clamp(0.0, 8.0);
+                    true
+                }
+                5 => {
+                    settings.load_radius = (settings.load_radius + dir).clamp(1, 8);
+                    true
+                }
+                6 => {
+                    let i = GUI_SCALES
+                        .iter()
+                        .position(|&s| s == settings.gui_scale)
+                        .unwrap_or(1);
+                    let next = (i as i32 + dir).rem_euclid(GUI_SCALES.len() as i32) as usize;
+                    settings.gui_scale = GUI_SCALES[next];
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            // 绑定行：Enter 进入按键捕获；左右键不改值（滚轮方向由左右键单独切换）
+            false
+        };
+        if changed {
+            self.message = "SAVED".to_string();
+        }
+        changed
+    }
+
+    /// 上下键移动选中行。
+    pub fn move_selection(&mut self, dir: i32) {
+        if self.capturing {
+            return;
+        }
+        self.selected = (self.selected as i32 + dir.signum())
+            .rem_euclid(ROW_COUNT as i32) as usize;
+    }
+
+    /// 键盘事件处理：返回 `(consumed, settings_changed)`；`key` 为规范键名（如 `KeyW`/`F5`），
+    /// `Escape` 由调用方先行处理，不传到这里。
+    /// `key` 为规范键名；滚轮方向切换使用 "ScrollUp" / "ScrollDown"。
+    pub fn handle_key(&mut self, settings: &mut Settings, key: &str) -> (bool, bool) {
+        if self.capturing {
+            self.capturing = false;
+            let id = BindingId::ALL[self.selected - PARAM_ROWS];
+            let ok = if id == BindingId::ScrollZoom {
+                settings.bindings.scroll_zoom = key.to_string();
+                true
+            } else {
+                settings.bind(id, key)
+            };
+            if ok {
+                self.message = "KEY BOUND".to_string();
+                return (true, true);
+            }
+            self.message = "CONFLICT! ESC FIXED".to_string();
+            return (true, false);
+        }
+        match key {
+            "ArrowUp" => {
+                self.move_selection(-1);
+                (true, false)
+            }
+            "ArrowDown" => {
+                self.move_selection(1);
+                (true, false)
+            }
+            "ArrowLeft" => (true, self.adjust(settings, -1) || {
+                if self.selected >= PARAM_ROWS
+                    && BindingId::ALL[self.selected - PARAM_ROWS] == BindingId::ScrollZoom
+                {
+                    settings.bindings.scroll_zoom = "ScrollDown".to_string();
+                    true
+                } else { false }
+            }),
+            "ArrowRight" => (true, self.adjust(settings, 1) || {
+                if self.selected >= PARAM_ROWS
+                    && BindingId::ALL[self.selected - PARAM_ROWS] == BindingId::ScrollZoom
+                {
+                    settings.bindings.scroll_zoom = "ScrollUp".to_string();
+                    true
+                } else { false }
+            }),
+            "Enter" | "NumpadEnter" if self.selected >= PARAM_ROWS => {
+                self.capturing = true;
+                self.message = "PRESS KEY".to_string();
+                (true, false)
+            }
+            _ => (true, false),
+        }
+    }
+
+    /// 在 CPU 帧缓冲上绘制设置菜单（覆盖在世界之上）。
+    pub fn draw(
+        &self,
+        buf: &mut [u8],
+        width: u32,
+        height: u32,
+        settings: &Settings,
+        eff_radius: i32,
+    ) {
+        let px = match settings.gui_scale {
+            GuiScale::S075 => 2,
+            GuiScale::S100 | GuiScale::S125 => 2,
+            GuiScale::S150 | GuiScale::S200 => 3,
+        };
+        let line_h = 7 * px + 6;
+        let panel_w = (58 * 6 * px + 24).min(width.saturating_sub(16));
+        let panel_h = (line_h * (VISIBLE_ROWS + 3) as u32 + 16).min(height.saturating_sub(16));
+        let x0 = width.saturating_sub(panel_w) / 2;
+        let y0 = height.saturating_sub(panel_h) / 2;
+        fill_rect(buf, width, height, x0, y0, panel_w, panel_h, [18, 20, 26], 0.92);
+        border_rect(buf, width, height, x0, y0, panel_w, panel_h, [215, 190, 130]);
+
+        let tx = x0 + 12;
+        draw_text(
+            buf,
+            width,
+            height,
+            tx,
+            y0 + 8,
+            "SETTINGS  ARROWS:SELECT/CHANGE  ENTER:BIND  ESC:CLOSE",
+            px,
+            [255, 225, 150],
+        );
+        let scroll = self.selected.saturating_sub(VISIBLE_ROWS - 2).min(ROW_COUNT - VISIBLE_ROWS);
+        for i in 0..VISIBLE_ROWS {
+            let row = scroll + i;
+            if row >= ROW_COUNT {
+                break;
+            }
+            let ry = y0 + 8 + line_h + i as u32 * line_h;
+            let sel = row == self.selected;
+            if sel {
+                fill_rect(buf, width, height, tx - 4, ry - 2, panel_w - 16, line_h - 2, [60, 90, 70], 0.75);
+            }
+            let text = self.row_text(settings, eff_radius, row);
+            let color = if sel { [255, 240, 160] } else { [220, 222, 218] };
+            draw_text(buf, width, height, tx, ry, &text, px, color);
+        }
+        let foot = y0 + panel_h - 7 * px - 6;
+        if !self.message.is_empty() {
+            draw_text(buf, width, height, tx, foot, &self.message, px, [255, 150, 120]);
+        } else if self.capturing {
+            draw_text(buf, width, height, tx, foot, "PRESS A NEW KEY", px, [255, 150, 120]);
+        } else {
+            draw_text(buf, width, height, tx, foot, "ESC:CLOSE", px, [160, 165, 160]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_count_and_labels_cover_all_settings() {
+        assert_eq!(ROW_COUNT, 29);
+        let s = Settings::default();
+        let ui = SettingsUi::default();
+        assert_eq!(ui.row_text(&s, 2, 0), "FOG CURVE     : Linear");
+        assert_eq!(ui.row_text(&s, 2, 5), "LOAD RADIUS   : 2 (EFF 2)");
+        assert!(ui.row_text(&s, 2, 7).starts_with("MOVE_UP"));
+    }
+
+    #[test]
+    fn adjust_changes_fog_and_load_and_gui() {
+        let mut s = Settings::default();
+        let mut ui = SettingsUi::default();
+        assert_eq!(s.fog_curve, FogCurve::Linear);
+        assert!(ui.adjust(&mut s, 1));
+        assert_eq!(s.fog_curve, FogCurve::Log);
+        ui.selected = 5;
+        assert!(ui.adjust(&mut s, 2));
+        assert_eq!(s.load_radius, 3); // adjust 按方向符号步进 1
+        ui.selected = 6;
+        assert!(ui.adjust(&mut s, -1));
+        assert_eq!(s.gui_scale, GuiScale::S075);
+    }
+
+    #[test]
+    fn capture_binds_key_and_rejects_conflict() {
+        let mut s = Settings::default();
+        let mut ui = SettingsUi { selected: PARAM_ROWS, ..Default::default() };
+        assert_eq!(ui.handle_key(&mut s, "Enter"), (true, false));
+        assert!(ui.capturing);
+        assert_eq!(ui.handle_key(&mut s, "KeyZ"), (true, true));
+        assert_eq!(s.key_of(BindingId::MoveUp), "KeyZ");
+        assert!(!ui.capturing);
+        // 绑定到已被占用的 Escape 被拒绝，原键保留
+        assert_eq!(ui.handle_key(&mut s, "Enter"), (true, false));
+        assert_eq!(ui.handle_key(&mut s, "Escape"), (true, false));
+        assert_eq!(s.key_of(BindingId::MoveUp), "KeyZ");
+    }
+
+    #[test]
+    fn draw_settings_paints_panel_without_panic() {
+        let mut buf = vec![0u8; 320 * 200 * 3];
+        let s = Settings::default();
+        let ui = SettingsUi::default();
+        ui.draw(&mut buf, 320, 200, &s, 2);
+        assert!(buf.iter().any(|&b| b != 0));
+    }
+}

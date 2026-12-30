@@ -8,6 +8,8 @@ use winit::event_loop::{ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
 use winit::window::WindowBuilder;
 
+use game::settings::{BindingId, Settings};
+use game::settings_ui::SettingsUi;
 use render_wgpu::{
     center_for_zoom_anchor, clamp_tile_px, screen_pixel_to_cell, zoom_factor, zoom_step,
     DEFAULT_TILE_PX,
@@ -17,10 +19,15 @@ const VIEW_W: u32 = 960;
 const VIEW_H: u32 = 576;
 
 fn main() {
+    let settings_path = std::path::PathBuf::from("D:/DSHWorkSpace/voxel-slice-game/settings.toml");
+    let mut settings = Settings::from_file(&settings_path);
+    let mut settings_ui = SettingsUi::default();
+    let mut settings_open = false;
+
     let event_loop = EventLoop::new().expect("event loop");
     let window = Rc::new(
         WindowBuilder::new()
-            .with_title(title(DEFAULT_TILE_PX))
+            .with_title(title(DEFAULT_TILE_PX, settings.gui_scale))
             .with_inner_size(LogicalSize::new(VIEW_W, VIEW_H))
             .build(&event_loop)
             .expect("window"),
@@ -34,6 +41,7 @@ fn main() {
         Some(_) => game::Game::new(0x2026_1229),
         None => game::Game::load_from(&save_path).unwrap_or_else(|| game::Game::new(0x2026_1229)),
     };
+    g.streamer.radius = game::settings::effective_load_radius(settings.load_radius, VIEW_W as i32 / (2 * DEFAULT_TILE_PX as i32));
     let mut down: Vec<platform::Action> = Vec::new();
     let mut last = Instant::now();
     let mut acc_ns: u64 = 0;
@@ -65,175 +73,177 @@ fn main() {
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     let PhysicalKey::Code(code) = event.physical_key else { return };
-                    if event.state.is_pressed() {
-                        match code {
-                            KeyCode::F5 => {
-                                let _ = g.save_to(&save_path);
-                            }
-                            KeyCode::F9 => {
-                                if let Some(loaded) = game::Game::load_from(&save_path) {
-                                    g = loaded;
-                                }
-                            }
-                            // 小键盘加/减与 F10 重置
-                            KeyCode::NumpadAdd => {
-                                apply_zoom(&mut tile_px, 1, &mut g, &buffer, mouse_pos, &window);
-                            }
-                            KeyCode::NumpadSubtract => {
-                                apply_zoom(&mut tile_px, -1, &mut g, &buffer, mouse_pos, &window);
-                            }
-                            KeyCode::F10 => {
-                                if tile_px != DEFAULT_TILE_PX {
-                                    apply_zoom_to(
-                                        &mut tile_px,
-                                        DEFAULT_TILE_PX,
-                                        &mut g,
-                                        &buffer,
-                                        mouse_pos,
-                                        &window,
-                                    );
-                                }
-                            }
-                            _ => {}
+                    if !event.state.is_pressed() {
+                        // 松开：从持续按下集合中移除对应动作
+                        let key = format!("{code:?}");
+                        if let Some(action) = action_for_key(&settings, &key) {
+                            down.retain(|&a| a != action);
                         }
-                    }
-                    // + / = / - / _ 覆盖中英文键盘布局（字符由 logical_key 给出）
-                    if event.state.is_pressed() {
                         if let Key::Character(ch) = event.logical_key.as_ref() {
-                            match ch.as_ref() as &str {
-                                "+" | "=" => apply_zoom(
-                                    &mut tile_px,
-                                    1,
-                                    &mut g,
-                                    &buffer,
-                                    mouse_pos,
-                                    &window,
-                                ),
-                                "-" | "_" => apply_zoom(
-                                    &mut tile_px,
-                                    -1,
-                                    &mut g,
-                                    &buffer,
-                                    mouse_pos,
-                                    &window,
-                                ),
-                                _ => {}
+                            let name = match ch.as_ref() {
+                                "+" | "=" => "Equal",
+                                "-" | "_" => "Minus",
+                                other => other,
+                            };
+                            if let Some(action) = action_for_key(&settings, name) {
+                                down.retain(|&a| a != action);
                             }
                         }
+                        return;
                     }
-                    let action = match code {
-                        KeyCode::KeyW | KeyCode::ArrowUp => Some(platform::Action::MoveUp),
-                        KeyCode::KeyS | KeyCode::ArrowDown => Some(platform::Action::MoveDown),
-                        KeyCode::KeyA | KeyCode::ArrowLeft => Some(platform::Action::MoveLeft),
-                        KeyCode::KeyD | KeyCode::ArrowRight => Some(platform::Action::MoveRight),
-                        KeyCode::Tab => Some(platform::Action::ToggleSliceMode),
-                        KeyCode::KeyR => Some(platform::Action::RotateFacing),
-                        KeyCode::Space => Some(platform::Action::Jump),
-                        // `[`/`]`（SliceDown/SliceUp）已废弃：两种视图都是无剖切面的有向投影。
-                        KeyCode::KeyQ => Some(platform::Action::SelectPrev),
-                        KeyCode::KeyE => Some(platform::Action::SelectNext),
-                        KeyCode::KeyF => Some(platform::Action::Mine),
-                        KeyCode::KeyG => Some(platform::Action::Place),
-                        KeyCode::KeyI | KeyCode::Escape => Some(platform::Action::Inventory),
-                        KeyCode::KeyP => Some(platform::Action::Pause),
-                        _ => None,
-                    };
-                    if let Some(a) = action {
-                        if event.state.is_pressed() {
-                            let was_down = down.contains(&a);
-                            if !was_down {
-                                down.push(a);
-                            }
-                            if a == platform::Action::ToggleSliceMode {
-                                pending_snapshot = Some(frame + 1);
-                            }
-                            if a == platform::Action::Inventory && !was_down {
-                                g.apply_input(&[]);
-                                g.toggle_inventory();
-                            }
+                    let _ = &event.repeat;
+
+                    // Esc 固定为设置菜单开关 / GUI 关闭，永不参与重绑定
+                    if code == KeyCode::Escape {
+                        if settings_ui.capturing {
+                            settings_ui.capturing = false;
+                            settings_ui.message = "CANCELLED".to_string();
+                        } else if settings_open {
+                            settings_open = false;
+                            down.clear();
+                        } else if g.inventory_open() {
+                            g.toggle_inventory();
                         } else {
-                            down.retain(|&x| x != a);
+                            settings_open = true;
+                            down.clear();
+                        }
+                        return;
+                    }
+
+                    let key = format!("{code:?}");
+                    if settings_open {
+                        let ui_key = match code {
+                            KeyCode::ArrowUp => "ArrowUp",
+                            KeyCode::ArrowDown => "ArrowDown",
+                            KeyCode::ArrowLeft => "ArrowLeft",
+                            KeyCode::ArrowRight => "ArrowRight",
+                            KeyCode::Enter | KeyCode::NumpadEnter => "Enter",
+                            _ => key.as_str(),
+                        };
+                        let (_consumed, changed) = settings_ui.handle_key(&mut settings, ui_key);
+                        if changed {
+                            let _ = settings.save_to(&settings_path);
+                            window.set_title(&title(tile_px, settings.gui_scale));
+                            sync_load_radius(&mut g, &settings, &buffer);
+                        }
+                        return;
+                    }
+
+                    // 系统动作（F5/F9/F10/小键盘加减）：严格按 settings 的绑定名匹配
+                    if key == settings.key_of(BindingId::Save) {
+                        let _ = g.save_to(&save_path);
+                        return;
+                    }
+                    if key == settings.key_of(BindingId::Load) {
+                        if let Some(loaded) = game::Game::load_from(&save_path) {
+                            g = loaded;
+                        }
+                        return;
+                    }
+                    if key == settings.key_of(BindingId::ZoomReset) {
+                        if tile_px != DEFAULT_TILE_PX {
+                            apply_zoom_to(&mut tile_px, DEFAULT_TILE_PX, &mut g, &settings, &buffer, mouse_pos, &window);
+                        }
+                        return;
+                    }
+                    if key == settings.key_of(BindingId::ZoomIn) {
+                        apply_zoom(&mut tile_px, 1, &mut g, &settings, &buffer, mouse_pos, &window);
+                        return;
+                    }
+                    if key == settings.key_of(BindingId::ZoomOut) {
+                        apply_zoom(&mut tile_px, -1, &mut g, &settings, &buffer, mouse_pos, &window);
+                        return;
+                    }
+                    // + / = / - / _ 兼容中英文键盘布局（字符由 logical_key 给出）
+                    let logical_key = event.logical_key.clone();
+                    if let Some(dir) = zoom_dir_for_char(&settings, &logical_key) {
+                        apply_zoom(&mut tile_px, dir, &mut g, &settings, &buffer, mouse_pos, &window);
+                        return;
+                    }
+
+                    if let Some(action) = action_for_key(&settings, &key) {
+                        let was_down = down.contains(&action);
+                        if !was_down {
+                            down.push(action);
+                        }
+                        if action == platform::Action::ToggleSliceMode {
+                            pending_snapshot = Some(frame + 1);
+                        }
+                        if action == platform::Action::Inventory && !was_down {
+                            g.apply_input(&[]);
+                            g.toggle_inventory();
                         }
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
-                    // CursorMoved 是物理像素；渲染缓冲是逻辑像素，需按 DPI 缩放换算。
                     let lp = logical_cursor(position, scale_factor);
                     mouse_pos = Some(lp);
                     mouse_px = Some((lp.0.max(0.0) as u32, lp.1.max(0.0) as u32));
                     g.mouse_cell = Some(pointer_cell(mouse_pos, tile_px, &buffer));
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
-                    let steps = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => {
-                            if y > 0.0 {
-                                1
-                            } else if y < 0.0 {
-                                -1
-                            } else {
-                                0
-                            }
-                        }
-                        MouseScrollDelta::PixelDelta(p) => {
-                            let y = p.y / scale_factor;
-                            if y > 0.0 {
-                                1
-                            } else if y < 0.0 {
-                                -1
-                            } else {
-                                0
-                            }
-                        }
+                    if settings_open {
+                        return;
+                    }
+                    let scroll_name = settings.key_of(BindingId::ScrollZoom);
+                    if scroll_name != "ScrollUp" && scroll_name != "ScrollDown" {
+                        return;
+                    }
+                    let y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y as f64,
+                        MouseScrollDelta::PixelDelta(p) => p.y / scale_factor,
                     };
-                    if steps != 0 {
-                        apply_zoom(&mut tile_px, steps, &mut g, &buffer, mouse_pos, &window);
+                    let dir = if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 };
+                    if dir != 0 {
+                        let steps = if scroll_name == "ScrollUp" { dir } else { -dir };
+                        apply_zoom(&mut tile_px, steps, &mut g, &settings, &buffer, mouse_pos, &window);
                     }
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
-                    if state.is_pressed() {
-                        // 先做背包 UI 命中检测（逻辑像素坐标），命中面板则不穿透到世界。
-                        let (vw, vh) = (buffer.width, buffer.height);
-                        if let Some((px, py)) = mouse_px {
-                            if let Some(hit) = game::hud::slot_at(vw, vh, px, py, g.inventory_open()) {
-                                match button {
-                                    winit::event::MouseButton::Left => {
-                                        if hit.area() == game::inventory::SlotArea::Hotbar {
-                                            g.inventory.select(hit.index());
-                                        }
-                                        if g.inventory_open() {
-                                            g.inventory.click_slot(hit.area(), hit.index());
-                                        }
-                                    }
-                                    winit::event::MouseButton::Right => {
-                                        if g.inventory_open() {
-                                            g.inventory.right_click_slot(hit.area(), hit.index());
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                return;
-                            }
-                            // 背包面板打开时，点击面板空白区域也不穿透到世界
-                            if g.inventory_open()
-                                && game::hud::click_in_panel(vw, vh, px, py, true)
-                            {
-                                return;
-                            }
-                        }
-                        if g.inventory_open() {
-                            return;
-                        }
-                        if let Some((half_w, half_h)) = view_half_extents(&buffer) {
-                            let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
+                    if !state.is_pressed() || settings_open {
+                        return;
+                    }
+                    let (vw, vh) = (buffer.width, buffer.height);
+                    let scale = settings.gui_scale;
+                    if let Some((px, py)) = mouse_px {
+                        if let Some(hit) = game::hud::slot_at_with_scale(vw, vh, px, py, g.inventory_open(), scale) {
                             match button {
                                 winit::event::MouseButton::Left => {
-                                    g.mine_screen_cell(sx, sy, half_w, half_h);
+                                    if hit.area() == game::inventory::SlotArea::Hotbar {
+                                        g.inventory.select(hit.index());
+                                    }
+                                    if g.inventory_open() {
+                                        g.inventory.click_slot(hit.area(), hit.index());
+                                    }
                                 }
                                 winit::event::MouseButton::Right => {
-                                    g.place_screen_cell(sx, sy, half_w, half_h);
+                                    if g.inventory_open() {
+                                        g.inventory.right_click_slot(hit.area(), hit.index());
+                                    }
                                 }
                                 _ => {}
                             }
+                            return;
+                        }
+                        if g.inventory_open()
+                            && game::hud::click_in_panel_with_scale(vw, vh, px, py, true, scale)
+                        {
+                            return;
+                        }
+                    }
+                    if g.inventory_open() {
+                        return;
+                    }
+                    if let Some((half_w, half_h)) = view_half_extents(&buffer) {
+                        let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
+                        match button {
+                            winit::event::MouseButton::Left => {
+                                g.mine_screen_cell(sx, sy, half_w, half_h);
+                            }
+                            winit::event::MouseButton::Right => {
+                                g.place_screen_cell(sx, sy, half_w, half_h);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -247,7 +257,8 @@ fn main() {
                     }
                     buffer.clear();
                     let (half_w, half_h) = view_half_extents(&buffer).unwrap_or((1, 1));
-                    buffer.draw_slice_with_marker(
+                    sync_load_radius(&mut g, &settings, &buffer);
+                    buffer.draw_slice_with_fog(
                         &g.world,
                         &g.camera,
                         half_w,
@@ -255,6 +266,7 @@ fn main() {
                         &atlas,
                         Some(g.pos),
                         Some((tile_px, half_w, half_h)),
+                        Some(fog_params(&settings)),
                     );
                     // 掉落物以缩小像素图标叠加在两种切片视图中
                     let horizontal = g.camera.mode == core_slice::SliceMode::Horizontal;
@@ -289,7 +301,7 @@ fn main() {
                             tile_px as i32,
                         );
                     }
-                    if mouse_pos.is_some() {
+                    if mouse_pos.is_some() && !settings_open {
                         let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
                         // 选中框：可操作（半径内且平面直线无实体阻挡）为绿色；
                         // 超距 / 被阻挡 / 无命中为红色 + 45° 斜线填充。
@@ -302,14 +314,18 @@ fn main() {
                             operable.is_none(),
                         );
                     }
-                    game::hud::draw_inventory(
+                    game::hud::draw_inventory_with_scale(
                         &mut buffer.rgb,
                         buffer.width,
                         buffer.height,
                         &atlas,
                         &g.inventory,
                         mouse_px,
+                        settings.gui_scale,
                     );
+                    if settings_open {
+                        settings_ui.draw(&mut buffer.rgb, buffer.width, buffer.height, &settings, g.streamer.radius);
+                    }
                     let (bw, bh) = (buffer.width, buffer.height);
                     // softbuffer 像素为 0x00RRGGBB（Win32 BI_BITFIELDS）
                     if let Ok(mut sb) = surface.buffer_mut() {
@@ -361,9 +377,12 @@ fn main() {
                 acc_ns = acc_ns.saturating_add(dt.as_nanos() as u64);
                 let mut steps = 0;
                 while acc_ns >= platform::SIM_DT_NS && steps < 6 {
-                    g.apply_input(&down);
+                    if !settings_open {
+                        g.apply_input(&down);
+                    } else {
+                        g.apply_input(&[]);
+                    }
                     g.mouse_cell = Some(pointer_cell(mouse_pos, tile_px, &buffer));
-                    // F/G 键的挖/放由 tick_dt 内统一按 reach 半径处理，避免重复触发
                     g.tick();
                     acc_ns -= platform::SIM_DT_NS;
                     steps += 1;
@@ -379,12 +398,71 @@ fn main() {
     .expect("run");
 }
 
-fn title(tile_px: u32) -> String {
+fn title(tile_px: u32, gui_scale: game::settings::GuiScale) -> String {
     format!(
-        "Voxel Slice — 俯视/侧视投影 | 缩放 {:.2}x ({}px/格) | Tab 切换视图, R 旋转, +/- 或滚轮缩放, F10 重置",
+        "Voxel Slice — 俯视/侧视投影 | 缩放 {:.2}x ({}px/格) | GUI {:.2}x | Tab 切换视图, R 旋转, +/- 或滚轮缩放, F10 重置, Esc 设置",
         zoom_factor(tile_px),
         tile_px,
+        gui_scale.factor(),
     )
+}
+
+fn fog_params(settings: &Settings) -> render_wgpu::FogParams {
+    render_wgpu::FogParams {
+        curve: match settings.fog_curve {
+            game::settings::FogCurve::Linear => render_wgpu::FogCurve::Linear,
+            game::settings::FogCurve::Log => render_wgpu::FogCurve::Log,
+            game::settings::FogCurve::Quad => render_wgpu::FogCurve::Quad,
+        },
+        d_max: settings.fog_d_max,
+        near: settings.fog_near,
+        far: settings.fog_far,
+        sigma_max: settings.fog_sigma_max,
+    }
+}
+
+fn sync_load_radius(g: &mut game::Game, settings: &Settings, buffer: &render_wgpu::FrameBuffer) {
+    let (half_w, _) = view_half_extents(buffer).unwrap_or((1, 1));
+    g.streamer.radius = game::settings::effective_load_radius(settings.load_radius, half_w);
+}
+
+fn action_for_key(settings: &Settings, key: &str) -> Option<platform::Action> {
+    for id in BindingId::ALL {
+        if settings.key_of(id) != key {
+            continue;
+        }
+        return match id {
+            BindingId::MoveUp => Some(platform::Action::MoveUp),
+            BindingId::MoveDown => Some(platform::Action::MoveDown),
+            BindingId::MoveLeft => Some(platform::Action::MoveLeft),
+            BindingId::MoveRight => Some(platform::Action::MoveRight),
+            BindingId::Jump => Some(platform::Action::Jump),
+            BindingId::Interact => Some(platform::Action::Interact),
+            BindingId::Mine => Some(platform::Action::Mine),
+            BindingId::Place => Some(platform::Action::Place),
+            BindingId::ToggleSliceMode => Some(platform::Action::ToggleSliceMode),
+            BindingId::RotateFacing => Some(platform::Action::RotateFacing),
+            BindingId::SliceUp => Some(platform::Action::SliceUp),
+            BindingId::SliceDown => Some(platform::Action::SliceDown),
+            BindingId::SelectPrev => Some(platform::Action::SelectPrev),
+            BindingId::SelectNext => Some(platform::Action::SelectNext),
+            BindingId::Inventory => Some(platform::Action::Inventory),
+            BindingId::Pause => Some(platform::Action::Pause),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn zoom_dir_for_char(settings: &Settings, logical: &Key) -> Option<i32> {
+    let Key::Character(ch) = logical else { return None };
+    let zoom_in = settings.key_of(BindingId::ZoomIn);
+    let zoom_out = settings.key_of(BindingId::ZoomOut);
+    match ch.as_ref() {
+        "+" | "=" if matches!(zoom_in, "Equal" | "Plus" | "NumpadAdd") => Some(1),
+        "-" | "_" if matches!(zoom_out, "Minus" | "Underscore" | "NumpadSubtract") => Some(-1),
+        _ => None,
+    }
 }
 
 fn view_half_extents(buffer: &render_wgpu::FrameBuffer) -> Option<(i32, i32)> {
@@ -418,18 +496,20 @@ fn apply_zoom(
     tile_px: &mut u32,
     delta: i32,
     g: &mut game::Game,
+    settings: &Settings,
     buffer: &render_wgpu::FrameBuffer,
     mouse_pos: Option<(f64, f64)>,
     window: &winit::window::Window,
 ) {
     let next = zoom_step(*tile_px, delta);
-    apply_zoom_to(tile_px, next, g, buffer, mouse_pos, window);
+    apply_zoom_to(tile_px, next, g, settings, buffer, mouse_pos, window);
 }
 
 fn apply_zoom_to(
     tile_px: &mut u32,
     next: u32,
     g: &mut game::Game,
+    settings: &Settings,
     buffer: &render_wgpu::FrameBuffer,
     mouse_pos: Option<(f64, f64)>,
     window: &winit::window::Window,
@@ -439,11 +519,10 @@ fn apply_zoom_to(
         return;
     }
     let (half_w, half_h) = view_half_extents(buffer).unwrap_or((1, 1));
-    // 鼠标不在窗口内时以画面中心为锚点；居中格 (half_w, half_h) 在缩放下恒定，
-    // 因此无需改动 camera.center。
     let Some(anchor) = mouse_pos else {
         *tile_px = next;
-        window.set_title(&title(*tile_px));
+        window.set_title(&title(*tile_px, settings.gui_scale));
+        sync_load_radius(g, settings, buffer);
         return;
     };
     g.camera.center = center_for_zoom_anchor(
@@ -455,5 +534,6 @@ fn apply_zoom_to(
         next,
     );
     *tile_px = next;
-    window.set_title(&title(*tile_px));
+    window.set_title(&title(*tile_px, settings.gui_scale));
+    sync_load_radius(g, settings, buffer);
 }

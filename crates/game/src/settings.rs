@@ -1,0 +1,833 @@
+//! 设置模块：雾化参数、GUI 缩放、加载半径与按键绑定的持久化（settings.toml）。
+//! 零新依赖：手写极简 TOML 解析/序列化。
+
+use std::path::Path;
+
+const DEFAULT_FOG_D_MAX: f32 = 24.0;
+const DEFAULT_FOG_SIGMA_MAX: f32 = 2.5;
+const DEFAULT_LOAD_RADIUS: i32 = 2;
+
+/// 雾化深度曲线：线性 / 对数 / 二次。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FogCurve {
+    Linear,
+    Log,
+    Quad,
+}
+
+impl Default for FogCurve {
+    fn default() -> Self {
+        Self::Linear
+    }
+}
+
+impl FogCurve {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "linear" => Some(Self::Linear),
+            "log" => Some(Self::Log),
+            "quad" => Some(Self::Quad),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::Log => "Log",
+            Self::Quad => "Quad",
+        }
+    }
+}
+
+/// GUI 独立缩放档位（只影响 HUD/背包，与世界 tile_px 无关）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuiScale {
+    S075,
+    S100,
+    S125,
+    S150,
+    S200,
+}
+
+impl Default for GuiScale {
+    fn default() -> Self {
+        Self::S100
+    }
+}
+
+impl GuiScale {
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::S075 => 0.75,
+            Self::S100 => 1.0,
+            Self::S125 => 1.25,
+            Self::S150 => 1.5,
+            Self::S200 => 2.0,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "s075" | "0.75" | "0.75x" => Some(Self::S075),
+            "s100" | "1.0" | "1.0x" | "1" => Some(Self::S100),
+            "s125" | "1.25" | "1.25x" => Some(Self::S125),
+            "s150" | "1.5" | "1.5x" => Some(Self::S150),
+            "s200" | "2.0" | "2.0x" | "2" => Some(Self::S200),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::S075 => "S075",
+            Self::S100 => "S100",
+            Self::S125 => "S125",
+            Self::S150 => "S150",
+            Self::S200 => "S200",
+        }
+    }
+}
+
+/// 可重新绑定的动作 ID：覆盖全部 `platform::Action` 与系统动作。
+/// `Escape` 固定为设置菜单开关，不在此列表，也不允许绑定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BindingId {
+    MoveUp,
+    MoveDown,
+    MoveLeft,
+    MoveRight,
+    Jump,
+    Interact,
+    Mine,
+    Place,
+    ToggleSliceMode,
+    RotateFacing,
+    SliceUp,
+    SliceDown,
+    SelectPrev,
+    SelectNext,
+    Inventory,
+    Pause,
+    Save,
+    Load,
+    ZoomReset,
+    ZoomIn,
+    ZoomOut,
+    ScrollZoom,
+}
+
+impl BindingId {
+    /// 全部可绑定 ID（顺序即 TOML / 设置面板中的展示顺序）。
+    pub const ALL: [Self; 22] = [
+        Self::MoveUp,
+        Self::MoveDown,
+        Self::MoveLeft,
+        Self::MoveRight,
+        Self::Jump,
+        Self::Interact,
+        Self::Mine,
+        Self::Place,
+        Self::ToggleSliceMode,
+        Self::RotateFacing,
+        Self::SliceUp,
+        Self::SliceDown,
+        Self::SelectPrev,
+        Self::SelectNext,
+        Self::Inventory,
+        Self::Pause,
+        Self::Save,
+        Self::Load,
+        Self::ZoomReset,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ScrollZoom,
+    ];
+
+    /// `settings.toml` `[bindings]` 段里的键名。
+    pub fn toml_key(self) -> &'static str {
+        match self {
+            Self::MoveUp => "move_up",
+            Self::MoveDown => "move_down",
+            Self::MoveLeft => "move_left",
+            Self::MoveRight => "move_right",
+            Self::Jump => "jump",
+            Self::Interact => "interact",
+            Self::Mine => "mine",
+            Self::Place => "place",
+            Self::ToggleSliceMode => "toggle_slice_mode",
+            Self::RotateFacing => "rotate_facing",
+            Self::SliceUp => "slice_up",
+            Self::SliceDown => "slice_down",
+            Self::SelectPrev => "select_prev",
+            Self::SelectNext => "select_next",
+            Self::Inventory => "inventory",
+            Self::Pause => "pause",
+            Self::Save => "save",
+            Self::Load => "load",
+            Self::ZoomReset => "zoom_reset",
+            Self::ZoomIn => "zoom_in",
+            Self::ZoomOut => "zoom_out",
+            Self::ScrollZoom => "scroll_zoom",
+        }
+    }
+
+    pub fn from_toml_key(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|id| id.toml_key() == name)
+    }
+
+    /// 该动作在 `main.rs` 中的默认按键（winit `KeyCode` 命名 + 滚轮虚拟键名）。
+    pub fn default_key(self) -> &'static str {
+        match self {
+            Self::MoveUp => "KeyW",
+            Self::MoveDown => "KeyS",
+            Self::MoveLeft => "KeyA",
+            Self::MoveRight => "KeyD",
+            Self::Jump => "Space",
+            Self::Interact => "KeyC",
+            Self::Mine => "KeyF",
+            Self::Place => "KeyG",
+            Self::ToggleSliceMode => "Tab",
+            Self::RotateFacing => "KeyR",
+            // `[` / `]` 对应旧版上下剖切，现已废弃但仍保留可绑定槽位
+            Self::SliceUp => "BracketRight",
+            Self::SliceDown => "BracketLeft",
+            Self::SelectPrev => "KeyQ",
+            Self::SelectNext => "KeyE",
+            Self::Inventory => "KeyI",
+            Self::Pause => "KeyP",
+            Self::Save => "F5",
+            Self::Load => "F9",
+            Self::ZoomReset => "F10",
+            Self::ZoomIn => "NumpadAdd",
+            Self::ZoomOut => "NumpadSubtract",
+            Self::ScrollZoom => "ScrollUp",
+        }
+    }
+
+    /// 同一个动作在当前 `main.rs` 中接受的等价键（供接线时复用，主绑定仍取 `Bindings`）。
+    pub fn legacy_aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::MoveUp => &["ArrowUp"],
+            Self::MoveDown => &["ArrowDown"],
+            Self::MoveLeft => &["ArrowLeft"],
+            Self::MoveRight => &["ArrowRight"],
+            Self::Inventory => &["Escape"],
+            Self::ZoomIn => &["Equal", "Plus"],
+            Self::ZoomOut => &["Minus", "Underscore"],
+            Self::ScrollZoom => &["ScrollDown"],
+            _ => &[],
+        }
+    }
+}
+
+/// 全部可绑定动作的当前键位（字符串键名与 winit `KeyCode` 对齐）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bindings {
+    pub move_up: String,
+    pub move_down: String,
+    pub move_left: String,
+    pub move_right: String,
+    pub jump: String,
+    pub interact: String,
+    pub mine: String,
+    pub place: String,
+    pub toggle_slice_mode: String,
+    pub rotate_facing: String,
+    pub slice_up: String,
+    pub slice_down: String,
+    pub select_prev: String,
+    pub select_next: String,
+    pub inventory: String,
+    pub pause: String,
+    pub save: String,
+    pub load: String,
+    pub zoom_reset: String,
+    pub zoom_in: String,
+    pub zoom_out: String,
+    pub scroll_zoom: String,
+}
+
+impl Default for Bindings {
+    fn default() -> Self {
+        Self {
+            move_up: BindingId::MoveUp.default_key().to_string(),
+            move_down: BindingId::MoveDown.default_key().to_string(),
+            move_left: BindingId::MoveLeft.default_key().to_string(),
+            move_right: BindingId::MoveRight.default_key().to_string(),
+            jump: BindingId::Jump.default_key().to_string(),
+            interact: BindingId::Interact.default_key().to_string(),
+            mine: BindingId::Mine.default_key().to_string(),
+            place: BindingId::Place.default_key().to_string(),
+            toggle_slice_mode: BindingId::ToggleSliceMode.default_key().to_string(),
+            rotate_facing: BindingId::RotateFacing.default_key().to_string(),
+            slice_up: BindingId::SliceUp.default_key().to_string(),
+            slice_down: BindingId::SliceDown.default_key().to_string(),
+            select_prev: BindingId::SelectPrev.default_key().to_string(),
+            select_next: BindingId::SelectNext.default_key().to_string(),
+            inventory: BindingId::Inventory.default_key().to_string(),
+            pause: BindingId::Pause.default_key().to_string(),
+            save: BindingId::Save.default_key().to_string(),
+            load: BindingId::Load.default_key().to_string(),
+            zoom_reset: BindingId::ZoomReset.default_key().to_string(),
+            zoom_in: BindingId::ZoomIn.default_key().to_string(),
+            zoom_out: BindingId::ZoomOut.default_key().to_string(),
+            scroll_zoom: BindingId::ScrollZoom.default_key().to_string(),
+        }
+    }
+}
+
+impl Bindings {
+    pub fn key_of(&self, id: BindingId) -> &str {
+        match id {
+            BindingId::MoveUp => &self.move_up,
+            BindingId::MoveDown => &self.move_down,
+            BindingId::MoveLeft => &self.move_left,
+            BindingId::MoveRight => &self.move_right,
+            BindingId::Jump => &self.jump,
+            BindingId::Interact => &self.interact,
+            BindingId::Mine => &self.mine,
+            BindingId::Place => &self.place,
+            BindingId::ToggleSliceMode => &self.toggle_slice_mode,
+            BindingId::RotateFacing => &self.rotate_facing,
+            BindingId::SliceUp => &self.slice_up,
+            BindingId::SliceDown => &self.slice_down,
+            BindingId::SelectPrev => &self.select_prev,
+            BindingId::SelectNext => &self.select_next,
+            BindingId::Inventory => &self.inventory,
+            BindingId::Pause => &self.pause,
+            BindingId::Save => &self.save,
+            BindingId::Load => &self.load,
+            BindingId::ZoomReset => &self.zoom_reset,
+            BindingId::ZoomIn => &self.zoom_in,
+            BindingId::ZoomOut => &self.zoom_out,
+            BindingId::ScrollZoom => &self.scroll_zoom,
+        }
+    }
+
+    fn key_mut(&mut self, id: BindingId) -> &mut String {
+        match id {
+            BindingId::MoveUp => &mut self.move_up,
+            BindingId::MoveDown => &mut self.move_down,
+            BindingId::MoveLeft => &mut self.move_left,
+            BindingId::MoveRight => &mut self.move_right,
+            BindingId::Jump => &mut self.jump,
+            BindingId::Interact => &mut self.interact,
+            BindingId::Mine => &mut self.mine,
+            BindingId::Place => &mut self.place,
+            BindingId::ToggleSliceMode => &mut self.toggle_slice_mode,
+            BindingId::RotateFacing => &mut self.rotate_facing,
+            BindingId::SliceUp => &mut self.slice_up,
+            BindingId::SliceDown => &mut self.slice_down,
+            BindingId::SelectPrev => &mut self.select_prev,
+            BindingId::SelectNext => &mut self.select_next,
+            BindingId::Inventory => &mut self.inventory,
+            BindingId::Pause => &mut self.pause,
+            BindingId::Save => &mut self.save,
+            BindingId::Load => &mut self.load,
+            BindingId::ZoomReset => &mut self.zoom_reset,
+            BindingId::ZoomIn => &mut self.zoom_in,
+            BindingId::ZoomOut => &mut self.zoom_out,
+            BindingId::ScrollZoom => &mut self.scroll_zoom,
+        }
+    }
+}
+
+/// 玩家可调设置；与 `world.sav` 解耦，单独保存在 `settings.toml`。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub fog_curve: FogCurve,
+    pub fog_d_max: f32,
+    pub fog_near: [u8; 3],
+    pub fog_far: [u8; 3],
+    pub fog_sigma_max: f32,
+    pub load_radius: i32,
+    pub gui_scale: GuiScale,
+    pub bindings: Bindings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            fog_curve: FogCurve::default(),
+            fog_d_max: DEFAULT_FOG_D_MAX,
+            fog_near: [170, 170, 170],
+            fog_far: [245, 245, 245],
+            fog_sigma_max: DEFAULT_FOG_SIGMA_MAX,
+            load_radius: DEFAULT_LOAD_RADIUS,
+            gui_scale: GuiScale::default(),
+            bindings: Bindings::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// 查询某动作的当前键位。
+    pub fn key_of(&self, id: BindingId) -> &str {
+        self.bindings.key_of(id)
+    }
+
+    /// 绑定新键：与已有绑定冲突或为固定设置键 `Escape` 时拒绝，且不修改任何绑定。
+    pub fn bind(&mut self, id: BindingId, key: &str) -> bool {
+        let key = key.trim();
+        if key.is_empty() || key == "Escape" {
+            return false;
+        }
+        if BindingId::ALL
+            .into_iter()
+            .any(|other| other != id && self.bindings.key_of(other) == key)
+        {
+            return false;
+        }
+        *self.bindings.key_mut(id) = key.to_string();
+        true
+    }
+
+    /// 雾化曲线 α(d)：d<=0 → 0，d>=d_max → 1；区间内按曲线插值。
+    pub fn fog_alpha(curve: FogCurve, depth: f32, d_max: f32) -> f32 {
+        if depth <= 0.0 || d_max <= 0.0 {
+            return 0.0;
+        }
+        if depth >= d_max {
+            return 1.0;
+        }
+        let t = depth / d_max;
+        match curve {
+            FogCurve::Linear => t,
+            FogCurve::Log => (1.0 + depth).ln() / (1.0 + d_max).ln(),
+            FogCurve::Quad => t * t,
+        }
+    }
+
+    /// 视野联动后的实际区块加载半径：至少 `base_radius`，且覆盖
+    /// `ceil((view_half_w_cells + buffer * 16) / 16)`，最小 1；`buffer` 默认 1 区块。
+    pub fn effective_load_radius(base_radius: i32, view_half_w_cells: i32, buffer: i32) -> i32 {
+        let span = view_half_w_cells.max(0) + buffer.max(0) * 16 + 15;
+        let needed = span / 16;
+        base_radius.max(needed).max(1)
+    }
+}
+
+/// 默认缓冲 1 区块的便捷入口：`settings::effective_load_radius(base, half_w)`。
+/// Rust 函数本身不支持默认参数，因此提供 2 参重载，与带 `buffer: i32 = 1` 的 D4 语义一致。
+pub fn effective_load_radius(base_radius: i32, view_half_w_cells: i32) -> i32 {
+    Settings::effective_load_radius(base_radius, view_half_w_cells, 1)
+}
+
+impl Settings {
+    pub fn effective_load_radius_default(base_radius: i32, view_half_w_cells: i32) -> i32 {
+        effective_load_radius(base_radius, view_half_w_cells)
+    }
+
+    /// 读取 `settings.toml`；文件不存在或整体解析失败时回落默认值，单项非法仅该项回落默认。
+    pub fn from_file(path: impl AsRef<Path>) -> Self {
+        let Ok(text) = std::fs::read_to_string(path.as_ref()) else {
+            return Self::default();
+        };
+        Self::from_toml(&text)
+    }
+
+    pub fn from_toml(text: &str) -> Self {
+        let mut out = Self::default();
+        let mut section = String::new();
+        let mut overrides: Vec<(BindingId, String)> = Vec::new();
+        for raw in text.lines() {
+            let line = strip_comment(raw).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(head) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = head.trim().to_string();
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let val = val.trim();
+            match section.as_str() {
+                "fog" => match key {
+                    "curve" => {
+                        if let Some(s) = parse_string(val) {
+                            if let Some(c) = FogCurve::from_name(&s) {
+                                out.fog_curve = c;
+                            }
+                        }
+                    }
+                    "d_max" => {
+                        if let Some(v) = parse_f32(val) {
+                            out.fog_d_max = clamp_f32(v, 1.0, 128.0);
+                        }
+                    }
+                    "near" => {
+                        if let Some(a) = parse_rgb(val) {
+                            out.fog_near = a;
+                        }
+                    }
+                    "far" => {
+                        if let Some(a) = parse_rgb(val) {
+                            out.fog_far = a;
+                        }
+                    }
+                    "sigma_max" => {
+                        if let Some(v) = parse_f32(val) {
+                            out.fog_sigma_max = clamp_f32(v, 0.0, 12.0);
+                        }
+                    }
+                    _ => {}
+                },
+                "ui" if key == "gui_scale" => {
+                    if let Some(s) = parse_string(val) {
+                        if let Some(scale) = GuiScale::from_name(&s) {
+                            out.gui_scale = scale;
+                        }
+                    }
+                }
+                "load" if key == "radius" => {
+                    if let Some(v) = parse_i32(val) {
+                        out.load_radius = v.clamp(1, 8);
+                    }
+                }
+                "bindings" => {
+                    if let (Some(id), Some(key_name)) = (BindingId::from_toml_key(key), parse_string(val)) {
+                        let key_name = key_name.trim();
+                        if !key_name.is_empty() && key_name != "Escape" {
+                            overrides.push((id, key_name.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.bindings = merge_binding_overrides(overrides);
+        out
+    }
+
+    /// 序列化为可读 TOML（含 `[fog]` `[ui]` `[load]` `[bindings]` 段）。
+    pub fn to_toml_string(&self) -> String {
+        let mut s = String::new();
+        s.push_str("# 体素切片游戏设置（settings.toml）\n");
+        s.push_str("# 曲线：Linear / Log / Quad；GUI 缩放：S075 / S100 / S125 / S150 / S200\n\n");
+        s.push_str("[fog]\n");
+        s.push_str(&format!("curve = \"{}\"\n", self.fog_curve.name()));
+        s.push_str(&format!("d_max = {}\n", fmt_f32(self.fog_d_max)));
+        s.push_str(&format!("near = [{}, {}, {}]\n", self.fog_near[0], self.fog_near[1], self.fog_near[2]));
+        s.push_str(&format!("far = [{}, {}, {}]\n", self.fog_far[0], self.fog_far[1], self.fog_far[2]));
+        s.push_str(&format!("sigma_max = {}\n\n", fmt_f32(self.fog_sigma_max)));
+        s.push_str("[ui]\n");
+        s.push_str(&format!("gui_scale = \"{}\"\n\n", self.gui_scale.name()));
+        s.push_str("[load]\n");
+        s.push_str(&format!("radius = {}\n\n", self.load_radius));
+        s.push_str("# 按键绑定（winit KeyCode 命名；Escape 固定为设置菜单开关，不可绑定）\n");
+        s.push_str("[bindings]\n");
+        for &id in &BindingId::ALL {
+            s.push_str(&format!("{} = \"{}\"\n", id.toml_key(), self.bindings.key_of(id)));
+        }
+        s
+    }
+
+    /// 保存为 `settings.toml`；父目录不存在时创建。
+    pub fn save_to(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, self.to_toml_string())
+    }
+}
+
+fn fmt_f32(v: f32) -> String {
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !v.is_finite() {
+        return lo.clamp(lo, hi);
+    }
+    v.clamp(lo, hi)
+}
+
+/// 去掉引号外的 `#` 行内注释。
+fn strip_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '#' if !in_string => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_string(val: &str) -> Option<String> {
+    let inner = val.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn parse_f32(val: &str) -> Option<f32> {
+    val.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_i32(val: &str) -> Option<i32> {
+    val.parse::<i32>().ok()
+}
+
+fn parse_rgb(val: &str) -> Option<[u8; 3]> {
+    let inner = val.strip_prefix('[')?.strip_suffix(']')?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Some([parts[0].parse().ok()?, parts[1].parse().ok()?, parts[2].parse().ok()?])
+}
+
+/// 合并 `[bindings]` 覆盖项：重复键只取第一条，冲突项单项回落默认；支持两键互换。
+fn merge_binding_overrides(overrides: Vec<(BindingId, String)>) -> Bindings {
+    let mut out = Bindings::default();
+    let mut unique: Vec<(BindingId, String)> = Vec::new();
+    let mut used_keys: Vec<String> = Vec::new();
+    for (id, key) in overrides {
+        if key.is_empty() || key == "Escape" || used_keys.contains(&key) {
+            continue;
+        }
+        used_keys.push(key.clone());
+        unique.push((id, key));
+    }
+    for (id, key) in &unique {
+        let conflict = BindingId::ALL.into_iter().any(|other| {
+            if other == *id {
+                return false;
+            }
+            let other_key = unique
+                .iter()
+                .find(|(o, _)| *o == other)
+                .map(|(_, k)| k.as_str())
+                .unwrap_or_else(|| out.key_of(other));
+            other_key == key
+        });
+        if !conflict {
+            *out.key_mut(*id) = key.clone();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("voxel_slice_settings_{}_{}.toml", name, std::process::id()))
+    }
+
+    #[test]
+    fn default_bindings_cover_all_ids_without_conflicts() {
+        let s = Settings::default();
+        let ids = BindingId::ALL;
+        assert_eq!(ids.len(), 22, "16 actions + 6 system bindings");
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            let key = s.key_of(id);
+            assert!(!key.is_empty(), "{id:?} has no default key");
+            assert_ne!(key, "Escape", "{id:?} must not bind Escape");
+            assert!(seen.insert(key), "duplicate default key {key}");
+        }
+        // 与 main.rs 的真实默认键位保持一致
+        assert_eq!(s.key_of(BindingId::MoveUp), "KeyW");
+        assert_eq!(s.key_of(BindingId::MoveDown), "KeyS");
+        assert_eq!(s.key_of(BindingId::MoveLeft), "KeyA");
+        assert_eq!(s.key_of(BindingId::MoveRight), "KeyD");
+        assert_eq!(s.key_of(BindingId::Jump), "Space");
+        assert_eq!(s.key_of(BindingId::Interact), "KeyC");
+        assert_eq!(s.key_of(BindingId::Mine), "KeyF");
+        assert_eq!(s.key_of(BindingId::Place), "KeyG");
+        assert_eq!(s.key_of(BindingId::ToggleSliceMode), "Tab");
+        assert_eq!(s.key_of(BindingId::RotateFacing), "KeyR");
+        assert_eq!(s.key_of(BindingId::SelectPrev), "KeyQ");
+        assert_eq!(s.key_of(BindingId::SelectNext), "KeyE");
+        assert_eq!(s.key_of(BindingId::Inventory), "KeyI");
+        assert_eq!(s.key_of(BindingId::Pause), "KeyP");
+        assert_eq!(s.key_of(BindingId::Save), "F5");
+        assert_eq!(s.key_of(BindingId::Load), "F9");
+        assert_eq!(s.key_of(BindingId::ZoomReset), "F10");
+        assert_eq!(s.key_of(BindingId::ZoomIn), "NumpadAdd");
+        assert_eq!(s.key_of(BindingId::ZoomOut), "NumpadSubtract");
+        assert_eq!(s.key_of(BindingId::ScrollZoom), "ScrollUp");
+    }
+
+    #[test]
+    fn default_values_match_decisions() {
+        let s = Settings::default();
+        assert_eq!(s.fog_curve, FogCurve::Linear);
+        assert_eq!(s.fog_d_max, 24.0);
+        assert_eq!(s.fog_near, [170, 170, 170]);
+        assert_eq!(s.fog_far, [245, 245, 245]);
+        assert_eq!(s.fog_sigma_max, 2.5);
+        assert_eq!(s.load_radius, 2);
+        assert_eq!(s.gui_scale, GuiScale::S100);
+        assert_eq!(s.gui_scale.factor(), 1.0);
+        assert_eq!(GuiScale::S075.factor(), 0.75);
+        assert_eq!(GuiScale::S125.factor(), 1.25);
+        assert_eq!(GuiScale::S150.factor(), 1.5);
+        assert_eq!(GuiScale::S200.factor(), 2.0);
+    }
+
+    #[test]
+    fn toml_roundtrip_preserves_all_fields() {
+        let mut s = Settings::default();
+        s.fog_curve = FogCurve::Log;
+        s.fog_d_max = 40.5;
+        s.fog_near = [10, 20, 30];
+        s.fog_far = [200, 210, 220];
+        s.fog_sigma_max = 3.25;
+        s.load_radius = 5;
+        s.gui_scale = GuiScale::S150;
+        assert!(s.bind(BindingId::Jump, "KeyJ"));
+        let p = temp_path("roundtrip");
+        s.save_to(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        for section in ["[fog]", "[ui]", "[load]", "[bindings]"] {
+            assert!(text.contains(section), "missing section {section}");
+        }
+        assert!(text.contains('#'), "saved TOML should be human readable with comments");
+        let loaded = Settings::from_file(&p);
+        assert_eq!(loaded.fog_curve, s.fog_curve);
+        assert_eq!(loaded.fog_d_max, s.fog_d_max);
+        assert_eq!(loaded.fog_near, s.fog_near);
+        assert_eq!(loaded.fog_far, s.fog_far);
+        assert_eq!(loaded.fog_sigma_max, s.fog_sigma_max);
+        assert_eq!(loaded.load_radius, s.load_radius);
+        assert_eq!(loaded.gui_scale, s.gui_scale);
+        assert_eq!(loaded.bindings, s.bindings);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn missing_file_and_malformed_toml_fall_back_to_default() {
+        let p = temp_path("absent");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(Settings::from_file(&p).bindings, Settings::default().bindings);
+        std::fs::write(&p, "this is = [not valid toml\n").unwrap();
+        assert_eq!(Settings::from_file(&p).fog_d_max, 24.0);
+        assert_eq!(Settings::from_file(&p).bindings, Settings::default().bindings);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn missing_fields_and_invalid_values_fall_back_individually() {
+        let p = temp_path("partial");
+        let text = concat!(
+            "# 注释与空行\n",
+            "\n",
+            "[fog]\n",
+            "curve = \"Quad\"\n",
+            "d_max = 999.0\n",
+            "near = [1, 2, 999]\n",
+            "far = [3, 4]\n",
+            "sigma_max = -1.0\n",
+            "[load]\n",
+            "radius = 0\n",
+            "[ui]\n",
+            "gui_scale = \"S200\"\n",
+        );
+        std::fs::write(&p, text).unwrap();
+        let s = Settings::from_file(&p);
+        assert_eq!(s.fog_curve, FogCurve::Quad, "valid curve kept");
+        assert_eq!(s.fog_d_max, 128.0, "d_max clamped");
+        assert_eq!(s.fog_near, [170, 170, 170], "out-of-range channel falls back");
+        assert_eq!(s.fog_far, [245, 245, 245], "wrong array length falls back");
+        assert_eq!(s.fog_sigma_max, 0.0, "sigma clamped");
+        assert_eq!(s.load_radius, 1, "radius clamped");
+        assert_eq!(s.gui_scale, GuiScale::S200, "valid gui scale kept");
+        assert_eq!(s.bindings, Bindings::default(), "missing bindings fall back");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn bind_rejects_conflicts_and_escape_without_mutating() {
+        let mut s = Settings::default();
+        let before = s.bindings.clone();
+        assert!(!s.bind(BindingId::Jump, "KeyW"), "occupied by MoveUp");
+        assert!(!s.bind(BindingId::Jump, "Escape"), "Escape fixed");
+        assert_eq!(s.bindings, before, "rejected binds must not mutate anything");
+        assert!(s.bind(BindingId::Jump, "KeyJ"));
+        assert_eq!(s.key_of(BindingId::Jump), "KeyJ");
+        assert!(!s.bind(BindingId::MoveUp, "KeyJ"), "now occupied by Jump");
+        assert_eq!(s.key_of(BindingId::MoveUp), "KeyW");
+        // 允许把键改回自身
+        assert!(s.bind(BindingId::Jump, "KeyJ"));
+    }
+
+    #[test]
+    fn fog_alpha_is_monotonic_with_exact_endpoints_for_all_curves() {
+        for curve in [FogCurve::Linear, FogCurve::Log, FogCurve::Quad] {
+            let d_max = 24.0;
+            assert_eq!(Settings::fog_alpha(curve, -1.0, d_max), 0.0);
+            assert_eq!(Settings::fog_alpha(curve, 0.0, d_max), 0.0);
+            assert_eq!(Settings::fog_alpha(curve, d_max, d_max), 1.0);
+            assert_eq!(Settings::fog_alpha(curve, d_max + 10.0, d_max), 1.0);
+            let mut prev = 0.0;
+            for i in 1..=100 {
+                let a = Settings::fog_alpha(curve, i as f32 * d_max / 100.0, d_max);
+                assert!(a > prev, "{curve:?} must be strictly increasing");
+                assert!((0.0..=1.0).contains(&a));
+                prev = a;
+            }
+            assert!((Settings::fog_alpha(curve, 12.0, 24.0) - expected_mid(curve)).abs() < 1e-5);
+        }
+    }
+
+    fn expected_mid(curve: FogCurve) -> f32 {
+        match curve {
+            FogCurve::Linear => 0.5,
+            FogCurve::Log => 13.0f32.ln() / 25.0f32.ln(),
+            FogCurve::Quad => 0.25,
+        }
+    }
+
+    #[test]
+    fn effective_load_radius_covers_viewport_and_buffer_boundaries() {
+        // 精确整除时不额外加一；多一格就向上取整
+        assert_eq!(effective_load_radius(2, 0), 2);
+        assert_eq!(effective_load_radius(2, 16), 2);
+        assert_eq!(effective_load_radius(2, 17), 3);
+        assert_eq!(effective_load_radius(2, 32), 3);
+        assert_eq!(effective_load_radius(2, 33), 4);
+        assert_eq!(effective_load_radius(5, 10), 5, "never below base");
+        // 放大（半宽小）与缩小（半宽大）边界，含默认 buffer=1 与自定义 buffer
+        assert_eq!(Settings::effective_load_radius(1, 4, 1), 2);
+        assert_eq!(Settings::effective_load_radius(8, 500, 1), 33);
+        assert_eq!(Settings::effective_load_radius(2, 16, 2), 3);
+        assert_eq!(effective_load_radius(0, 0), 1, "minimum 1");
+    }
+}

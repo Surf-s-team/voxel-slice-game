@@ -4,17 +4,21 @@
 //! 投影规则：投影平面以玩家为起点——水平 = 从玩家头部层向下（−Y）到 y=0 的第一命中；
 //! 垂直 = 从玩家深度层向世界内部的第一命中（详见 `core_slice` 模块文档）。
 //!
-//! `FrameBuffer` 的绘制流程（第四轮「以玩家平面为起点的投影、雾化与剖开面」）：
-//! 1. 平面层上的命中块（depth == 0）被剖开：内部纯黑，稍后只画朝向非剖开邻居的暴露边线；
-//! 2. 平面层之后的命中块（depth > 0）按纵深 d 做对数雾化（颜色向浅灰白淡出）；
-//! 3. 只对雾化地形做高斯模糊（σ 随 d 增大，可分离两遍），剖开格、玩家标记、选中框、背包不参与；
+//! `FrameBuffer` 的绘制流程（「以玩家平面为起点的投影、雾化与剖开面」）：
+//! 1. 平面层上的实心命中块（depth == 0 且 `is_solid()`）被剖开：内部纯黑，稍后只画
+//!    朝向非剖开实心邻居的暴露边线；平面层透明块（水/梯/树苗/浆果丛）按图集绘制
+//!    （水为半透明蓝，叠加于后方地形），不画黑底与亮边；
+//! 2. 平面层之后的命中块（depth > 0）按纵深 d 做雾化（默认线性曲线，颜色向浅灰白淡出，
+//!    可选 `FogCurve::{Linear, Log, Quad}` 与 `FogParams` 覆盖），透明块同样参与；
+//! 3. 只对雾化地形做高斯模糊（σ 随 d 与 tile_px 增大，可分离两遍），剖开格、玩家标记、
+//!    选中框、背包不参与；
 //! 4. 玩家碰撞体恒为亮黄色实心投影；选中框/斜线填充由 `draw_outline_hatched` 叠加。
 
 use bytemuck::{Pod, Zeroable};
 
 pub const TILE_PX: u32 = 16;
-/// 运行时缩放的每格像素范围与默认档（8..=48，步长 4；16 为默认 1.0x）。
-pub const MIN_TILE_PX: u32 = 8;
+/// 运行时缩放的每格像素范围与默认档（16..=48，步长 4；16 为默认 1.0x，只放大）。
+pub const MIN_TILE_PX: u32 = 16;
 pub const MAX_TILE_PX: u32 = 48;
 pub const TILE_PX_STEP: u32 = 4;
 pub const DEFAULT_TILE_PX: u32 = 16;
@@ -34,29 +38,131 @@ pub const PLAYER_HEIGHT_EPS: f32 = 0.25;
 pub const FOG_NEAR: [f32; 3] = [170.0, 170.0, 170.0];
 /// 雾色远端（α→1）：更白。
 pub const FOG_FAR: [f32; 3] = [245.0, 245.0, 245.0];
-/// 对数雾曲线的最大纵深：d ≥ FOG_D_MAX 时 α = 1。
+/// 雾化曲线的最大纵深：d ≥ FOG_D_MAX 时 α = 1。
 pub const FOG_D_MAX: f32 = 24.0;
-/// 高斯模糊的最大标准差（像素，默认 16px 档位下）；σ(d) = FOG_SIGMA_MAX * α(d)。
+/// 高斯模糊的最大标准差（像素，默认 16px 档位下）；σ(d) = FOG_SIGMA_MAX * α(d) * (tile_px / 16)。
 pub const FOG_SIGMA_MAX: f32 = 2.5;
 /// 剖开面线框的提亮倍数（tile 平均色 × 该值，clamp 到 255）。
 pub const CUTOUT_LINE_GAIN: f32 = 1.45;
 /// 不可操作斜线的颜色（与红框同色）。
 pub const HATCH_COLOR: [u8; 3] = [240, 70, 70];
 
-/// 纵深 d 的对数雾化系数：α(d) = ln(1+d)/ln(1+D_MAX)，d ≥ D_MAX 取 1，d ≤ 0 取 0。
-#[inline]
-pub fn fog_alpha(depth: i32) -> f32 {
-    if depth <= 0 {
-        return 0.0;
-    }
-    let d = (depth as f32).min(FOG_D_MAX);
-    (1.0 + d).ln() / (1.0 + FOG_D_MAX).ln()
+/// 雾化曲线族：默认线性；结构与 `game::settings::FogCurve` 一致，
+/// lead 接线时可直接按变体名映射（例如 `Settings::fog_alpha(curve, depth, d_max)`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FogCurve {
+    /// α(d) = d / d_max（默认）
+    #[default]
+    Linear,
+    /// α(d) = ln(1+d) / ln(1+d_max)
+    Log,
+    /// α(d) = (d / d_max)^2
+    Quad,
 }
 
-/// 纵深 d 对应的高斯标准差（像素）：σ(d) = FOG_SIGMA_MAX * α(d)。d = 0 时为 0（不模糊）。
+/// 可调雾化参数：曲线、最大纵深、近/远雾色、最大模糊标准差（16px 档位）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogParams {
+    pub curve: FogCurve,
+    pub d_max: f32,
+    pub near: [u8; 3],
+    pub far: [u8; 3],
+    pub sigma_max: f32,
+}
+
+impl Default for FogParams {
+    fn default() -> Self {
+        Self {
+            curve: FogCurve::Linear,
+            d_max: FOG_D_MAX,
+            near: [FOG_NEAR[0] as u8, FOG_NEAR[1] as u8, FOG_NEAR[2] as u8],
+            far: [FOG_FAR[0] as u8, FOG_FAR[1] as u8, FOG_FAR[2] as u8],
+            sigma_max: FOG_SIGMA_MAX,
+        }
+    }
+}
+
+/// 纵深 d 在指定曲线上的雾化系数：d ≤ 0 取 0，d ≥ d_max 取 1。
+#[inline]
+pub fn fog_alpha_curve(curve: FogCurve, depth: f32, d_max: f32) -> f32 {
+    if depth <= 0.0 || d_max <= 0.0 {
+        return 0.0;
+    }
+    let t = (depth / d_max).clamp(0.0, 1.0);
+    match curve {
+        FogCurve::Linear => t,
+        FogCurve::Log => (1.0 + depth.min(d_max)).ln() / (1.0 + d_max).ln(),
+        FogCurve::Quad => t * t,
+    }
+}
+
+/// 默认曲线（线性）下的雾化系数。
+#[inline]
+pub fn fog_alpha(depth: i32) -> f32 {
+    fog_alpha_curve(FogCurve::Linear, depth as f32, FOG_D_MAX)
+}
+
+/// 纵深 d 对应的高斯标准差（像素）：σ(d, tile_px) = sigma_max * α(d) * (tile_px / 16)。
+/// d = 0 时为 0（不模糊）。
 #[inline]
 pub fn fog_sigma(depth: i32) -> f32 {
     FOG_SIGMA_MAX * fog_alpha(depth)
+}
+
+/// 指定雾化参数与缩放档位下的高斯标准差（像素）。
+#[inline]
+pub fn fog_sigma_with_params(depth: i32, params: &FogParams, tile_px: u32) -> f32 {
+    params.sigma_max
+        * fog_alpha_curve(params.curve, depth as f32, params.d_max)
+        * ((tile_px as f32) / (TILE_PX as f32))
+}
+
+/// 查询从 `start_depth` 起沿投影射线的第一个可见命中（含透明块）。
+/// 用于 d=0 透明水叠加后方地形；与 `SliceCamera::sample` 同源，从近到远扫描。
+fn deeper_hit(
+    world: &core_world::VoxelWorld,
+    camera: &core_slice::SliceCamera,
+    u: i32,
+    v: i32,
+    start_depth: i32,
+) -> Option<core_slice::Sample> {
+    match camera.mode {
+        core_slice::SliceMode::Horizontal => {
+            let y_plane = camera.horizontal_plane_y();
+            (0..=(y_plane - start_depth).max(0)).rev().find_map(|y| {
+                let id = world.get_block(u, y, v);
+                core_slice::SliceCamera::is_projection_hit(id).then(|| core_slice::Sample {
+                    tile: id.atlas_tile(true),
+                    dim: (y_plane - y) > 0,
+                    depth: y_plane - y,
+                    world_pos: [u, y, v],
+                    block: id,
+                })
+            })
+        }
+        core_slice::SliceMode::Vertical => {
+            let y = -v;
+            let (t_plane, step) = match camera.facing {
+                core_slice::Facing::South => (camera.player[2], -1),
+                core_slice::Facing::West => (camera.player[0], 1),
+            };
+            (start_depth..core_slice::VERTICAL_SCAN_DEPTH).find_map(|i| {
+                let t = t_plane + step * i;
+                let pos = match camera.facing {
+                    core_slice::Facing::South => [u, y, t],
+                    core_slice::Facing::West => [t, y, u],
+                };
+                let id = world.get_block(pos[0], pos[1], pos[2]);
+                core_slice::SliceCamera::is_projection_hit(id).then(|| core_slice::Sample {
+                    tile: id.atlas_tile(false),
+                    dim: i > 0,
+                    depth: i,
+                    world_pos: pos,
+                    block: id,
+                })
+            })
+        }
+    }
 }
 
 /// 剖开面线框宽度（像素）：max(1, tile_px / 8)，随缩放加粗。
@@ -379,16 +485,17 @@ impl FrameBuffer {
     }
 
     /// 在投影画面之上叠加玩家碰撞体积（`player: Option<[f32; 3]>` = 足底中心浮点世界坐标），
-    /// 方便无头验收与调试。
-    /// `zoom` 传 Some((tile_px, half_w, half_h)) 时按运行时缩放绘制；None 保持旧 16px 行为。
+    /// 方便无头验收与调试。使用默认雾化参数（线性曲线、D_MAX=24、σ_max=2.5）。
+    /// `zoom` 传 Some((tile_px, half_w, half_h)) 时按运行时缩放绘制；None 沿用 `self.tile_px`。
     /// `half_w/half_h` 为相机中心格半径（与 `camera.screen_cell_to_plane` 一致），
     /// `zoom.1/zoom.2` 为当前视口与缩放对应的可见格半径。
     ///
-    /// 绘制流程（第四轮「以玩家平面为起点的投影、雾化与剖开面」）：
-    /// 1. 每格取 `camera.sample` 的命中块。`depth == 0` 的平面层命中块被剖开：
-    ///    内部纯黑，随后只画它真正邻接空气（平面内四邻居不是剖开块）的暴露边线（方块本色提亮，
-    ///    线宽 `cutout_line_width(tile_px)` 随缩放加粗）；`depth > 0` 的命中块按纵深做对数雾化
-    ///    （颜色向浅灰白淡出），并只对这些像素做可分离高斯模糊（σ 随 d 增大）。
+    /// 绘制流程（「以玩家平面为起点的投影、雾化与剖开面」）：
+    /// 1. 每格取 `camera.sample` 的命中块。仅 `depth == 0` 且 `is_solid()` 的实心块被剖开：
+    ///    内部纯黑，随后只画它真正邻接非剖开实心块（平面内四邻居）的暴露边线（方块本色提亮，
+    ///    线宽 `cutout_line_width(tile_px)` 随缩放加粗）；`d=0` 的透明块（水/梯/树苗/浆果丛）
+    ///    按图集绘制（水以半透明蓝叠加于后方地形），不画黑底与亮边；`depth > 0` 的所有命中块
+    ///    按纵深做雾化（颜色向浅灰白淡出）并只对这些像素做可分离高斯模糊（σ 随 d 和 tile_px 增大）。
     /// 2. 玩家碰撞体与物理同源（足底所在列、高 1.7 格、宽 0.6 格），恒为亮黄色实心正交投影：
     ///    水平 0.6×0.6 格小方块、垂直 0.6×1.7 格竖矩形；不再画遮挡态。
     /// 3. 选中框/斜线填充/掉落物/背包由调用方在其后叠加，不参与模糊。
@@ -403,7 +510,27 @@ impl FrameBuffer {
         player: Option<[f32; 3]>,
         zoom: Option<(u32, i32, i32)>,
     ) {
-        let (tile_px, view_half_w, view_half_h) = zoom.unwrap_or((TILE_PX, half_w, half_h));
+        self.draw_slice_with_fog(world, camera, half_w, half_h, atlas, player, zoom, None);
+    }
+
+    /// 与 `draw_slice_with_marker` 相同，但允许覆盖雾化/模糊参数（曲线、d_max、近/远雾色、σ_max）。
+    /// 供 game/settings 接线：把 `Settings` 的 `fog_curve`、`fog_d_max`、`fog_near`、`fog_far`、
+    /// `fog_sigma_max` 映射到 `FogParams` 后传入即可。
+    /// `zoom.0` 未传时沿用 `self.tile_px`；雾化 σ 随 `tile_px` 线性缩放。
+    pub fn draw_slice_with_fog(
+        &mut self,
+        world: &core_world::VoxelWorld,
+        camera: &core_slice::SliceCamera,
+        half_w: i32,
+        half_h: i32,
+        atlas: &[u8],
+        player: Option<[f32; 3]>,
+        zoom: Option<(u32, i32, i32)>,
+        fog: Option<FogParams>,
+    ) {
+        let params = fog.unwrap_or_default();
+        let (tile_px, view_half_w, view_half_h) =
+            zoom.unwrap_or((self.tile_px, half_w, half_h));
         let tile_px = clamp_tile_px(tile_px);
         let stride = (ATLAS_SIZE * 4) as usize;
         let tile = tile_px as usize;
@@ -415,63 +542,96 @@ impl FrameBuffer {
             return;
         }
 
-        // 第 1 步：逐屏幕格采样，收集命中块（图集 tile、纵深 d、是否平面层剖开块）。
+        // 第 1 步：逐屏幕格采样，收集命中块（图集 tile、纵深 d、是否实心剖开块）。
         // 像素画布只覆盖可见格区域；视口比 tile 网格大/小的边距像素保持 clear 的黑色。
         let cw = cols * tile;
         let ch = rows * tile;
-        let mut layer_tile: Vec<u16> = vec![0; cols * rows];
-        let mut layer_depth: Vec<i32> = vec![-1; cols * rows]; // -1 = 该列无命中
+        let mut layer_cutout: Vec<bool> = Vec::with_capacity(cols * rows);
         let mut hits: Vec<Option<core_slice::Sample>> = Vec::with_capacity(cols * rows);
         for sy in 0..rows {
             for sx in 0..cols {
                 let [u, v] = camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
                 let s = camera.sample(world, u, v);
-                let idx = sy * cols + sx;
-                if let Some(s) = s {
-                    layer_tile[idx] = s.tile;
-                    layer_depth[idx] = s.depth;
-                }
+                layer_cutout.push(matches!(s, Some(h) if h.depth == 0 && h.block.is_solid()));
                 hits.push(s);
             }
         }
 
-        // 第 2 步：按纵深做对数雾化。平面层（d=0）命中块被剖开：内部纯黑。
-        // 雾化后的颜色先写入 `fogged`（只含 d>0 的像素；其余保持 0）。
+        // 第 2 步：按纵深做雾化，得到每列的「最前可见层」。
+        // * `d=0` 且 `is_solid()`：实心剖开块，内部纯黑（不写 fogged）；
+        // * `d=0` 且透明（水/梯/树苗/浆果丛）：按图集绘制；水以半透明蓝叠加于后方地形；
+        // * `d>0`：所有命中块（含透明块）按纵深雾化，之后参与高斯模糊。
+        // `front[idx] != 0` 表示该列有可见图集像素（d=0 透明或 d>0 命中）。
         let mut fogged: Vec<f32> = vec![0.0; cw * ch * 3];
+        let mut front: Vec<u8> = vec![0; cols * rows];
         let mut blurred_mask: Vec<bool> = vec![false; cols * rows];
         for sy in 0..rows {
             for sx in 0..cols {
                 let idx = sy * cols + sx;
                 let Some(s) = hits[idx] else { continue };
-                if s.depth <= 0 {
-                    continue; // 平面层：剖开，内部纯黑
-                }
-                blurred_mask[idx] = true;
-                let alpha = fog_alpha(s.depth);
-                let t = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
-                let px = (t % ATLAS_COLS) as usize * TILE_PX as usize;
-                let py = (t / ATLAS_COLS) as usize * TILE_PX as usize;
-                for dy in 0..tile {
-                    for dx in 0..tile {
-                        let ai = (py + dy * TILE_PX as usize / tile) * stride
-                            + (px + dx * TILE_PX as usize / tile) * 4;
-                        let ox = sx * tile + dx;
-                        let oy = sy * tile + dy;
-                        let o = (oy * cw + ox) * 3;
-                        for c in 0..3 {
-                            let base = atlas[ai + c] as f32;
-                            let fog_c = FOG_NEAR[c] + (FOG_FAR[c] - FOG_NEAR[c]) * alpha;
-                            fogged[o + c] = base + (fog_c - base) * alpha;
+                // 若平面层为透明水，先把后方第一命中（d>0）作为底色写入，再叠加水。
+                // 若平面层为实心剖开块，整格保持纯黑，不写后方地形；其它情况只画 s 本身。
+                let background = if s.depth == 0
+                    && !s.block.is_solid()
+                    && s.block == core_world::BlockId::Water
+                {
+                    let [u, v] = camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
+                    deeper_hit(world, camera, u, v, 1)
+                } else {
+                    None
+                };
+                let layers = background.into_iter().chain(std::iter::once(s));
+                for s in layers {
+                    let solid = s.block.is_solid();
+                    let draw_atlas = s.depth > 0 || !solid;
+                    front[idx] = u8::from(draw_atlas);
+                    if !draw_atlas {
+                        continue; // 实心剖开块：内部纯黑
+                    }
+                    blurred_mask[idx] = s.depth > 0;
+                    let alpha = if s.depth > 0 {
+                        fog_alpha_curve(params.curve, s.depth as f32, params.d_max)
+                    } else {
+                        0.0
+                    };
+                    let fog_c = [
+                        params.near[0] as f32 + (params.far[0] as f32 - params.near[0] as f32) * alpha,
+                        params.near[1] as f32 + (params.far[1] as f32 - params.near[1] as f32) * alpha,
+                        params.near[2] as f32 + (params.far[2] as f32 - params.near[2] as f32) * alpha,
+                    ];
+                    let blend = if s.depth == 0 && s.block == core_world::BlockId::Water {
+                        0.65
+                    } else {
+                        1.0
+                    };
+                    let t = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
+                    let px = (t % ATLAS_COLS) as usize * TILE_PX as usize;
+                    let py = (t / ATLAS_COLS) as usize * TILE_PX as usize;
+                    for dy in 0..tile {
+                        for dx in 0..tile {
+                            let ai = (py + dy * TILE_PX as usize / tile) * stride
+                                + (px + dx * TILE_PX as usize / tile) * 4;
+                            let ox = sx * tile + dx;
+                            let oy = sy * tile + dy;
+                            let o = (oy * cw + ox) * 3;
+                            for c in 0..3 {
+                                let base = atlas[ai + c] as f32;
+                                let col = base + (fog_c[c] - base) * alpha;
+                                fogged[o + c] = if blend < 1.0 {
+                                    col * blend + fogged[o + c] * (1.0 - blend)
+                                } else {
+                                    col
+                                };
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 第 3 步：只对雾化地形做高斯模糊。σ 随该格纵深 d 增大（按像素权重），
+        // 第 3 步：只对雾化地形做高斯模糊。σ 随该格纵深 d 与 tile_px 增大（按像素权重），
         // 可分离两遍：先水平、后垂直。邻域采样源是第 2 步的 `fogged`（剖开格/无命中格为黑 0）。
-        // 只处理存在 d>0 命中的屏幕格；剖开格（d=0）与玩家/选中框不参与。
-        let sigma_max = FOG_SIGMA_MAX * ((tile as f32) / (TILE_PX as f32)); // 随缩放加粗 σ
+        // 只处理存在 d>0 命中的屏幕格；剖开格（d=0 实心）与玩家/选中框不参与。
         let any_blur = blurred_mask.iter().any(|&b| b);
         if any_blur {
             let mut tmp: Vec<f32> = vec![0.0; cw * ch * 3];
@@ -483,8 +643,7 @@ impl FrameBuffer {
                     if s.depth <= 0 {
                         continue;
                     }
-                    let alpha = fog_alpha(s.depth);
-                    let sigma = (sigma_max * alpha).max(0.0);
+                    let sigma = fog_sigma_with_params(s.depth, &params, tile_px).max(0.0);
                     if sigma <= 0.0 {
                         for dy in 0..tile {
                             let oy = sy * tile + dy;
@@ -534,8 +693,7 @@ impl FrameBuffer {
                     if s.depth <= 0 {
                         continue;
                     }
-                    let alpha = fog_alpha(s.depth);
-                    let sigma = (sigma_max * alpha).max(0.0);
+                    let sigma = fog_sigma_with_params(s.depth, &params, tile_px).max(0.0);
                     if sigma <= 0.0 {
                         continue;
                     }
@@ -571,11 +729,12 @@ impl FrameBuffer {
             }
         }
 
-        // 第 4 步：把雾化+模糊后的地形写入 RGB 缓冲（只写有 d>0 命中的屏幕格；剖开格与无命中格保持黑色）。
+        // 第 4 步：把雾化+模糊后的地形写入 RGB 缓冲
+        // （只写有可见图集的屏幕格：d>0 命中与 d=0 透明块；实心剖开格与无命中格保持黑色）。
         for sy in 0..rows {
             for sx in 0..cols {
                 let idx = sy * cols + sx;
-                if !blurred_mask[idx] {
+                if front[idx] == 0 {
                     continue;
                 }
                 for dy in 0..tile {
@@ -598,22 +757,23 @@ impl FrameBuffer {
             }
         }
 
-        // 第 5 步：平面层（d=0）剖开块的暴露面线框。
-        // 内部已经是黑色（clear/未写）。某边暴露 = 平面内该方向邻居不是剖开块
+        // 第 5 步：平面层（d=0）实心剖开块的暴露面线框。
+        // 内部已经是黑色（clear/未写）。某边暴露 = 平面内该方向邻居不是实心剖开块
         // （空气/水/梯子/树苗/越界，或该列无命中）。线色 = 该方块图集 tile 平均色 × 1.45。
         let line_w = cutout_line_width(tile_px);
         let is_cutout = |u: i32, v: i32| -> bool {
-            let [mu, mv] = camera.screen_cell_to_plane(u, v, half_w, half_h);
-            // 屏幕格 (u,v) 处的采样是否为 depth==0 的平面层剖开块。
-            matches!(camera.sample(world, mu, mv), Some(s) if s.depth == 0)
+            if u < 0 || u >= cols as i32 || v < 0 || v >= rows as i32 {
+                return false;
+            }
+            layer_cutout[(v as usize) * cols + (u as usize)]
         };
         for sy in 0..rows {
             for sx in 0..cols {
                 let idx = sy * cols + sx;
-                if layer_depth[idx] != 0 {
+                if !layer_cutout[idx] {
                     continue;
                 }
-                let tile_id = layer_tile[idx] as u32 % (ATLAS_COLS * ATLAS_ROWS);
+                let tile_id = hits[idx].unwrap().tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
                 let px = (tile_id % ATLAS_COLS) as usize * TILE_PX as usize;
                 let py = (tile_id / ATLAS_COLS) as usize * TILE_PX as usize;
                 let mut sum = [0u32; 3];
@@ -693,8 +853,8 @@ impl FrameBuffer {
                 core_slice::SliceMode::Horizontal => (cx as f32 + 0.5, cz as f32 + 0.5, 0.0, 0.0),
                 core_slice::SliceMode::Vertical => {
                     let axis = match camera.facing {
-                        core_slice::Facing::South | core_slice::Facing::North => cx as f32 + 0.5,
-                        core_slice::Facing::East | core_slice::Facing::West => cz as f32 + 0.5,
+                        core_slice::Facing::South => cx as f32 + 0.5,
+                        core_slice::Facing::West => cz as f32 + 0.5,
                     };
                     (axis, 0.0, -(py + PLAYER_HEIGHT), -py)
                 }
@@ -858,15 +1018,18 @@ mod tests {
     #[test]
     fn zoom_clamp_and_step_bounds() {
         assert_eq!(clamp_tile_px(0), MIN_TILE_PX);
-        assert_eq!(clamp_tile_px(10), MIN_TILE_PX);
+        assert_eq!(MIN_TILE_PX, 16, "one block must be at least 16x16 px");
+        assert_eq!(clamp_tile_px(8), MIN_TILE_PX);
+        assert_eq!(clamp_tile_px(15), MIN_TILE_PX);
         assert_eq!(clamp_tile_px(DEFAULT_TILE_PX), DEFAULT_TILE_PX);
         assert_eq!(clamp_tile_px(999), MAX_TILE_PX);
         assert_eq!(zoom_factor(DEFAULT_TILE_PX), 1.0);
         assert_eq!(zoom_factor(MAX_TILE_PX), 3.0);
         assert_eq!(zoom_step(DEFAULT_TILE_PX, 1), 20);
-        assert_eq!(zoom_step(DEFAULT_TILE_PX, -1), 12);
+        assert_eq!(zoom_step(DEFAULT_TILE_PX, -1), DEFAULT_TILE_PX, "zoom only magnifies");
         assert_eq!(zoom_step(MIN_TILE_PX, -100), MIN_TILE_PX);
         assert_eq!(zoom_step(MAX_TILE_PX, 100), MAX_TILE_PX);
+        assert_eq!(zoom_step(20, -10), MIN_TILE_PX);
         // 量化保证任意档位都落在合法集合内
         for px in 0..=128 {
             let c = clamp_tile_px(px);
@@ -894,7 +1057,7 @@ mod tests {
 
     #[test]
     fn viewport_half_extents_shrink_when_zooming_in() {
-        assert_eq!(viewport_half_extents(960, 576, 8), (60, 36));
+        assert_eq!(viewport_half_extents(960, 576, 8), (30, 18), "clamped to 16px min");
         assert_eq!(viewport_half_extents(960, 576, 16), (30, 18));
         assert_eq!(viewport_half_extents(960, 576, 48), (10, 6));
         assert_eq!(viewport_half_extents(0, 0, 16), (1, 1));
@@ -927,6 +1090,8 @@ mod tests {
         assert_eq!(fb.rgb.len(), len);
         assert_eq!(fb.tile_px, 32);
         assert_eq!(fb.half_extents(), (15, 9));
+        fb.resize(960, 576, 8);
+        assert_eq!(fb.tile_px, MIN_TILE_PX, "cannot shrink below 16px");
         fb.resize(100, 80, 32);
         assert_eq!((fb.width, fb.height), (100, 80));
         assert_eq!(fb.rgb.len(), 100 * 80 * 3);
@@ -995,12 +1160,12 @@ mod tests {
     }
 
     /// 与第 2 步同源的雾化像素（不含高斯模糊；测试取大片均匀区域中心，边界影响可忽略）。
-    fn fogged_pixel(base: [u8; 3], depth: i32) -> [u8; 3] {
-        let a = fog_alpha(depth);
+    fn fogged_pixel(base: [u8; 3], depth: i32, params: &FogParams) -> [u8; 3] {
+        let a = fog_alpha_curve(params.curve, depth as f32, params.d_max);
         let fog_c = [
-            FOG_NEAR[0] + (FOG_FAR[0] - FOG_NEAR[0]) * a,
-            FOG_NEAR[1] + (FOG_FAR[1] - FOG_NEAR[1]) * a,
-            FOG_NEAR[2] + (FOG_FAR[2] - FOG_NEAR[2]) * a,
+            params.near[0] as f32 + (params.far[0] as f32 - params.near[0] as f32) * a,
+            params.near[1] as f32 + (params.far[1] as f32 - params.near[1] as f32) * a,
+            params.near[2] as f32 + (params.far[2] as f32 - params.near[2] as f32) * a,
         ];
         [
             (base[0] as f32 + (fog_c[0] - base[0] as f32) * a).round().clamp(0.0, 255.0) as u8,
@@ -1021,10 +1186,15 @@ mod tests {
     }
 
     #[test]
-    fn fog_curve_is_logarithmic_and_sigma_scales_with_depth() {
+    fn fog_curve_default_is_linear_and_all_curves_have_exact_endpoints() {
+        assert_eq!(FOG_D_MAX, 24.0);
+        assert_eq!(FOG_SIGMA_MAX, 2.5);
+        assert_eq!(FOG_NEAR, [170.0, 170.0, 170.0]);
+        assert_eq!(FOG_FAR, [245.0, 245.0, 245.0]);
+        assert_eq!(FogParams::default().curve, FogCurve::Linear);
         assert_eq!(fog_alpha(0), 0.0);
-        assert!((fog_alpha(1) - 2.0_f32.ln() / 25.0_f32.ln()).abs() < 1e-6);
-        assert!((fog_alpha(12) - 13.0_f32.ln() / 25.0_f32.ln()).abs() < 1e-6);
+        assert!((fog_alpha(1) - 1.0 / 24.0).abs() < 1e-6);
+        assert!((fog_alpha(12) - 0.5).abs() < 1e-6);
         assert_eq!(fog_alpha(24), 1.0);
         assert_eq!(fog_alpha(100), 1.0);
         assert_eq!(fog_sigma(0), 0.0);
@@ -1035,6 +1205,26 @@ mod tests {
             assert!(a > prev);
             prev = a;
         }
+        // 线性 / 对数 / 二次三条曲线的端点与严格单调性
+        for curve in [FogCurve::Linear, FogCurve::Log, FogCurve::Quad] {
+            assert_eq!(fog_alpha_curve(curve, -1.0, 24.0), 0.0);
+            assert_eq!(fog_alpha_curve(curve, 0.0, 24.0), 0.0);
+            assert_eq!(fog_alpha_curve(curve, 24.0, 24.0), 1.0);
+            assert_eq!(fog_alpha_curve(curve, 100.0, 24.0), 1.0);
+            let mut prev = 0.0;
+            for i in 1..=100 {
+                let a = fog_alpha_curve(curve, i as f32 * 24.0 / 100.0, 24.0);
+                assert!(a > prev, "{curve:?} must be strictly increasing");
+                assert!((0.0..=1.0).contains(&a));
+                prev = a;
+            }
+        }
+        // 中点形状区分：线性 0.5、对数 > 0.5（与 game::settings::FogCurve::Log 同式）、二次 0.25
+        assert!((fog_alpha_curve(FogCurve::Linear, 12.0, 24.0) - 0.5).abs() < 1e-6);
+        assert!((fog_alpha_curve(FogCurve::Log, 12.0, 24.0) - 13.0_f32.ln() / 25.0_f32.ln()).abs() < 1e-5);
+        assert!(fog_alpha_curve(FogCurve::Log, 12.0, 24.0) > 0.5);
+        assert!((fog_alpha_curve(FogCurve::Quad, 12.0, 24.0) - 0.25).abs() < 1e-6);
+
         assert_eq!(cutout_line_width(16), 2);
         assert_eq!(cutout_line_width(32), 4);
         assert_eq!(hatch_spacing(16), 5);
@@ -1077,13 +1267,13 @@ mod tests {
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8);
         assert_near(
             fb_px(&fb, gcell[0] as usize * 16 + 8, gcell[1] as usize * 16 + 8),
-            fogged_pixel(stone, 8),
+            fogged_pixel(stone, 8, &FogParams::default()),
             3,
             "fogged ground at depth 8",
         );
         // 朝向不影响俯视画面（仅 cave_mode 提示）
         let before = fb.rgb.clone();
-        for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
+        for facing in [Facing::South, Facing::West] {
             cam.facing = facing;
             cam.sync_to_player();
             fb.draw_slice(&world, &cam, 8, 6, &atlas);
@@ -1127,7 +1317,7 @@ mod tests {
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8);
         assert_near(
             fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
-            fogged_pixel(stone, 3),
+            fogged_pixel(stone, 3, &FogParams::default()),
             3,
             "fogged stone at depth 3",
         );
@@ -1253,6 +1443,156 @@ mod tests {
             let mut big = FrameBuffer::with_tile_px(512, 384, 32);
             big.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), Some((32, 8, 6)));
             assert!(big.rgb.iter().any(|&b| b != 0), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn transparent_blocks_at_cutout_layer_draw_atlas_without_black_or_bright_edges() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        // 平面层 z=0：x=-3..=3 为实体木板，x=0 为透明水；后方 z=-3 为石头。
+        for x in -3..=3 {
+            for y in 4..=9 {
+                world.set_block(x, y, 0, BlockId::Plank);
+            }
+        }
+        for x in -5..=5 {
+            for y in 4..=9 {
+                world.set_block(x, y, -3, BlockId::Stone);
+            }
+        }
+        world.set_block(0, 6, 0, BlockId::Water);
+        let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
+        let mut fb = FrameBuffer::new(256, 192);
+        fb.draw_slice(&world, &cam, 8, 6, &atlas);
+
+        let [u, v] = cam.world_to_plane(0, 6, 0).unwrap();
+        let cell = cam.plane_to_screen_cell(u, v, 8, 6);
+        let water_center = atlas_px(&atlas, BlockId::Water.atlas_tile(false), 8, 8);
+        // 水在 d=0 以 0.65 不透明度叠加于后方地形（先写背景，再写前景）。
+        let stone_behind = fogged_pixel(
+            atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8),
+            3,
+            &FogParams::default(),
+        );
+        let expected_water = [
+            (water_center[0] as f32 * 0.65 + stone_behind[0] as f32 * 0.35).round() as u8,
+            (water_center[1] as f32 * 0.65 + stone_behind[1] as f32 * 0.35).round() as u8,
+            (water_center[2] as f32 * 0.65 + stone_behind[2] as f32 * 0.35).round() as u8,
+        ];
+        assert_near(
+            fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
+            expected_water,
+            4,
+            "d=0 transparent water blends over fogged terrain behind, not black"
+        );
+        assert_ne!(
+            fb_px(&fb, cell[0] as usize * 16, cell[1] as usize * 16 + 8),
+            expected_line_color(&atlas, BlockId::Water.atlas_tile(false)),
+            "d=0 transparent block has no bright cutout edge"
+        );
+        // 相邻实心剖开块朝水的一侧是暴露边，仍画提亮线。
+        let [pu, pv] = cam.world_to_plane(-1, 6, 0).unwrap();
+        let pcell = cam.plane_to_screen_cell(pu, pv, 8, 6);
+        let plank_line = expected_line_color(&atlas, BlockId::Plank.atlas_tile(false));
+        assert_eq!(
+            fb_px(&fb, pcell[0] as usize * 16 + 15, pcell[1] as usize * 16 + 8),
+            plank_line,
+            "solid cutout neighbor edge facing water is exposed"
+        );
+    }
+
+    #[test]
+    fn transparent_blocks_at_depth_are_fogged_and_blurred() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        // 平面层 z=0 全空；z=-3 是一大片水（d=3，透明命中，须参与雾化/模糊）。
+        for x in -6..=6 {
+            for y in 2..=10 {
+                world.set_block(x, y, -3, BlockId::Water);
+            }
+        }
+        let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
+        let mut fb = FrameBuffer::new(256, 192);
+        fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(FogParams {
+            sigma_max: 0.0,
+            ..FogParams::default()
+        }));
+        let [u, v] = cam.world_to_plane(0, 6, -3).unwrap();
+        let cell = cam.plane_to_screen_cell(u, v, 8, 6);
+        let water = atlas_px(&atlas, BlockId::Water.atlas_tile(false), 8, 8);
+        let expected = fogged_pixel(water, 3, &FogParams::default());
+        assert_near(
+            fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
+            expected,
+            3,
+            "d>0 transparent block is fogged like solid terrain",
+        );
+        // sigma_max > 0 时应产生跨格模糊（与 0 sigma 的画面不同）。
+        let no_blur = fb.rgb.clone();
+        fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(FogParams::default()));
+        assert_ne!(fb.rgb, no_blur, "d>0 transparent block participates in gaussian blur");
+    }
+
+    #[test]
+    fn fog_params_override_curve_and_colors() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        for x in -6..=6 {
+            for y in 2..=10 {
+                world.set_block(x, y, -6, BlockId::Stone);
+            }
+        }
+        let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
+        let params = FogParams {
+            curve: FogCurve::Quad,
+            d_max: 12.0,
+            near: [10, 20, 30],
+            far: [200, 210, 220],
+            sigma_max: 0.0,
+        };
+        let mut fb = FrameBuffer::new(256, 192);
+        fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(params));
+        let [u, v] = cam.world_to_plane(0, 6, -6).unwrap();
+        let cell = cam.plane_to_screen_cell(u, v, 8, 6);
+        let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8);
+        assert_near(
+            fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
+            fogged_pixel(stone, 6, &params),
+            3,
+            "overridden quad curve/d_max/near/far applied",
+        );
+    }
+
+    #[test]
+    fn player_marker_is_always_yellow_at_scaled_tile_px() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        for x in -6..=6 {
+            for z in -6..=6 {
+                world.set_block(x, 3, z, BlockId::Stone);
+            }
+        }
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
+        for tile_px in [16u32, 32, 48] {
+            let (hw, hh) = viewport_half_extents(512, 384, tile_px);
+            let mut fb = FrameBuffer::with_tile_px(512, 384, tile_px);
+            fb.draw_slice_with_marker(&world, &cam, hw, hh, &atlas, Some([0.5, 6.0, 0.5]), None);
+            let [sx, sy] = cam.plane_to_screen_cell(0, 0, hw, hh);
+            let cx = sx as usize * tile_px as usize + tile_px as usize / 2;
+            let cy = sy as usize * tile_px as usize + tile_px as usize / 2;
+            assert_eq!(fb_px(&fb, cx, cy), [255, 220, 80], "tile_px={tile_px}: yellow solid");
+            // 0.6 格宽：中心 ±0.3*tile_px，格内距中心 0.4*tile_px 处应在碰撞体外。
+            let outside = cx - (tile_px as f32 * 0.4) as usize;
+            assert_ne!(fb_px(&fb, outside, cy), [255, 220, 80], "tile_px={tile_px}: 0.6 width");
         }
     }
 }

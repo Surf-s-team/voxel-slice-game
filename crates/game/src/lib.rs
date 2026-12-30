@@ -4,7 +4,7 @@ pub const PLAYER_HALF_W: f32 = 0.3;
 pub const PLAYER_HEIGHT: f32 = 1.7;
 pub const MOVE_SPEED: f32 = 4.5; // 格/秒
 pub const GRAVITY: f32 = 14.0;   // 格/秒²
-pub const JUMP_SPEED: f32 = 8.0; // 格/秒
+pub const JUMP_SPEED: f32 = 5.2915; // 格/秒；v²/(2g) ≈ 1.0 格
 pub const TERMINAL_VY: f32 = -24.0;
 pub const STEP_HEIGHT: f32 = 1.25; // 自动跨 1 格台阶的最大抬升高度
 /// 玩家可操作方块的半径（格）：操作中心到目标方块 AABB 最近点的 3D 距离 <= REACH_RADIUS。
@@ -21,6 +21,8 @@ use core_gen::GenConfig;
 pub mod drop;
 pub mod hud;
 pub mod inventory;
+pub mod settings;
+pub mod settings_ui;
 
 use core_slice::{Facing, SliceCamera, SliceMode};
 use core_world::{BlockId, VoxelWorld};
@@ -351,14 +353,9 @@ impl Game {
             };
             self.camera.set_mode(m);
         }
-        // R 旋转：按方位逆时针换到下一个相机侧（南 → 西 → 北 → 东 → 南）。
+        // R 旋转：只在「从下往上」(South，视线朝 −Z) 与「从左往右」(West，视线朝 +X) 之间切换。
         if self.input.just_pressed(Action::RotateFacing) {
-            self.camera.facing = match self.camera.facing {
-                Facing::South => Facing::West,
-                Facing::West => Facing::North,
-                Facing::North => Facing::East,
-                Facing::East => Facing::South,
-            };
+            self.camera.facing = self.camera.facing.next_facing();
         }
         // SliceUp / SliceDown 已废弃：不存在剖切面或楼层偏移，投影结果只由世界本身决定。
         if self.input.just_pressed(Action::SelectPrev) {
@@ -382,8 +379,6 @@ impl Game {
             // 泰拉瑞亚式：A/D 沿当前水平轴移动，W/S 爬梯
             match self.camera.facing {
                 Facing::South => (ix as f32 * speed, 0.0),
-                Facing::North => (-ix as f32 * speed, 0.0),
-                Facing::East => (0.0, ix as f32 * speed),
                 Facing::West => (0.0, -ix as f32 * speed),
             }
         };
@@ -1236,7 +1231,7 @@ mod tests {
         const HW: i32 = 30;
         const HH: i32 = 18;
         for mode in [SliceMode::Horizontal, SliceMode::Vertical] {
-            for facing in [Facing::South, Facing::North, Facing::East, Facing::West] {
+            for facing in [Facing::South, Facing::West] {
                 let mut g = ground_game();
                 g.camera.facing = facing;
                 g.camera.set_mode(mode);
@@ -1252,8 +1247,6 @@ mod tests {
                         // 在玩家所在深度放一块石头（成为第一命中），并在其身后 2 格再放一块（挖掉近块后的新命中）。
                         let far = match facing {
                             Facing::South => [0, 8, -2],
-                            Facing::North => [0, 8, 2],
-                            Facing::East => [-2, 8, 0],
                             Facing::West => [2, 8, 0],
                         };
                         g.world.set_block(far[0], far[1], far[2], BlockId::Stone);
@@ -1339,19 +1332,19 @@ mod tests {
         // 垂面：从玩家深度层向世界内部扫描，取该射线第一命中块；相机一侧的实体不可见
         let mut g2 = ground_game();
         g2.camera.set_mode(SliceMode::Vertical);
-        g2.camera.facing = Facing::North; // 相机在北侧 (−Z) 向南 (+Z) 看，向内 = +Z
+        g2.camera.facing = Facing::West; // 从左往右：视线朝 +X，向内 = +X
         g2.camera.sync_to_player();
-        for z in -64..=64 {
-            g2.world.set_block(3, 7, z, BlockId::Air);
+        for x in -64..=64 {
+            g2.world.set_block(x, 7, 3, BlockId::Air);
         }
-        g2.world.set_block(3, 7, 3, BlockId::Stone); // 玩家深度层 z=0 以内 3 层
-        g2.world.set_block(3, 7, -5, BlockId::Cobble); // 相机一侧（z<0）→ 不可见
+        g2.world.set_block(3, 7, 3, BlockId::Stone); // 玩家深度层 x=0 以内 3 层
+        g2.world.set_block(-5, 7, 3, BlockId::Cobble); // 相机一侧（x<0）→ 不可见
         let [u, v] = g2.camera.world_to_plane(3, 7, 3).unwrap();
         let [sx, sy] = g2.camera.plane_to_screen_cell(u, v, HW, HH);
         assert_eq!(g2.target_from_screen_cell(sx, sy, HW, HH), [3, 7, 3], "camera-side cobble is ignored");
         // 玩家深度层本身放一块：它成为第一命中（depth 0），挡住更深的石头
-        g2.world.set_block(3, 7, 0, BlockId::Plank);
-        assert_eq!(g2.target_from_screen_cell(sx, sy, HW, HH), [3, 7, 0], "player depth layer is the projection plane");
+        g2.world.set_block(0, 7, 3, BlockId::Plank);
+        assert_eq!(g2.target_from_screen_cell(sx, sy, HW, HH), [0, 7, 3], "player depth layer is the projection plane");
     }
 
     fn hotbar_snapshot(g: &Game) -> Vec<(BlockId, u16)> {
@@ -1493,8 +1486,8 @@ mod tests {
             if mode == SliceMode::Vertical {
                 // 垂直投影：屏幕中心行 v 对应世界 y=8（玩家头 6+2），先在该高度放石头作为第一命中
                 let side = match g.camera.facing {
-                    Facing::South | Facing::North => [near_pos[0], 8, 0],
-                    Facing::East | Facing::West => [0, 8, near_pos[2]],
+                    Facing::South => [near_pos[0], 8, 0],
+                    Facing::West => [0, 8, near_pos[2]],
                 };
                 g.world.set_block(side[0], side[1], side[2], BlockId::Stone);
                 let near_pos = g.target_from_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
