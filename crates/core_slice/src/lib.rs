@@ -3,12 +3,13 @@
 //!
 //! 两种视图都是从世界外侧向内看的「有向正交投影」，投影平面**以玩家为起点**：
 //!
-//! * 水平模式（俯视，D1）：投影平面与操作平面合一，是玩家**脚下支撑层**
-//!   `y_plane = y_op = player[1] - 1`。整片平面贯穿所有屏幕列：
+//! * 水平模式（俯视，D1/D3）：投影平面与操作平面合一，是玩家**当前所在格层**
+//!   `y_plane = y_op = player[1]`（玩家一格高，只占这一层）。整片平面贯穿所有屏幕列：
 //!   对每一列从 `y_plane` 向下（−Y，远离天空相机）扫描到 y = 0，取第一个**可见命中块**
-//!   （`is_projection_hit`，即 `id != BlockId::Air`）。玩家身体层、头层及更高处的方块
-//!   （树冠、洞顶、玩家在地下时的地表）不显示、不遮挡；玩家碰撞体与脚下地面同层。
-//!   `depth = y_plane - hit_y`（0 = 正好在平面层，即被剖开的方块）。
+//!   （`is_projection_hit`，即 `id != BlockId::Air`）。高于本层的方块（树冠、洞顶、玩家
+//!   地下时的地表）不显示、不遮挡；玩家碰撞体就在本层。脚下地面通常在 `y = player[1] - 1`，
+//!   即 `depth = 1`（非本层，按 OFF_PLANE_SHADE 压暗）。
+//!   `depth = y_plane - hit_y`（0 = 正好在本层，按材质原色 + 倒角绘制）。
 //!
 //! * 垂直模式（侧视）：相机悬在命名方位那一侧的世界之外，朝世界内部水平看。
 //!
@@ -125,21 +126,18 @@ impl SliceCamera {
         self.cave_mode = false;
     }
 
-    /// 水平俯视的投影平面层（D1）：玩家脚下支撑层 `player[1] - 1`
-    /// （`player[1]` 是足底格坐标）。与 `operation_plane_y()` 水平模式一致。
+    /// 水平俯视的投影平面层（第九轮 D3）：玩家身体所在格层 `player[1]`
+    /// （`player[1]` 是足底格坐标，玩家一格高只占这一层）。
+    /// 与 `operation_plane_y()` 水平模式一致；脚下地面在 `depth = 1`（非本层）。
     #[inline]
     pub fn horizontal_plane_y(&self) -> i32 {
-        self.player[1] - 1
+        self.player[1]
     }
 
-    /// 平面操作（D2）所在的水平支撑层：玩家脚下 `player[1] - 1`。
-    /// 水平模式与投影平面层 `horizontal_plane_y()` 一致；垂面模式不使用此值，返回 `player[1]`。
+    /// 平面操作（D2/D3）所在层：玩家当前格层 `player[1]`（水平与垂直统一）。
     #[inline]
     pub fn operation_plane_y(&self) -> i32 {
-        match self.mode {
-            SliceMode::Horizontal => self.player[1] - 1,
-            SliceMode::Vertical => self.player[1],
-        }
+        self.player[1]
     }
 
     /// 垂直侧视的投影平面层：玩家所在深度（South 为 z，West 为 x）。
@@ -151,8 +149,8 @@ impl SliceCamera {
         }
     }
 
-    /// 目标世界格是否位于「本平面」（D2）：
-    /// 水平为脚下支撑层 `y == operation_plane_y()`（与水平投影平面同层）；
+    /// 目标世界格是否位于「本平面」（D2/D3）：
+    /// 水平为本层 `y == operation_plane_y()`（玩家所在格层，与水平投影平面同层）；
     /// 垂直为玩家所在深度层（South `z == player[2]`、West `x == player[0]`），不限 y。
     #[inline]
     pub fn is_in_operation_plane(&self, pos: [i32; 3]) -> bool {
@@ -211,9 +209,9 @@ impl SliceCamera {
         self.cave_mode && self.mode == SliceMode::Horizontal
     }
 
-    /// 水平模式单列 (x,z) 的命中方块：从玩家脚下支撑层 `y_plane = y_op`
+    /// 水平模式单列 (x,z) 的命中方块：从本层 `y_plane = player[1]`（D3）
     /// 向下扫描到 y = 0，返回第一个非空气块的 (y, BlockId)。
-    /// 该层以上（含玩家身体/头层）的方块不参与。仅水平模式有效。
+    /// 该层以上的方块不参与。仅水平模式有效。
     /// 统一供 `sample` 与交互使用，保证「所见即所挖」。
     pub fn visible_block_in_column(
         &self,
@@ -257,7 +255,7 @@ impl SliceCamera {
     }
 
     /// 平面格 (u,v) 对应的世界格（不一定是实体块）：
-    /// * HORIZONTAL：脚下支撑层（投影平面层）上的格 `[u, y_plane, v]`；
+    /// * HORIZONTAL：本层（玩家所在格层 `player[1]`）上的格 `[u, y_plane, v]`；
     /// * VERTICAL：玩家深度层（平面层）上的格——
     ///   South `[u, -v, pz]`、West `[px, -v, u]`。
     /// 实际可见的命中块请用 `sample(world, u, v)`。
@@ -501,11 +499,11 @@ mod tests {
     #[test]
     fn horizontal_projection_roundtrip() {
         let cam = SliceCamera::new(SliceMode::Horizontal, [10, 5, -3]);
-        // 水平投影/操作平面合一 = 玩家脚下支撑层 y = player[1] - 1 = 4
-        assert_eq!(cam.horizontal_plane_y(), 4);
-        assert_eq!(cam.operation_plane_y(), 4);
+        // 水平投影/操作平面合一 = 玩家当前格层 y = player[1] = 5（D3）
+        assert_eq!(cam.horizontal_plane_y(), 5);
+        assert_eq!(cam.operation_plane_y(), 5);
         let w = cam.plane_to_world(7, -2);
-        assert_eq!(w, [7, 4, -2]);
+        assert_eq!(w, [7, 5, -2]);
         assert_eq!(cam.ray_depth(w), 0);
         assert_eq!(cam.plane_cell_from_plane_coord(7, -2), w);
         assert!(cam.is_in_operation_plane(w));
@@ -521,7 +519,7 @@ mod tests {
             c.sync_to_player();
             assert_eq!(c.center, [10, -3], "{facing:?}");
             assert_eq!(c.world_to_plane(7, 9, -2), Some([7, -2]), "{facing:?}");
-            assert_eq!(c.horizontal_plane_y(), 4, "{facing:?}");
+            assert_eq!(c.horizontal_plane_y(), 5, "{facing:?}");
         }
     }
 
@@ -534,46 +532,60 @@ mod tests {
         world.set_block(3, 6, 5, BlockId::Stone);
         world.set_block(3, 8, 5, BlockId::Leaves);
 
-        // 玩家足底 y=4 → 脚下层 y_plane=3：玩家所在层 y=4 的草、y=6 的石头均不遮挡；
-        // 命中 y=3 的土，depth=0（本层）。
+        // 玩家所在层 y=4 → y_plane=4（D3 玩家当前平面）：命中 y=4 的草，depth=0；
+        // y=6 的石头、y=8 的树叶在本层上方，不遮挡。
         let cam = SliceCamera::new(SliceMode::Horizontal, [3, 4, 5]);
         let s = cam.sample(&world, 3, 5).unwrap();
-        assert_eq!(s.block, BlockId::Dirt);
-        assert_eq!(s.world_pos, [3, 3, 5]);
-        assert_eq!(s.tile, BlockId::Dirt.atlas_tile(true));
+        assert_eq!(s.block, BlockId::Grass);
+        assert_eq!(s.world_pos, [3, 4, 5]);
+        assert_eq!(s.tile, BlockId::Grass.atlas_tile(true));
         assert_eq!(s.depth, 0);
         assert!(!s.dim);
-        assert_eq!(cam.visible_block_in_column(&world, 3, 5), Some((3, BlockId::Dirt)));
+        assert_eq!(cam.visible_block_in_column(&world, 3, 5), Some((4, BlockId::Grass)));
 
-        // 玩家足底 y=7 → 脚下层 6：石头正好在平面层 → 被剖开的方块，depth=0；
-        // y=8 的树叶在头层上方，不遮挡。
+        // 玩家所在层 y=7（该层空气）→ 向下命中 y=6 的石头，depth=1（非本层，变暗）。
+        // y=8 的树叶在本层上方，不遮挡。
         let cam = SliceCamera::new(SliceMode::Horizontal, [3, 7, 5]);
         let s = cam.sample(&world, 3, 5).unwrap();
         assert_eq!(s.block, BlockId::Stone);
         assert_eq!(s.world_pos, [3, 6, 5]);
-        assert_eq!(s.depth, 0);
-        assert!(!s.dim);
+        assert_eq!(s.depth, 1);
+        assert!(s.dim);
 
-        // 玩家足底 y=3 → 脚下层 2：命中 y=2 的铁矿，上面的草/土/石头/树叶被挡住。
-        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 3, 5]);
+        // 玩家所在层 y=2 → 命中 y=2 的铁矿，depth=0（本层）。
+        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 2, 5]);
         let s = cam.sample(&world, 3, 5).unwrap();
         assert_eq!(s.block, BlockId::OreIron);
         assert_eq!(s.world_pos, [3, 2, 5]);
         assert_eq!(s.depth, 0);
 
-        // 玩家足底 y=0 → 脚下层 -1：全列在平面层以下为空 → 无命中，不 panic。
+        // 玩家所在层 y=3 → 命中 y=3 的土，depth=0（本层）。
+        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 3, 5]);
+        let s = cam.sample(&world, 3, 5).unwrap();
+        assert_eq!(s.block, BlockId::Dirt);
+        assert_eq!(s.world_pos, [3, 3, 5]);
+        assert_eq!(s.depth, 0);
+
+        // 玩家所在层 y=0 → 全列在本层及以上为空 → 无命中，不 panic。
         let cam = SliceCamera::new(SliceMode::Horizontal, [3, 0, 5]);
         assert_eq!(cam.sample(&world, 3, 5), None);
 
-        // 玩家足底 y=1 → 脚下层 0：平面层及以下全空 → 无命中。
+        // 玩家所在层 y=1 → 本层与 y=0 均为空气 → 无命中。
         let cam = SliceCamera::new(SliceMode::Horizontal, [3, 1, 5]);
         assert_eq!(cam.sample(&world, 3, 5), None);
 
-        // 玩家足底 y=9 → 脚下层 8：树叶正好在平面层，depth=0。
+        // 玩家所在层 y=9（该层空气）→ 向下命中 y=8 的树叶，depth=1（非本层）。
         let cam = SliceCamera::new(SliceMode::Horizontal, [3, 9, 5]);
         let s = cam.sample(&world, 3, 5).unwrap();
         assert_eq!(s.block, BlockId::Leaves);
         assert_eq!(s.world_pos, [3, 8, 5]);
+        assert_eq!(s.depth, 1);
+        assert!(s.dim);
+
+        // 玩家所在层 y=8 → 树叶正好在本层，depth=0，不变暗。
+        let cam = SliceCamera::new(SliceMode::Horizontal, [3, 8, 5]);
+        let s = cam.sample(&world, 3, 5).unwrap();
+        assert_eq!(s.block, BlockId::Leaves);
         assert_eq!(s.depth, 0);
         assert!(!s.dim);
     }
@@ -582,67 +594,82 @@ mod tests {
     fn top_down_hides_blocks_above_foot_support_layer() {
         let mut world = VoxelWorld::new();
         world.set_block(0, 3, 0, BlockId::Stone);
-        world.set_block(0, 4, 0, BlockId::Grass); // 玩家身体层
+        world.set_block(0, 4, 0, BlockId::Grass); // 玩家当前格层（y_plane = 4）
         world.set_block(0, 8, 0, BlockId::Stone); // 洞顶/屋顶
         world.set_block(2, 9, 2, BlockId::Stone); // 空中孤块，下方全空
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]); // y_plane = 3
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]); // y_plane = 4
         let s = cam.sample(&world, 0, 0).unwrap();
-        assert_eq!(s.world_pos, [0, 3, 0], "body layer and roof above foot support must be invisible");
+        assert_eq!(s.world_pos, [0, 4, 0], "player layer is the plane; roof above must be invisible");
         assert_eq!(s.depth, 0);
         assert!(!s.dim);
-        // 列 (2,2)：y_plane=3 及以下全空，只有头顶上方的 y=9 有块 → 无命中。
+        // 列 (2,2)：y_plane=4 及以下全空，只有上方的 y=9 有块 → 无命中。
         assert_eq!(cam.sample(&world, 2, 2), None);
+        // 挖掉玩家层草后：命中下方 y=3 的石头，depth=1（非本层，变暗）。
+        world.set_block(0, 4, 0, BlockId::Air);
+        let s = cam.sample(&world, 0, 0).unwrap();
+        assert_eq!(s.world_pos, [0, 3, 0]);
+        assert_eq!(s.depth, 1);
+        assert!(s.dim);
     }
 
     #[test]
     fn top_down_non_solid_blocks_are_projection_hits() {
         let mut world = VoxelWorld::new();
-        world.set_block(1, 4, 1, BlockId::Water);  // 玩家身体层，不遮挡
-        world.set_block(1, 3, 1, BlockId::Water);  // 脚下层（depth=0）
-        world.set_block(1, 2, 1, BlockId::Ladder);
-        world.set_block(1, 1, 1, BlockId::Sapling);
-        world.set_block(1, 0, 1, BlockId::BerryBush);
+        world.set_block(1, 5, 1, BlockId::Water);  // 本层上方，不参与扫描
+        world.set_block(1, 4, 1, BlockId::Water);  // 玩家当前层（depth=0）
+        world.set_block(1, 3, 1, BlockId::Ladder);
+        world.set_block(1, 2, 1, BlockId::Sapling);
+        world.set_block(1, 1, 1, BlockId::BerryBush);
+        world.set_block(1, 0, 1, BlockId::Stone);
         world.set_block(1, -1, 1, BlockId::Stone); // 超出扫描下界 y>=0，不会被命中
-        let cam = SliceCamera::new(SliceMode::Horizontal, [1, 4, 1]); // y_plane = 3
+        let cam = SliceCamera::new(SliceMode::Horizontal, [1, 4, 1]); // y_plane = 4
         let s = cam.sample(&world, 1, 1).unwrap();
         assert_eq!(s.block, BlockId::Water, "water is a ray hit; solidity only gates collision");
-        assert_eq!(s.world_pos, [1, 3, 1]);
+        assert_eq!(s.world_pos, [1, 4, 1]);
         assert_eq!(s.depth, 0);
         assert!(!s.dim);
         assert_eq!(s.tile, BlockId::Water.atlas_tile(true));
-        assert_eq!(cam.visible_block_in_column(&world, 1, 1), Some((3, BlockId::Water)));
+        assert_eq!(cam.visible_block_in_column(&world, 1, 1), Some((4, BlockId::Water)));
 
-        // 挖掉脚下层的水后依次命中梯子、树苗、浆果丛，最后才到石头。
+        // 挖掉本层的水后依次命中梯子、树苗、浆果丛、石头，深度逐层递增。
+        world.set_block(1, 4, 1, BlockId::Air);
+        let s = cam.sample(&world, 1, 1).unwrap();
+        assert_eq!(s.block, BlockId::Ladder);
+        assert_eq!(s.depth, 1);
         world.set_block(1, 3, 1, BlockId::Air);
-        assert_eq!(cam.sample(&world, 1, 1).unwrap().block, BlockId::Ladder);
+        let s = cam.sample(&world, 1, 1).unwrap();
+        assert_eq!(s.block, BlockId::Sapling);
+        assert_eq!(s.depth, 2);
         world.set_block(1, 2, 1, BlockId::Air);
-        assert_eq!(cam.sample(&world, 1, 1).unwrap().block, BlockId::Sapling);
-        world.set_block(1, 1, 1, BlockId::Air);
-        assert_eq!(cam.sample(&world, 1, 1).unwrap().block, BlockId::BerryBush);
         let s = cam.sample(&world, 1, 1).unwrap();
         assert_eq!(s.block, BlockId::BerryBush);
-        assert_eq!(s.world_pos, [1, 0, 1]);
         assert_eq!(s.depth, 3);
+        assert!(s.dim);
+        world.set_block(1, 1, 1, BlockId::Air);
+        let s = cam.sample(&world, 1, 1).unwrap();
+        assert_eq!(s.block, BlockId::Stone);
+        assert_eq!(s.world_pos, [1, 0, 1]);
+        assert_eq!(s.depth, 4);
         assert!(s.dim);
         world.set_block(1, 0, 1, BlockId::Air);
         assert_eq!(cam.sample(&world, 1, 1), None, "扫描到 y=0 为止");
 
-        // 身体层有水但脚下层空的列：无命中（身体层不遮挡俯视）。
-        world.set_block(2, 4, 2, BlockId::Water);
+        // 本层上方的水不参与（不遮挡）。
+        world.set_block(2, 5, 2, BlockId::Water);
         assert_eq!(cam.sample(&world, 2, 2), None);
-        // 脚下层有水的列：命中水（depth=0，可挖可放）。
-        world.set_block(2, 3, 2, BlockId::Water);
+        // 本层的水：命中水（depth=0，可挖可放）。
+        world.set_block(2, 4, 2, BlockId::Water);
         let s = cam.sample(&world, 2, 2).unwrap();
         assert_eq!(s.block, BlockId::Water);
-        assert_eq!(s.world_pos, [2, 3, 2]);
+        assert_eq!(s.world_pos, [2, 4, 2]);
         assert_eq!(s.depth, 0);
-        // 只有梯子/树苗/浆果的列：命中脚下层 depth=0 的梯子。
-        world.set_block(3, 3, 3, BlockId::Ladder);
-        world.set_block(3, 2, 3, BlockId::Sapling);
-        world.set_block(3, 1, 3, BlockId::BerryBush);
+        // 只有梯子/树苗/浆果的列：命中本层 depth=0 的梯子。
+        world.set_block(3, 4, 3, BlockId::Ladder);
+        world.set_block(3, 3, 3, BlockId::Sapling);
+        world.set_block(3, 2, 3, BlockId::BerryBush);
         let s = cam.sample(&world, 3, 3).unwrap();
         assert_eq!(s.block, BlockId::Ladder);
-        assert_eq!(s.world_pos, [3, 3, 3]);
+        assert_eq!(s.world_pos, [3, 4, 3]);
         assert_eq!(s.depth, 0);
         assert!(!s.dim);
 
@@ -666,10 +693,10 @@ mod tests {
         for y in 0..=10 {
             world.set_block(4, y, 4, BlockId::Stone);
         }
-        // 玩家脚下层 y_plane = player[1]-1 从 0 到 10：
+        // 玩家当前层 y_plane = player[1]（D3）从 0 到 10：
         // 命中 min(y_plane, 10) 处的石头，depth = y_plane - hit。
         for y_plane in 0..=10 {
-            let cam = SliceCamera::new(SliceMode::Horizontal, [4, y_plane + 1, 4]);
+            let cam = SliceCamera::new(SliceMode::Horizontal, [4, y_plane, 4]);
             assert_eq!(cam.horizontal_plane_y(), y_plane);
             assert_eq!(cam.operation_plane_y(), y_plane);
             let s = cam.sample(&world, 4, 4).unwrap();
@@ -686,21 +713,23 @@ mod tests {
     #[test]
     fn top_down_whole_plane_not_only_player_column() {
         let mut world = VoxelWorld::new();
-        world.set_block(0, 3, 0, BlockId::Stone); // 脚下层（depth=0）
-        world.set_block(5, 3, 0, BlockId::Grass); // 脚下层（depth=0）
-        world.set_block(5, 5, 0, BlockId::Plank); // 玩家身体层 → 不可见
-        world.set_block(5, 6, 0, BlockId::Plank); // 高于脚下层 → 不可见
-        world.set_block(0, 9, 5, BlockId::Leaves); // 高于脚下层 → 不可见
-        world.set_block(0, 2, 5, BlockId::Dirt);  // 脚下层以下（depth=1）
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]); // y_plane = 3
-        assert_eq!(cam.sample(&world, 0, 0).unwrap().world_pos, [0, 3, 0]);
-        assert_eq!(cam.sample(&world, 5, 0).unwrap().world_pos, [5, 3, 0]);
+        world.set_block(0, 4, 0, BlockId::Grass); // 玩家当前层（depth=0）
+        world.set_block(0, 3, 0, BlockId::Stone); // 玩家层以下（depth=1）
+        world.set_block(5, 3, 0, BlockId::Grass); // 玩家层以下（depth=1）
+        world.set_block(5, 5, 0, BlockId::Plank); // 玩家层上方 → 不可见
+        world.set_block(5, 4, 0, BlockId::Plank); // 玩家当前层 → 命中（depth=0）
+        world.set_block(0, 9, 5, BlockId::Leaves); // 玩家层上方 → 不可见
+        world.set_block(0, 2, 5, BlockId::Dirt);  // 玩家层以下（depth=2）
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]); // y_plane = 4
+        assert_eq!(cam.sample(&world, 0, 0).unwrap().world_pos, [0, 4, 0]);
+        assert_eq!(cam.sample(&world, 5, 0).unwrap().world_pos, [5, 4, 0]);
         assert_eq!(cam.sample(&world, 0, 5).unwrap().world_pos, [0, 2, 5]);
+        assert_eq!(cam.sample(&world, 0, 5).unwrap().depth, 2);
         // 整片平面贯穿所有列：同一 y_plane 对每一列都生效。
         for u in -4..=8 {
             let s = cam.sample(&world, u, 0);
             match s {
-                Some(s) => assert!(s.world_pos[1] <= 3),
+                Some(s) => assert!(s.world_pos[1] <= 4),
                 None => {}
             }
         }
@@ -740,11 +769,11 @@ mod tests {
         let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]);
         cam.update_cave_mode(&world);
         assert!(cam.cave_mode && cam.in_cave());
-        // cave_mode 只是提示：采样从脚下层 y_plane=3 向下，命中洞顶下面的地面。
-        world.set_block(0, 3, 0, BlockId::Grass);
+        // cave_mode 只是提示：采样从本层 y_plane=4 向下，命中本层地面。
+        world.set_block(0, 4, 0, BlockId::Grass);
         let s = cam.sample(&world, 0, 0).unwrap();
         assert_eq!(s.block, BlockId::Grass);
-        assert_eq!(s.world_pos, [0, 3, 0]);
+        assert_eq!(s.world_pos, [0, 4, 0]);
         // 水不构成头顶遮挡
         world.set_block(0, 8, 0, BlockId::Water);
         cam.update_cave_mode(&world);
@@ -1015,13 +1044,13 @@ mod tests {
     }
 
     #[test]
-    fn operation_plane_y_is_foot_support_layer_in_horizontal_mode() {
+    fn operation_plane_y_is_player_layer_in_both_modes() {
         let player = [10, 5, -3];
         let cam = SliceCamera::new(SliceMode::Horizontal, player);
-        assert_eq!(cam.horizontal_plane_y(), 4, "水平投影层 = player[1] - 1（D1）");
-        assert_eq!(cam.operation_plane_y(), 4, "水平操作平面 = player[1] - 1");
+        assert_eq!(cam.horizontal_plane_y(), 5, "水平投影层 = player[1]（D3 玩家当前平面）");
+        assert_eq!(cam.operation_plane_y(), 5, "水平操作平面 = player[1]");
         assert_eq!(cam.horizontal_plane_y(), cam.operation_plane_y(), "投影层与操作层合一");
-        assert_eq!(cam.plane_to_world(7, -2), [7, 4, -2], "plane_to_world 与操作平面同层");
+        assert_eq!(cam.plane_to_world(7, -2), [7, 5, -2], "plane_to_world 与操作平面同层");
 
         for facing in [Facing::South, Facing::West] {
             let mut vcam = SliceCamera::new(SliceMode::Vertical, player);
@@ -1035,11 +1064,10 @@ mod tests {
     fn is_in_operation_plane_matches_horizontal_and_both_vertical_facings() {
         let player = [10, 5, -3];
         let cam = SliceCamera::new(SliceMode::Horizontal, player);
-        assert!(cam.is_in_operation_plane([7, 4, -2]));
-        assert!(cam.is_in_operation_plane([10, 4, -3]));
-        assert!(!cam.is_in_operation_plane([10, 5, -3]), "玩家所在层不是脚下支撑层");
-        assert!(!cam.is_in_operation_plane([10, 6, -3]), "玩家头层不是脚下支撑层");
-        assert!(!cam.is_in_operation_plane([10, 3, -3]));
+        assert!(cam.is_in_operation_plane([7, 5, -2]));
+        assert!(cam.is_in_operation_plane([10, 5, -3]), "玩家当前所在格层就是操作平面");
+        assert!(!cam.is_in_operation_plane([10, 4, -3]), "脚下支撑层不是本层");
+        assert!(!cam.is_in_operation_plane([10, 6, -3]), "玩家上方不是本层");
 
         // South：玩家深度层 z = player[2]，任意 y 均在平面内。
         let mut vcam = SliceCamera::new(SliceMode::Vertical, player);
@@ -1062,10 +1090,10 @@ mod tests {
     fn plane_cell_from_plane_coord_returns_operation_plane_cell() {
         let player = [10, 5, -3];
         let cam = SliceCamera::new(SliceMode::Horizontal, player);
-        assert_eq!(cam.plane_cell_from_plane_coord(7, -2), [7, 4, -2]);
-        assert_eq!(cam.plane_cell_from_plane_coord(10, -3), [10, 4, -3]);
+        assert_eq!(cam.plane_cell_from_plane_coord(7, -2), [7, 5, -2]);
+        assert_eq!(cam.plane_cell_from_plane_coord(10, -3), [10, 5, -3]);
         assert!(cam.is_in_operation_plane(cam.plane_cell_from_plane_coord(7, -2)));
-        assert_eq!(cam.plane_to_world(7, -2), [7, 4, -2], "与 plane_cell_from_plane_coord 合一");
+        assert_eq!(cam.plane_to_world(7, -2), [7, 5, -2], "与 plane_cell_from_plane_coord 合一");
 
         let mut vcam = SliceCamera::new(SliceMode::Vertical, player);
         assert_eq!(vcam.plane_cell_from_plane_coord(7, -5), [7, 5, -3], "South");

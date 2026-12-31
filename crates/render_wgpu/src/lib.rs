@@ -1,25 +1,30 @@
 //! 单 atlas + 单次 instanced draw call 的 2D 投影渲染器（wgpu）。
 //! 32 字节/实例；10 万可见格 ≈ 3.2MB 上传，SVG 风格像素贴图图集由 game 侧提供。
 //! CPU 侧 `FrameBuffer` 与 GPU 管线共用同一套 atlas 与 `core_slice::SliceCamera::sample`
-//! 投影规则：投影平面以玩家为起点——水平 = 从玩家脚下支撑层
-//! `camera.operation_plane_y()`（D1，与 `horizontal_plane_y()` 一致）向下（−Y）到 y=0 的第一命中；
-//! 垂直 = 从玩家深度层向世界内部的第一命中（详见 `core_slice` 模块文档）。
+//! 投影规则：投影平面以玩家为起点——水平 = 从玩家**当前所在格层**
+//! `camera.operation_plane_y()`（第九轮 D3，= `player[1]`，与 `horizontal_plane_y()` 一致）
+//! 向下（−Y）到 y=0 的第一命中；垂直 = 从玩家深度层向世界内部的第一命中（详见 `core_slice` 模块文档）。
 //!
 //! `FrameBuffer` 的绘制流程（「以玩家平面为起点的投影、雾化与剖开面」）：
-//! 1. 平面层上的实心命中块（depth == 0 且 `is_solid()`）被剖开：按平面内曼哈顿距离从
-//!    暴露边界格（`dist = 0`）逐格向内变黑（`cutout_depth_shade`，第 5 格 `dist >= 4`
+//! 1. 仅**垂直侧视**的平面层实心命中块（depth == 0 且 `is_solid()`）被剖开：按平面内曼哈顿
+//!    距离从暴露边界格（`dist = 0`）逐格向内变黑（`cutout_depth_shade`，第 5 格 `dist >= 4`
 //!    起 RGB = 0，完全不可见），不再使用像素级 `cutout_fade_px` 外缘渐暗；
-//!    平面层透明块（水/梯/树苗/浆果丛）按图集绘制（水为半透明蓝，叠加于后方地形）；
+//!    水平俯视的 `depth == 0` 实心块（第九轮 D3 后是玩家当前格层）按材质原色 + 倒角绘制，
+//!    不参与向内变黑；平面层透明块（水/梯/树苗/浆果丛）按图集绘制（水为半透明蓝，叠加于后方地形）；
 //! 2. 凡 `ray_depth != 0` 的采样面统一乘 `OFF_PLANE_SHADE = 0.55`（第七轮 D1，取消分层阶梯与
 //!    深度等高线），再按纵深 d 做雾化（D7 默认二次缓起 `Quad`，颜色向浅灰淡出，
 //!    可选 `FogCurve::{Linear, Log, Quad}` 与 `FogParams` 覆盖），透明块同样参与；
+//!    倒角（第九轮 D2）：某侧邻居屏幕格的第一命中方块 `is_solid()` 为真 → 该侧不画倒角
+//!    （连成一体）；否则（空气/无命中/水/梯/树苗/浆果丛/视口外）该侧露边画倒角；
 //! 3. 只对雾化地形做高斯模糊（σ 随 d 与 tile_px 增大，可分离两遍），剖开格、玩家标记、
 //!    选中框、背包不参与；
 //! 4. 世界地形与雾色的最终 RGB 可乘 `day_night_factor * brightness`（D5，仅地形与雾色，
 //!    玩家标记/选中框/掉落物/背包 HUD 不受影响）；破坏进度裂纹在第 4 步之后叠加（D7，
 //!    不参与模糊，不覆盖标记）；
-//! 5. 玩家碰撞体与物理同源，恒为亮黄色实心投影；选中框/斜线/`+` 标记由
-//!    `draw_outline_hatched` / `draw_outline_marked` 叠加。
+//! 5. 玩家碰撞体与物理同源（第九轮 D3：一格高 `PLAYER_HEIGHT = 1.0`，垂直竖矩形画满
+//!    `[py, py + 1.0]`），恒为亮黄色实心投影；选中光标由 `draw_selection_glyphs` 绘制：
+//!    左半格小锤子（绿=可破坏/红=不可破坏）、右半格小方块（绿=可放置/红=不可放置）；
+//!    旧 `draw_outline*` 保留兼容但 main.rs 不再调用。
 
 use bytemuck::{Pod, Zeroable};
 
@@ -35,11 +40,12 @@ pub const ATLAS_COLS: u32 = 8;
 pub const ATLAS_ROWS: u32 = 8;
 pub const ATLAS_SIZE: u32 = TILE_PX * ATLAS_COLS; // 128x128
 pub const MAX_INSTANCES: u32 = 200_000;
-/// 玩家碰撞体积高度（格），与 `game::PLAYER_HEIGHT` 一致。
-pub const PLAYER_HEIGHT: f32 = 1.7;
+/// 玩家碰撞体积高度（格），与 `game::PLAYER_HEIGHT` 一致（第九轮 D3：一格高）。
+pub const PLAYER_HEIGHT: f32 = 1.0;
 /// 玩家碰撞体宽度（格），与 `game::PLAYER_HALF_W * 2` 一致。
 pub const PLAYER_WIDTH: f32 = 0.6;
-/// 碰撞高度判定的容差（格），与 `game` 侧 `y + PLAYER_HEIGHT - 0.25` 的取整规则一致。
+/// 碰撞占格上界的容差（格），与 `game` 侧 `floor(y + PLAYER_HEIGHT - 0.25)` 的取整规则一致。
+/// 仅用于物理/占格判定；第九轮 D3 起玩家竖矩形画满 `[py, py + PLAYER_HEIGHT]`，不再减此容差。
 pub const PLAYER_HEIGHT_EPS: f32 = 0.25;
 
 // ───────────────────────── 第四轮：雾化 / 剖开面 / 斜线填充 常量 ─────────────────────────
@@ -85,6 +91,34 @@ pub fn plus_mark_spacing(tile_px: u32) -> usize {
 }
 /// 不可操作斜线的颜色（与红框同色）。
 pub const HATCH_COLOR: [u8; 3] = [240, 70, 70];
+/// 第九轮 D1：选中光标左右两半图标颜色——绿色 = 可操作，红色 = 不可操作
+/// （与 `game` 侧 `SELECTION_IN_REACH` / `SELECTION_OUT_OF_REACH` 同值）。
+pub const GLYPH_GREEN: [u8; 3] = [90, 230, 120];
+pub const GLYPH_RED: [u8; 3] = [240, 70, 70];
+/// 左半格小锤子的 16×16 归一化掩码（bit i = 第 i 列，行 0 在上）。
+/// 锤头横放于左上（列 4..=11、行 2..=5），柄从锤头中部向右下斜伸到右下（行 6..=13）。
+const HAMMER_MASK: [u16; 16] = [
+    0b0000_0000_0000_0000,
+    0b0000_0000_0000_0000,
+    0b0000_0111_1110_0000,
+    0b0000_1111_1111_0000,
+    0b0000_1111_1111_0000,
+    0b0000_0111_1110_0000,
+    0b0000_0011_1000_0000,
+    0b0000_0111_0000_0000,
+    0b0000_1110_0000_0000,
+    0b0001_1100_0000_0000,
+    0b0011_1000_0000_0000,
+    0b0111_0000_0000_0000,
+    0b0011_0000_0000_0000,
+    0b0110_0000_0000_0000,
+    0b0000_0000_0000_0000,
+    0b0000_0000_0000_0000,
+];
+/// 右半格小方块图标的 16×16 归一化掩码：居中实心小方块（列/行 3..=12）。
+fn cube_mask(tx: usize, ty: usize) -> bool {
+    (3..=12).contains(&tx) && (3..=12).contains(&ty)
+}
 
 // ───────────────────────── 倒角边缘（左上光源，仅露边绘制） ─────────────────────────
 /// 倒角受光边（上/左）：贴图外圈 1 texel 的亮度系数。
@@ -607,8 +641,9 @@ pub fn shader_source() -> &'static str {
 /// 取更强的受光系数，下边与右边同时暴露的右下角取更强的背光系数；水平边（上/下）优先于
 /// 垂直边（左/右），所以右上角跟随上边提亮、左下角跟随下边压暗。未落在露边上的像素返回 1.0。
 ///
-/// 「露边」由调用方按邻接关系判定：邻居不是「同 BlockId 且同投影深度」时该侧才裸露；
-/// 合并侧不画倒角，多个同种方块相邻时接缝消失、连成一整块。
+/// 「露边」由调用方按邻接关系判定（第九轮 D2）：某侧邻居屏幕格的第一命中方块
+/// `is_solid()` 为真时该侧合并、不画倒角；否则（空气/无命中/水/梯/树苗/浆果丛/视口外）露边。
+/// 不再要求同 BlockId 或同投影深度——任意相邻的不可穿过方块接缝消失、连成一整块。
 pub fn bevel_factor(ax: usize, ay: usize, top: bool, left: bool, bottom: bool, right: bool) -> f32 {
     let last = TILE_PX as usize - 1;
     let on_top = top && ay == 0;
@@ -938,8 +973,9 @@ impl FrameBuffer {
                         let t = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
                         let px = (t % ATLAS_COLS) as usize * TILE_PX as usize;
                         let py = (t / ATLAS_COLS) as usize * TILE_PX as usize;
-                        // 剖开层暴露边界格（dist=0）保留纯材质色，不画倒角；
-                        // 向内 dist>=1 的格按「同剖开实心块」合并语义仅在露边画倒角。
+                        // 剖开层暴露边界格（dist=0）保留纯材质色，不画倒角（既有规则保留）；
+                        // 向内 dist>=1 的格按第九轮 D2 合并语义：某侧邻居屏幕格的第一命中方块
+                        // `is_solid()` 为真 → 该侧合并；否则（空气/无命中/非 solid/视口外）露边画倒角。
                         let (top_open, bottom_open, left_open, right_open) =
                             if cutout_dist[idx] == 0 {
                                 (false, false, false, false)
@@ -947,9 +983,12 @@ impl FrameBuffer {
                                 let same_cutout = |dx: i32, dy: i32| -> bool {
                                     let nx = sx as i32 + dx;
                                     let ny = sy as i32 + dy;
-                                    nx >= 0 && nx < cols as i32 && ny >= 0 && ny < rows as i32
-                                        && layer_cutout[ny as usize * cols + nx as usize]
-                                        && cutout_shade[ny as usize * cols + nx as usize] > 0.0
+                                    if nx < 0 || nx >= cols as i32 || ny < 0 || ny >= rows as i32 {
+                                        return false;
+                                    }
+                                    hits[ny as usize * cols + nx as usize]
+                                        .as_ref()
+                                        .is_some_and(|h| h.block.is_solid())
                                 };
                                 (!same_cutout(0, -1), !same_cutout(0, 1),
                                  !same_cutout(-1, 0), !same_cutout(1, 0))
@@ -989,29 +1028,22 @@ impl FrameBuffer {
                     let t = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
                     let px = (t % ATLAS_COLS) as usize * TILE_PX as usize;
                     let py = (t / ATLAS_COLS) as usize * TILE_PX as usize;
-                    // 倒角判邻：四邻是否也有「同 BlockId 且同 depth」的可见层。
-                    // 同种同深度 → 该侧合并且不画倒角（多块连成一整块）；异种/异深度/越界/无命中 → 露边。
-                    let same_layer_at = |dx: i32, dy: i32| -> bool {
+                    // 倒角判邻（第九轮 D2）：看四邻屏幕格当前显示的方块（`hits[ni]` 第一命中）
+                    // 是否 `is_solid()`。任意不可穿过方块（同种/异种、同深度/异深度）相邻 →
+                    // 该侧合并且不画倒角（连成一整块）；空气/无命中/水/梯/树苗/浆果丛/视口外 → 露边。
+                    let solid_neighbor_at = |dx: i32, dy: i32| -> bool {
                         let nx = sx as i32 + dx;
                         let ny = sy as i32 + dy;
                         if nx < 0 || nx >= cols as i32 || ny < 0 || ny >= rows as i32 {
                             return false;
                         }
                         let ni = ny as usize * cols + nx as usize;
-                        let visible = |h: &core_slice::Sample| -> bool {
-                            (h.depth > 0 || !h.block.is_solid())
-                                && h.block == s.block
-                                && h.depth == s.depth
-                        };
-                        hits[ni].as_ref().is_some_and(visible)
-                            || bg_hits[ni]
-                                .as_ref()
-                                .is_some_and(|b| b.block == s.block && b.depth == s.depth)
+                        hits[ni].as_ref().is_some_and(|h| h.block.is_solid())
                     };
-                    let top_open = !same_layer_at(0, -1);
-                    let bottom_open = !same_layer_at(0, 1);
-                    let left_open = !same_layer_at(-1, 0);
-                    let right_open = !same_layer_at(1, 0);
+                    let top_open = !solid_neighbor_at(0, -1);
+                    let bottom_open = !solid_neighbor_at(0, 1);
+                    let left_open = !solid_neighbor_at(-1, 0);
+                    let right_open = !solid_neighbor_at(1, 0);
                     for dy in 0..tile {
                         let ay = dy * TILE_PX as usize / tile;
                         for dx in 0..tile {
@@ -1186,13 +1218,13 @@ impl FrameBuffer {
 
         // 第 6 步：玩家碰撞体积。与 `game::Game::body_cells` / `collides` 严格同源——
         // 占足底所在列 `(floor(px), floor(pz))`，宽度 `PLAYER_WIDTH = 0.6` 格
-        // （中心 ±PLAYER_HALF_W = ±0.3），垂直高度 `[py, py + PLAYER_HEIGHT - PLAYER_HEIGHT_EPS]`
-        // （`game` 侧 `y + PLAYER_HEIGHT - 0.25` 的碰撞判定上界，故屏幕竖矩形不再偏高）。
+        // （中心 ±PLAYER_HALF_W = ±0.3），第九轮 D3 起 `PLAYER_HEIGHT = 1.0`：垂直竖矩形
+        // 画满 `[py, py + PLAYER_HEIGHT]`（一格高，不再减 `PLAYER_HEIGHT_EPS`）。
         // 坐标换算与 `core_slice::SliceCamera::world_to_plane` 一致：
         // * 水平俯视：平面格 `(u, v) = (x, z)`，取所在列中心 `(cx+0.5, cz+0.5)`，
         //   绘制 0.6×0.6 格小方块；
         // * 垂直侧视：平面格 `(u, v) = (x, -y)`（South）或 `(z, -y)`（West），
-        //   水平中心仍为所在列中心，脚底 `v = -py`、上界 `v = -(py + H - eps)`；
+        //   水平中心仍为所在列中心，脚底 `v = -py`、上界 `v = -(py + H)`；
         //   因屏幕 y 向下递增，`v_to_px(v_top) < v_to_px(v_bot)`，故脚底在下、头顶在上。
         // 玩家永远在最前层：恒为亮黄色 `[255,220,80]` 实心，不受昼夜/亮度影响。
         if let Some(p) = player {
@@ -1207,7 +1239,7 @@ impl FrameBuffer {
             // 玩家在平面上的占格中心：水平取所在列中心 (cx+0.5, cz+0.5)；垂直水平轴同理。
             let (u_mid, v_mid, v_top, v_bot) = match camera.mode {
                 core_slice::SliceMode::Horizontal => {
-                    // D1：水平俯视本层 = 脚下支撑层，黄色碰撞块与脚下地面同层
+                    // 水平俯视：黄色碰撞块取玩家所在列中心 (cx+0.5, cz+0.5)，0.6×0.6 格
                     // （core_slice::world_to_plane 的水平投影为 [x, z]，与高度无关）。
                     (cx as f32 + 0.5, cz as f32 + 0.5, 0.0, 0.0)
                 }
@@ -1216,7 +1248,7 @@ impl FrameBuffer {
                         core_slice::Facing::South => cx as f32 + 0.5,
                         core_slice::Facing::West => cz as f32 + 0.5,
                     };
-                    (axis, 0.0, -(py + PLAYER_HEIGHT - PLAYER_HEIGHT_EPS), -py)
+                    (axis, 0.0, -(py + PLAYER_HEIGHT), -py)
                 }
             };
             let (x0, x1, y0, y1) = match camera.mode {
@@ -1251,12 +1283,12 @@ impl FrameBuffer {
         }
     }
 
-    /// 在屏幕格 (sx,sy) 画一圈高亮边框，用于鼠标拾取反馈。
+    /// 旧版选中样式（仅保留兼容，第九轮 D1 起 main.rs 不再调用）：在屏幕格 (sx,sy) 画一圈高亮边框。
     pub fn draw_outline(&mut self, sx: i32, sy: i32, color: [u8; 3]) {
         self.draw_outline_marked(sx, sy, color, false, false);
     }
 
-    /// 在屏幕格 (sx,sy) 画选中框；`hatched = true` 时边框内叠加 45° 斜线填充，
+    /// 旧版选中样式（仅保留兼容，第九轮 D1 起 main.rs 不再调用）：在屏幕格 (sx,sy) 画选中框；`hatched = true` 时边框内叠加 45° 斜线填充，
     /// 表示不可操作（超距 / 被实体方块阻挡 / 无投影命中）。斜线与红框同色，不参与地形模糊。
     pub fn draw_outline_hatched(&mut self, sx: i32, sy: i32, color: [u8; 3], hatched: bool) {
         self.draw_outline_marked(sx, sy, color, hatched, false);
@@ -1329,6 +1361,59 @@ impl FrameBuffer {
                     cx += step;
                 }
                 cy += step;
+            }
+        }
+    }
+
+    /// 第九轮 D1：选中光标改为左右两半图标（完全取代旧的外框/斜线/`+`，main.rs 只调用本函数）。
+    /// * 左半格 `x ∈ [0, tile/2)`：**小锤子**图标。绿色 ⇔ `mine_ok`（可破坏）；红色 ⇔ 不可破坏。
+    /// * 右半格 `x ∈ [tile/2, tile)`：**小方块**图标。绿色 ⇔ `place_ok`（可放置）；红色 ⇔ 不可放置。
+    ///
+    /// 图标用 16×16 归一化掩码按比例坐标绘制，适配 32/48/64 px 三档；超出画面自动裁剪；
+    /// 两半各自只画在自己的半格内，互不串色；背景像素保持透明（不覆盖地形）。
+    pub fn draw_selection_glyphs(&mut self, sx: i32, sy: i32, mine_ok: bool, place_ok: bool) {
+        if sx < 0 || sy < 0 {
+            return;
+        }
+        let tile = self.tile_px as usize;
+        if tile == 0 {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let x0 = sx as usize * tile;
+        let y0 = sy as usize * tile;
+        let mine_color = if mine_ok { GLYPH_GREEN } else { GLYPH_RED };
+        let place_color = if place_ok { GLYPH_GREEN } else { GLYPH_RED };
+        let half = (tile / 2).max(1);
+        let t = TILE_PX as usize;
+        for dy in 0..tile {
+            let y = y0 + dy;
+            if y >= h {
+                break;
+            }
+            let ty = (dy * t / tile).min(t - 1);
+            let row_mask = HAMMER_MASK[ty];
+            for dx in 0..tile {
+                let x = x0 + dx;
+                if x >= w {
+                    break;
+                }
+                let color = if dx < half {
+                    let tx = (dx * t / half).min(t - 1);
+                    if row_mask & (1u16 << (t - 1 - tx)) == 0 {
+                        continue;
+                    }
+                    mine_color
+                } else {
+                    let tx = ((dx - half) * t / (tile - half).max(1)).min(t - 1);
+                    if !cube_mask(tx, ty) {
+                        continue;
+                    }
+                    place_color
+                };
+                let o = (y * w + x) * 3;
+                self.rgb[o..o + 3].copy_from_slice(&color);
             }
         }
     }
@@ -1468,12 +1553,13 @@ mod tests {
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
-        // D1：水平模式 y_plane=player.y-1；sample() 从 y_plane 向下扫描首个非空气命中。
-        // 玩家 y=3 → y_plane=2，在 y=2 放 [梯子][梯子][树苗]（非实心、depth=0、按图集绘制）。
-        world.set_block(0, 2, 0, BlockId::Ladder);
-        world.set_block(1, 2, 0, BlockId::Ladder);
-        world.set_block(2, 2, 0, BlockId::Sapling);
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 3, 0]);
+        // 第九轮 D3：水平 y_plane = player[1]；玩家 y=2 → y_plane=2。
+        // 本层放 [石头][石头][木板]（相邻均为实心 → 第九轮 D2 一律合并去倒角），
+        // 最右侧 x=3 留空气 → 露边。再用非实心（梯子）单测「非 solid 邻居不合并」。
+        world.set_block(0, 2, 0, BlockId::Stone);
+        world.set_block(1, 2, 0, BlockId::Stone);
+        world.set_block(2, 2, 0, BlockId::Plank);
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 2, 0]);
         let params = FogParams { sigma_max: 0.0, ..FogParams::default() };
         let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(params));
@@ -1481,22 +1567,32 @@ mod tests {
             let [sx, sy] = cam.plane_to_screen_cell(u, v, 8, 6);
             fb_px(fb, sx as usize * MIN_TILE_PX as usize + dx, sy as usize * MIN_TILE_PX as usize + dy)
         };
+        let stone = BlockId::Stone.atlas_tile(true);
+        let plank = BlockId::Plank.atlas_tile(true);
+        let raw = |p: [u8; 3]| p;
+        // 1) 同种实心相邻（石头|石头）：接缝两侧都不画倒角，直接用材质原色连接
+        assert_eq!(px_at(&fb, 0, 0, 30, 16), raw(atlas_px(&atlas, stone, 15, 8)), "merged seam: left tile right column");
+        assert_eq!(px_at(&fb, 1, 0, 2, 16), raw(atlas_px(&atlas, stone, 1, 8)), "merged seam: right tile left column");
+        assert_eq!(px_at(&fb, 0, 0, 16, 16), raw(atlas_px(&atlas, stone, 8, 8)), "merged interior untouched");
+        // 2) 异种实心相邻（石头|木板，第九轮 D2）：同样合并去倒角，各自接缝侧回到原色
+        assert_eq!(px_at(&fb, 1, 0, 31, 16), raw(atlas_px(&atlas, stone, 15, 8)), "stone right side merged with plank");
+        assert_eq!(px_at(&fb, 2, 0, 0, 16), raw(atlas_px(&atlas, plank, 0, 8)), "plank left side merged with stone");
+        // 3) 合并体的外轮廓仍露边：左上受光提亮、右下背光压暗（木板右邻空气 → 露边）
+        assert_eq!(px_at(&fb, 0, 0, 0, 16), raw(tinted(atlas_px(&atlas, stone, 0, 8), BEVEL_HIGHLIGHT)), "outer left lit");
+        assert_eq!(px_at(&fb, 0, 0, 16, 0), raw(tinted(atlas_px(&atlas, stone, 8, 0), BEVEL_HIGHLIGHT)), "top exposed lit");
+        assert_eq!(px_at(&fb, 0, 0, 16, 31), raw(tinted(atlas_px(&atlas, stone, 8, 15), BEVEL_SHADOW)), "bottom exposed shadowed");
+        assert_eq!(px_at(&fb, 2, 0, 31, 16), raw(tinted(atlas_px(&atlas, plank, 15, 8), BEVEL_SHADOW)), "right side facing air shadowed");
+        // 4) 非实心邻居（梯子）不参与合并：实心方块的接缝侧仍露边
+        let mut w2 = VoxelWorld::new();
+        w2.set_block(0, 2, 0, BlockId::Stone);
+        w2.set_block(1, 2, 0, BlockId::Ladder);
+        let mut fb2 = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
+        fb2.draw_slice_with_fog(&w2, &cam, 8, 6, &atlas, None, None, Some(FogParams { sigma_max: 0.0, ..FogParams::default() }));
         let ladder = BlockId::Ladder.atlas_tile(true);
-        let sapling = BlockId::Sapling.atlas_tile(true);
-        // d=0 透明块不雾化、不压暗；倒角仍生效。
-        let fog_at = |p: [u8; 3]| p;
-        // 1) 同种同深度相邻：接缝两侧都不画倒角，直接用材质原色连接（tile_px=32 放大 2× 采样）
-        assert_eq!(px_at(&fb, 0, 0, 30, 16), fog_at(atlas_px(&atlas, ladder, 15, 8)), "merged seam: left tile right column");
-        assert_eq!(px_at(&fb, 1, 0, 2, 16), fog_at(atlas_px(&atlas, ladder, 1, 8)), "merged seam: right tile left column");
-        assert_eq!(px_at(&fb, 0, 0, 16, 16), fog_at(atlas_px(&atlas, ladder, 8, 8)), "merged interior untouched");
-        // 2) 合并体的外轮廓仍露边：左上受光提亮、右下背光压暗
-        assert_eq!(px_at(&fb, 0, 0, 0, 16), fog_at(tinted(atlas_px(&atlas, ladder, 0, 8), BEVEL_HIGHLIGHT)), "outer left lit");
-        assert_eq!(px_at(&fb, 0, 0, 16, 0), fog_at(tinted(atlas_px(&atlas, ladder, 8, 0), BEVEL_HIGHLIGHT)), "top exposed lit");
-        assert_eq!(px_at(&fb, 0, 0, 16, 31), fog_at(tinted(atlas_px(&atlas, ladder, 8, 15), BEVEL_SHADOW)), "bottom exposed shadowed");
-        assert_eq!(px_at(&fb, 1, 0, 31, 16), fog_at(tinted(atlas_px(&atlas, ladder, 15, 8), BEVEL_SHADOW)), "right side facing sapling shadowed");
-        // 3) 异种相邻：各自画自己的暴露边 —— 梯子右侧暗边 + 树苗左侧亮边
-        assert_eq!(px_at(&fb, 2, 0, 0, 16), fog_at(tinted(atlas_px(&atlas, sapling, 0, 8), BEVEL_HIGHLIGHT)), "sapling left lit");
-        assert_eq!(px_at(&fb, 2, 0, 31, 16), fog_at(tinted(atlas_px(&atlas, sapling, 15, 8), BEVEL_SHADOW)), "sapling right shadowed");
+        assert_eq!(px_at(&fb2, 0, 0, 31, 16), raw(tinted(atlas_px(&atlas, stone, 15, 8), BEVEL_SHADOW)), "stone next to non-solid ladder keeps shadow edge");
+        // 梯子左侧邻居是实心石头 → 该侧合并（无倒角）；右侧为空气 → 露边压暗。
+        assert_eq!(px_at(&fb2, 1, 0, 0, 16), raw(atlas_px(&atlas, ladder, 0, 8)), "ladder left side merged with solid stone");
+        assert_eq!(px_at(&fb2, 1, 0, 31, 16), raw(tinted(atlas_px(&atlas, ladder, 15, 8), BEVEL_SHADOW)), "ladder right side facing air keeps shadow edge");
     }
 
     #[test]
@@ -1505,38 +1601,41 @@ mod tests {
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
-        // 玩家 y=4 → y_plane=3。x<=0 的石头在 y=1（depth=2），x>=1 的石头抬高到 y=2（depth=1）：
-        // 屏幕平面上相邻且同为石头，但深度不同（台阶）→ 不合并，交界处保留倒角。
+        // 第九轮 D2：只要屏幕格四邻的第一命中方块 `is_solid()` 就合并去倒角，
+        // 不再要求「同 BlockId 且同 depth」——异种、异深度台阶相邻也视为连成一体。
+        // 玩家 y=3 → y_plane=3。x<=0 的石头在 y=1（depth=2），x>=1 的石头抬高到 y=2（depth=1）。
         for x in -6..=6 {
             for z in -6..=6 {
                 if x <= 0 {
                     world.set_block(x, 1, z, BlockId::Stone);
                 } else {
-                    world.set_block(x, 2, z, BlockId::Stone);
+                    world.set_block(x, 2, z, BlockId::Plank);
                 }
             }
         }
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]);
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 3, 0]);
         let params = FogParams { sigma_max: 0.0, ..FogParams::default() };
         let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(params.clone()));
-        // depth=1 的石头在 x=1 列，其左侧邻居是 depth=2 的同类石头：不同深度 → 露边提亮
+        // 第九轮 D2：x=1 列（depth=1 木板）左邻是 depth=2 石头，二者均 solid → 合并去倒角。
+        // tile_px=32 时像素 dx=0,dy=8 采样图集 (ax,ay)=(0,4)；σ=0 无模糊，期望 = 原色×0.55（无倒角）。
         let [sx, sy] = cam.plane_to_screen_cell(1, 0, 8, 6);
-        let stone = BlockId::Stone.atlas_tile(true);
-        let lit = tinted(atlas_px(&atlas, stone, 0, 8), BEVEL_HIGHLIGHT);
+        let plank = BlockId::Plank.atlas_tile(true);
+        let merged = fogged_pixel(atlas_px(&atlas, plank, 0, 4), 1, &params, true);
         assert_near(
             fb_px(&fb, sx as usize * MIN_TILE_PX as usize, sy as usize * MIN_TILE_PX as usize + 8),
+            merged,
+            3,
+            "different block/depth solid neighbour merges: no bevel on shared seam",
+        );
+        // 对照：最右列 x=6 的右邻视口外 → 露边压暗
+        let [sx2, sy2] = cam.plane_to_screen_cell(6, 0, 8, 6);
+        let lit = tinted(atlas_px(&atlas, plank, 15, 4), BEVEL_SHADOW);
+        assert_near(
+            fb_px(&fb, sx2 as usize * MIN_TILE_PX as usize + 31, sy2 as usize * MIN_TILE_PX as usize + 8),
             fogged_pixel(lit, 1, &params, true),
             3,
-            "depth-step edge keeps lit bevel",
-        );
-        // 同一 depth 内部（x=2 的左侧邻居 x=1 同 depth）不画倒角：像素回到材质原色×分层/雾化
-        let [sx2, sy2] = cam.plane_to_screen_cell(2, 0, 8, 6);
-        assert_near(
-            fb_px(&fb, sx2 as usize * MIN_TILE_PX as usize, sy2 as usize * MIN_TILE_PX as usize + 8),
-            fogged_pixel(atlas_px(&atlas, stone, 0, 8), 1, &params, true),
-            3,
-            "same-depth neighbour merged: no bevel on shared seam",
+            "exposed right edge keeps shadow bevel",
         );
     }
 
@@ -1794,17 +1893,18 @@ mod tests {
                 world.set_block(x, 4, z, BlockId::Stone);
             }
         }
-        // D1：玩家 y=10 → y_plane = operation_plane_y = 9（脚下支撑层）；地面 y=4 → depth=5。
-        // 柱子在 y=9（平面层剖开）、y=10..20（玩家身体/头层及以上，不显示）与 y=21 树叶。
+        // D1/D3：玩家 y=10 → y_plane = operation_plane_y = 10（玩家当前层）；地面 y=4 → depth=6。
+        // 柱子在 y=9（本层之下，不显示）、y=10（本层顶面 depth=0）与 y=11..20、y=21 树叶（之上，不显示）。
         for y in 9..=20 {
             world.set_block(3, y, 0, BlockId::Wood);
         }
         world.set_block(3, 21, 0, BlockId::Leaves);
-        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 10, 0]); // y_plane = 9
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 10, 0]); // y_plane = 10
         assert_eq!(cam.horizontal_plane_y(), cam.operation_plane_y());
         let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX); // half_w=8, half_h=6 @ 32px
         fb.draw_slice(&world, &cam, 8, 6, &atlas);
-        // 柱格 (3,0) -> 屏幕 (11,6)，depth=0 水平本层顶面（D1 修复）：材质色 + 左上光源倒角，不渐暗
+        // 柱格 (3,0) -> 屏幕 (11,6)，depth=0 水平本层顶面（D1 修复）：材质色 + 左上光源倒角，不渐暗。
+        // 第九轮 D2：左/上邻格是实心地面（depth=6，仍 solid）→ 合并去倒角，左/上缘回到材质原色。
         assert_eq!(cam.plane_to_screen_cell(3, 0, 8, 6), [11, 6]);
         let wood_tile = BlockId::Wood.atlas_tile(true);
         let t = MIN_TILE_PX as usize;
@@ -1813,25 +1913,22 @@ mod tests {
             atlas_px(&atlas, wood_tile, 8, 8),
             "horizontal top-layer block keeps full atlas color"
         );
-        let highlight = |base: [u8; 3]| -> [u8; 3] {
-            [0, 1, 2].map(|c| (base[c] as f32 * BEVEL_HIGHLIGHT).round().clamp(0.0, 255.0) as u8)
-        };
         assert_eq!(
             fb_px(&fb, 11 * t, 6 * t + t / 2),
-            highlight(atlas_px(&atlas, wood_tile, 0, 8)),
-            "horizontal top-layer exposed left edge gets left highlight"
+            atlas_px(&atlas, wood_tile, 0, 8),
+            "left edge merged with solid ground neighbour: no bevel"
         );
         assert_eq!(
             fb_px(&fb, 11 * t + t / 2, 6 * t),
-            highlight(atlas_px(&atlas, wood_tile, 8, 0)),
-            "horizontal top-layer top edge gets top highlight"
+            atlas_px(&atlas, wood_tile, 8, 0),
+            "top edge merged with solid ground neighbour: no bevel"
         );
         assert_ne!(
             fb_px(&fb, 11 * t + t / 2, 6 * t + t / 2),
             atlas_px(&atlas, BlockId::Leaves.atlas_tile(true), 8, 8),
             "leaves above foot support layer must be invisible"
         );
-        // 地面格 (-4,0) -> 屏幕 (4,6)，命中 y=4，depth=5：Quad 默认曲线浅灰雾化
+        // 地面格 (-4,0) -> 屏幕 (4,6)，命中 y=4，depth=6：Quad 默认曲线浅灰雾化
         let gcell = cam.plane_to_screen_cell(-4, 0, 8, 6);
         assert_eq!(gcell, [4, 6]);
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8);
@@ -1839,7 +1936,7 @@ mod tests {
             fb_px(&fb, gcell[0] as usize * t + t / 2, gcell[1] as usize * t + t / 2),
             fogged_pixel(stone, 5, &FogParams::default(), true),
             3,
-            "fogged ground at depth 5",
+            "fogged ground at depth 6",
         );
         // 朝向不影响俯视画面（仅 cave_mode 提示）
         let before = fb.rgb.clone();
@@ -1942,16 +2039,16 @@ mod tests {
         let cell = vcam.plane_to_screen_cell(0, -6, 8, 6);
         assert_eq!(cell, [8, 8]);
         fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
-        // 物理碰撞体 [py, py + H - eps] = [6.0, 7.45]；相机中心 v=-(py+2)=-8，tile_px=32，
-        // 故脚底屏幕 y=(-6+8+6)*32=256，上界 y=(-7.45+8+6)*32=209.6 → iy0=round=210，
-        // 碰撞体画 y=210..255；y=209 是上边界外第一行，y=256 是脚底外第一行。
-        for y in 210..256 {
+        // 第九轮 D3：H=1.0，竖矩形画满 [py, py+H] = [6.0, 7.0]；相机中心 v=-(py+2)=-8，tile_px=32，
+        // 脚底屏幕 y=(-6+8+6)*32=256，上界 y=(-7+8+6)*32=224 → 竖矩形画 y=224..255；
+        // y=223 是上边界外第一行，y=256 是脚底外第一行。
+        for y in 224..256 {
             assert_eq!(fb_px(&fb, 8 * t + t / 2, y), [255, 220, 80], "vertical player body y={y}");
         }
-        assert_ne!(fb_px(&fb, 8 * t + t / 2, 200), [255, 220, 80], "top edge aligned to H-eps, not H");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, 223), [255, 220, 80], "top edge at py + H exactly");
         assert_ne!(fb_px(&fb, 8 * t + t / 2, 256), [255, 220, 80], "bottom edge aligned to foot");
         // 竖矩形宽度 0.6 格：格内距中心 0.4*t 处（x=0.1*t）在碰撞体外
-        assert_ne!(fb_px(&fb, 8 * t + t / 10, 230), [255, 220, 80]);
+        assert_ne!(fb_px(&fb, 8 * t + t / 10, 240), [255, 220, 80]);
     }
 
     #[test]
@@ -2320,13 +2417,13 @@ mod tests {
             let [sx, sy] = cam.plane_to_screen_cell(x, y, half_w, 6);
             (sx as usize, sy as usize)
         };
-        // 与生产第 939-948 行 same_cutout 完全一致：视口内 layer_cutout[idx] 且 shade>0 即合并。
+        // 与生产剖开分支的 same_cutout 完全一致（第九轮 D2）：邻格 `hits[ni]` 第一命中方块
+        // `is_solid()` 即合并。本场景 dx=0..=11 命中石头（solid），dx=12..=15 无命中（非 solid）。
         let same_cutout_at = |csx: i32, csy: i32| -> bool {
             if csx < 0 || csx >= 16 || csy < 0 || csy >= 12 {
                 return false;
             }
-            let idx = csy as usize * 16 + csx as usize;
-            cutout[idx] && cutout_depth_shade(dist[idx]) > 0.0
+            cutout[csy as usize * 16 + csx as usize]
         };
         for x in 1..=5 {
             let (sx, sy) = cell_of(x, -6);
@@ -2376,13 +2473,13 @@ mod tests {
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
-        // 水平本层 y=5（玩家 y=6 脚下支撑层）铺满石头，+Y 方向 y=6 为空气（顶面）。
+        // 第九轮 D3：水平本层 y_plane = player[1]。玩家 y=5 → 本层 y=5 铺满石头，+Y 方向 y=6 为空气（顶面）。
         for x in -16..=16 {
             for z in -16..=16 {
                 world.set_block(x, 5, z, BlockId::Stone);
             }
         }
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 5, 0]);
         assert_eq!(cam.horizontal_plane_y(), 5);
         let t = MIN_TILE_PX;
         let mut fb = FrameBuffer::with_tile_px(16 * t, 12 * t, MIN_TILE_PX);
@@ -2460,20 +2557,20 @@ mod tests {
         let py = 6.0f32;
         fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, py, 0.5]), None);
         // 中心格 sy=6 对应平面 v=-6，故脚底 v=-py=-6 → 格 6 上边界 y=6*t；
-        // 物理上界 v=-(py+H-eps)=-7.45 → 屏幕 y=6*t - (1.7-0.25)*t = 192 - 46.4 = 145.6 → 146。
+        // 第九轮 D3：竖矩形画满 [py, py+H]（H=1.0，不再减 eps）→ 上界 v=-(py+1)=-7 → 屏幕 y=6*t - t = 160。
         let foot_y = ((-py - cam.center[1] as f32 + 6.0) * t as f32).round() as usize;
-        let head_y = ((-(py + PLAYER_HEIGHT - PLAYER_HEIGHT_EPS) - cam.center[1] as f32 + 6.0) * t as f32).round() as usize;
+        let head_y = ((-(py + PLAYER_HEIGHT) - cam.center[1] as f32 + 6.0) * t as f32).round() as usize;
         assert_eq!(foot_y, 6 * t);
-        assert_eq!(head_y, 146);
+        assert_eq!(head_y, 160);
         for y in head_y..foot_y {
             assert_eq!(fb_px(&fb, 8 * t + t / 2, y), [255, 220, 80], "y={y}");
         }
         assert_ne!(fb_px(&fb, 8 * t + t / 2, foot_y), [255, 220, 80], "no pixel below foot");
-        assert_ne!(fb_px(&fb, 8 * t + t / 2, head_y - 1), [255, 220, 80], "no extra height above H-eps");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, head_y - 1), [255, 220, 80], "no extra height above H");
         // 水平偏移正确：列中心 (cx+0.5) 对齐屏幕格中心（宽 0.6 格）
-        assert_eq!(fb_px(&fb, 8 * t + t / 2, 168), [255, 220, 80]);
-        assert_ne!(fb_px(&fb, 8 * t + t / 10, 168), [255, 220, 80]);
-        assert_ne!(fb_px(&fb, 8 * t + t - t / 10, 168), [255, 220, 80]);
+        assert_eq!(fb_px(&fb, 8 * t + t / 2, 180), [255, 220, 80]);
+        assert_ne!(fb_px(&fb, 8 * t + t / 10, 180), [255, 220, 80]);
+        assert_ne!(fb_px(&fb, 8 * t + t - t / 10, 180), [255, 220, 80]);
     }
 
     #[test]
@@ -2508,5 +2605,90 @@ mod tests {
         // 边框不变
         assert_eq!(fb_px(&plus, 2 * t, t), green);
         assert_eq!(fb_px(&plus, 3 * t - 1, 2 * t - 1), green);
+    }
+
+    #[test]
+    fn selection_glyphs_paint_hammer_left_and_cube_right_in_four_state_combinations() {
+        for tile_px in TILE_PX_LEVELS {
+            let t = tile_px as usize;
+            for (mine_ok, place_ok) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mine_color = if mine_ok { GLYPH_GREEN } else { GLYPH_RED };
+                let place_color = if place_ok { GLYPH_GREEN } else { GLYPH_RED };
+                // 3×2 格画布，选中格放在 (1,0)；四周留白便于检查越界与串色
+                let mut fb = FrameBuffer::with_tile_px(3 * tile_px as u32, 2 * tile_px as u32, tile_px);
+                fb.draw_selection_glyphs(1, 0, mine_ok, place_ok);
+                let mut left_px = 0usize;
+                let mut right_px = 0usize;
+                for dy in 0..t {
+                    for dx in 0..t {
+                        let p = fb_px(&fb, t + dx, dy);
+                        if dx < t / 2 {
+                            if p == [0, 0, 0] {
+                                continue;
+                            }
+                            assert_eq!(p, mine_color, "tile_px={tile_px} left half must be hammer color at ({dx},{dy})");
+                            left_px += 1;
+                        } else if p != [0, 0, 0] {
+                            assert_eq!(p, place_color, "tile_px={tile_px} right half must be cube color at ({dx},{dy})");
+                            right_px += 1;
+                        }
+                    }
+                }
+                assert!(left_px > 0 && right_px > 0, "both glyphs must paint pixels (tile_px={tile_px})");
+                // 不画外框：四角与相邻格保持透明
+                assert_eq!(fb_px(&fb, t, 0), [0, 0, 0], "no frame at top-left corner");
+                assert_eq!(fb_px(&fb, 2 * t - 1, t - 1), [0, 0, 0], "no frame at bottom-right corner");
+                assert_eq!(fb_px(&fb, t - 1, 0), [0, 0, 0], "left neighbor cell untouched");
+                assert_eq!(fb_px(&fb, 2 * t, 0), [0, 0, 0], "right neighbor cell untouched");
+            }
+        }
+    }
+
+    #[test]
+    fn selection_glyphs_are_different_shapes_and_clip_at_edges() {
+        let t = DEFAULT_TILE_PX as usize;
+        // 两半形状不同：左半是锤子（非对称），右半是实心小方块
+        let mut fb = FrameBuffer::with_tile_px(3 * t as u32, 2 * t as u32, DEFAULT_TILE_PX);
+        fb.draw_selection_glyphs(1, 0, true, true);
+        let mut left_rows = Vec::new();
+        let mut right_rows = Vec::new();
+        for dy in 0..t {
+            let mut l = String::new();
+            let mut r = String::new();
+            for dx in 0..t {
+                let p = fb_px(&fb, t + dx, dy);
+                if dx < t / 2 {
+                    l.push(if p == GLYPH_GREEN { '#' } else { '.' });
+                } else {
+                    r.push(if p == GLYPH_GREEN { '#' } else { '.' });
+                }
+            }
+            left_rows.push(l);
+            right_rows.push(r);
+        }
+        assert_ne!(left_rows, right_rows, "hammer and cube must not be the same mask");
+        // 右半是小方块：中心像素被填充，四个角为空
+        let center_right = fb_px(&fb, t + t * 3 / 4, t / 2);
+        assert_eq!(center_right, GLYPH_GREEN);
+        assert_eq!(fb_px(&fb, t + t / 2, 0), [0, 0, 0], "cube top-left corner is empty");
+        assert_eq!(fb_px(&fb, 2 * t - 1, t - 1), [0, 0, 0], "cube bottom-right corner is empty");
+        // 越界不 panic：整格在画布外、以及贴右下角只露一部分
+        let mut fb2 = FrameBuffer::with_tile_px(3 * t as u32, 2 * t as u32, DEFAULT_TILE_PX);
+        fb2.draw_selection_glyphs(-1, 0, true, true);
+        fb2.draw_selection_glyphs(3, 0, true, true);
+        fb2.draw_selection_glyphs(0, -1, true, true);
+        fb2.draw_selection_glyphs(0, 2, true, true);
+        assert_eq!(fb_px(&fb2, 0, 0), [0, 0, 0], "off-canvas cells draw nothing");
+        fb2.draw_selection_glyphs(2, 1, true, true);
+        // 画布内仍应有点亮像素（右上部分可见）
+        let mut lit = 0;
+        for y in 0..2 * t {
+            for x in 0..3 * t {
+                if fb_px(&fb2, x, y) != [0, 0, 0] {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(lit > 0, "clipped glyph at bottom-right corner still paints visible pixels");
     }
 }

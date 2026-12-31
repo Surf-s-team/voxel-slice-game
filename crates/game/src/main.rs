@@ -58,8 +58,16 @@ fn main() {
     let atlas = render_wgpu::build_atlas_rgba();
     let mut frame = 0u32;
     let demo = std::env::var_os("VOXEL_M0_DEMO").is_some();
-    let mut mouse_pos: Option<(f64, f64)> = None;
-    let mut mouse_px: Option<(u32, u32)> = None;
+    // 实机截图钩子（第九轮 D1 选中图标视觉验证）：VOXEL_CAPTURE_CURSOR="x,y"（逻辑像素）
+    // 时首帧即把鼠标放在该处，截图里就能看到左半小锤子 / 右半小方块。
+    let mut mouse_pos: Option<(f64, f64)> = std::env::var("VOXEL_CAPTURE_CURSOR")
+        .ok()
+        .and_then(|s| {
+            let (x, y) = s.split_once(',')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        });
+    let mut mouse_px: Option<(u32, u32)> =
+        mouse_pos.map(|(x, y)| (x.max(0.0) as u32, y.max(0.0) as u32));
     let capture_dir = std::env::var_os("VOXEL_CAPTURE_DIR").map(std::path::PathBuf::from);
     let mut pending_snapshot: Option<u32> = None;
     let mut demo_done = false;
@@ -346,18 +354,10 @@ fn main() {
                     }
                     if mouse_pos.is_some() && !settings_open {
                         let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
-                        // 选中框：本平面可操作绿实线；跨平面可操作绿实线 + `+`；
-                        // 不可操作红框 + 45° 斜线，跨平面时再叠 `+`。
-                        let (operable, cross) = g.screen_selection_state(sx, sy, half_w, half_h, shift_down);
-                        buffer.draw_outline_hatched(
-                            sx,
-                            sy,
-                            game::selection_color_for_state(operable),
-                            !operable,
-                        );
-                        if cross {
-                            buffer.draw_outline_marked(sx, sy, game::selection_color_for_state(operable), !operable, true);
-                        }
+                        // 选中光标（第九轮 D1）：左半格小锤子（绿=可破坏/红=不可破坏），
+                        // 右半格小方块（绿=可放置/红=不可放置）；与左键挖掘/右键放置完全同源。
+                        let (mine_ok, place_ok) = g.screen_selection_state(sx, sy, half_w, half_h, shift_down);
+                        buffer.draw_selection_glyphs(sx, sy, mine_ok, place_ok);
                     }
                     game::hud::draw_inventory_with_scale(
                         &mut buffer.rgb,

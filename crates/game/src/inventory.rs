@@ -71,6 +71,20 @@ impl Inventory {
         self.selected_stack().map(|s| s.block).unwrap_or(BlockId::Air)
     }
 
+    /// 下一次 `place_screen_cell` 实际会使用的方块：与「先 `refill_selected_from_backpack` 再取
+    /// `selected_block()`」同源——选中格为空时取背包第一格非空物品；两处都空则为 `Air`。
+    /// 供 `screen_selection_state` 的右半格（可放置）预览使用，不修改背包。
+    pub fn preview_selected_block(&self) -> BlockId {
+        if let Some(s) = self.selected_stack() {
+            return s.block;
+        }
+        self.backpack
+            .iter()
+            .find(|s| !s.is_empty())
+            .map(|s| s.block)
+            .unwrap_or(BlockId::Air)
+    }
+
     pub fn select(&mut self, idx: usize) {
         self.selected = idx % HOTBAR_SLOTS;
     }
