@@ -635,6 +635,9 @@ impl Game {
     /// * 可操作且本平面 → 绿色实线
     /// * 可操作且跨平面 → 绿色实线 + `+` 号
     /// * 不可操作 → 红色框 + 斜线，跨平面时再叠 `+`
+    ///
+    /// 第八轮修复 D3：水平模式与右键放置共用 `place_target_from_screen_cell`，
+    /// 绿框 ⇔ 能在本层格 `[u, y_op, v]` 放置。
     pub fn screen_selection_state(
         &self,
         sx: i32,
@@ -645,12 +648,13 @@ impl Game {
     ) -> (bool, bool) {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
         let cross = !self.plane_only;
-        let hit = self.camera.sample(&self.world, u, v);
-        if shift && cross {
+        if self.camera.mode == SliceMode::Horizontal || (shift && cross) {
             let target = self.camera.plane_cell_from_plane_coord(u, v);
             let block = self.inventory.selected_block();
-            return (self.can_place_at(target, block), true);
+            let operable = self.can_place_at(target, block);
+            return (operable, cross);
         }
+        let hit = self.camera.sample(&self.world, u, v);
         let Some(sample) = hit else {
             return (false, cross);
         };
@@ -858,15 +862,17 @@ impl Game {
         self.mine_at(hit)
     }
 
-    /// 右键放置方块会落到哪一格：屏幕格投影第一命中块 `sample.world_pos` 沿视线朝相机
-    /// 方向的紧邻格（`camera.toward_camera_step()`）。新块成为该屏幕格新的第一命中，
-    /// 即**直接落在高亮格里**：
-    /// * 水平俯视：命中块正上方一格（+Y），它仍是同一列，俯视下占据的就是鼠标指着的格；
-    /// * 垂直侧视：命中块朝相机一侧的相邻格（如朝南看时是 +Z），它仍投影在同一屏幕格，
-    ///   不再错误地落到世界 +Y 上方。
-    /// 整条射线都没有命中时没有可依附的命中块，返回 None（不放置）。
+    /// 右键放置方块会落到哪一格（选中框预览同源）：
+    /// * 水平俯视（第八轮修复 D2）：当前屏幕格的本层格 `[u, y_op, v]`
+    ///   （脚下支撑层，其 +Y 为空气即顶面）。即使该格目前为空，只要六向邻接实体即可填；
+    ///   不再用 `toward_camera_step()` 的 `[0,+1,0]` 偏移到看不见的头顶层。
+    /// * 垂直侧视：投影第一命中块 `sample.world_pos` 沿视线朝相机方向的紧邻格
+    ///   （如朝南看时是 +Z），它仍投影在同一屏幕格；整条射线都没有命中时返回 None。
     pub fn place_target_from_screen_cell(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> Option<[i32; 3]> {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
+        if self.camera.mode == SliceMode::Horizontal {
+            return Some(self.camera.plane_cell_from_plane_coord(u, v));
+        }
         let hit = self.camera.sample(&self.world, u, v)?.world_pos;
         let step = self.camera.toward_camera_step();
         Some([hit[0] + step[0], hit[1] + step[1], hit[2] + step[2]])
@@ -883,11 +889,11 @@ impl Game {
         }
     }
 
-    /// 在屏幕高亮格放置方块：
-    /// * `plane_only=true`：命中块必须位于操作平面，目标 = 命中块 + 朝相机方向一步；
-    /// * `plane_only=false, shift=true`：目标强制为屏幕格本平面格（快速本平面建造）；
-    /// * `plane_only=false, shift=false`：命中块可为任意深度，目标 = 命中块 + 朝相机方向一步。
-    /// 放置仍需 reach / 视线 / 六向邻接实体 / 不重叠玩家 / 空格等检查。
+    /// 在屏幕高亮格放置方块（目标与选中框共用 `place_target_from_screen_cell`）：
+    /// * 水平俯视（D2）：目标恒为当前屏幕格本层格 `[u, y_op, v]`，`plane_only` / Shift 统一；
+    /// * 垂直侧视：`plane_only=false, shift=true` 时目标 = 屏幕格本平面格；
+    ///   其余目标 = 命中块 + 朝相机方向一步（命中块可为任意深度）。
+    /// 放置仍需 reach / 视线（水平本层格本身无需射线命中）/ 六向邻接实体 / 不重叠玩家 / 空格等检查。
     pub fn place_screen_cell(
         &mut self,
         sx: i32,
@@ -898,7 +904,7 @@ impl Game {
         shift: bool,
     ) -> bool {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
-        if !plane_only && shift {
+        if self.camera.mode == SliceMode::Horizontal || (!plane_only && shift) {
             let target = self.camera.plane_cell_from_plane_coord(u, v);
             self.inventory.refill_selected_from_backpack();
             let block = self.inventory.selected_block();
@@ -1504,13 +1510,17 @@ mod tests {
                 assert_eq!(mined, BlockId::Stone);
                 assert_eq!(g.last_target, Some(target));
                 assert_eq!(g.world.get_block(target[0], target[1], target[2]), BlockId::Air);
-                // 挖掉命中块后，右键直接放到「高亮格」= 当前投影第一命中块朝相机方向的紧邻格：
-                // 水平俯视 → 命中块正上方一格（同一列），放下后该列顶层又回到 y=8 的石头（还原被挖块）；
+                // 挖掉命中块后，右键直接放到「高亮格」：
+                // 水平俯视（D2 修复）→ 当前屏幕格的本层格 [u, y_op, v] = 刚挖掉的 (0,5,0)，即还原被挖块；
                 // 垂直侧视 → 命中块朝相机一侧的相邻格（如朝南看是 +Z），不再错误地放到世界 +Y 上方。
                 let base_after = g.target_from_screen_cell(sx, sy, HW, HH);
                 let expected_place = g.place_target_from_screen_cell(sx, sy, HW, HH).expect("ray still hits");
                 let step = g.camera.toward_camera_step();
-                assert_eq!(expected_place, [base_after[0] + step[0], base_after[1] + step[1], base_after[2] + step[2]]);
+                if mode == SliceMode::Horizontal {
+                    assert_eq!(expected_place, target, "top-down place targets the operation plane cell");
+                } else {
+                    assert_eq!(expected_place, [base_after[0] + step[0], base_after[1] + step[1], base_after[2] + step[2]]);
+                }
                 // 放到高亮格后，该屏幕格的投影第一命中就是新放的块本身
                 g.world.set_block(expected_place[0], expected_place[1], expected_place[2], BlockId::Air);
                 g.inventory.hotbar[g.inventory.selected] = ItemStack::new(BlockId::Stone, 1);
@@ -1527,9 +1537,7 @@ mod tests {
                     expected_place,
                     "{mode:?} {facing:?}: placed block must occupy the highlighted cell"
                 );
-                if mode == SliceMode::Horizontal {
-                    assert_eq!(expected_place, target, "top-down place restores the mined column top");
-                } else {
+                if mode != SliceMode::Horizontal {
                     // 垂直：放置方向是朝相机的水平一步，绝不是世界 +Y
                     assert_eq!(expected_place[1], base_after[1], "vertical place keeps world Y of the hit");
                     assert_eq!(expected_place[0] + expected_place[2], base_after[0] + base_after[2] + step[0] + step[2]);
@@ -1821,12 +1829,34 @@ mod tests {
         assert_eq!(g.mine_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H, true), BlockId::Stone);
         assert_eq!(g.world.get_block(surface[0], surface[1], surface[2]), BlockId::Air);
         assert_eq!(g.last_reject_reason, None);
-        // 跨平面模式：Shift 目标 = 脚下支撑层 y=5，紧邻地面 (1,5,0) 后可放
-        g.plane_only = false;
+        // 水平右键：无论 plane_only 或 Shift，目标 = 脚下支撑层 y=5，紧邻地面 (1,5,0) 后可放
         g.world.set_block(1, 5, 0, BlockId::Stone);
         g.inventory.hotbar[g.inventory.selected] = ItemStack::new(BlockId::Plank, 4);
+        assert_eq!(g.screen_selection_state(sx, sy, VIEW_HALF_W, VIEW_HALF_H, false), (true, false));
+        assert!(g.place_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H, true, false));
+        assert_eq!(g.world.get_block(0, 5, 0), BlockId::Plank);
+        // 跨平面模式 + Shift 同样落在 (0,5,0)：先挖掉刚放的木板，避免 Occupied
+        g.plane_only = false;
+        assert_eq!(g.mine_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Plank);
         assert!(g.place_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H, false, true));
         assert_eq!(g.world.get_block(0, 5, 0), BlockId::Plank);
+    }
+
+    #[test]
+    fn horizontal_place_and_selection_share_operation_plane_even_when_cell_is_empty() {
+        let mut g = ground_game();
+        let hw = VIEW_HALF_W;
+        let hh = VIEW_HALF_H;
+        // 挖空本层 (0,5,0)：屏幕格本层格为空但仍六向邻接 (1,5,0) 石，可直接填本层
+        g.world.set_block(0, 5, 0, BlockId::Air);
+        g.world.set_block(1, 5, 0, BlockId::Stone);
+        g.inventory.hotbar[g.inventory.selected] = ItemStack::new(BlockId::Plank, 4);
+        let [sx, sy] = g.camera.plane_to_screen_cell(0, 0, hw, hh);
+        assert_eq!(g.place_target_from_screen_cell(sx, sy, hw, hh), Some([0, 5, 0]));
+        assert_eq!(g.screen_selection_state(sx, sy, hw, hh, false), (true, false));
+        assert!(g.place_screen_cell(sx, sy, hw, hh, true, false));
+        assert_eq!(g.world.get_block(0, 5, 0), BlockId::Plank);
+        assert_eq!(g.world.get_block(0, 6, 0), BlockId::Air, "never place into unseen +Y layer");
     }
 
     #[test]
@@ -1868,12 +1898,13 @@ mod tests {
         assert!(!g.place_screen_cell(far_cell[0], far_cell[1], hw, hh, false, false));
         assert_eq!(hotbar_snapshot(&g), inv);
         assert!(g.last_action_rejected);
-        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::Blocked));
+        // 水平本层格 (2,5,0) 已有实体石头：新语义直接填本层格 ⇒ Occupied（不再偏移到 y=6 触发 Blocked）
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::Occupied));
         g.mouse_cell = Some((far_cell[0], far_cell[1]));
         g.apply_input(&[Action::Mine]);
         g.tick();
         assert_eq!(g.world.get_block(far[0], far[1], far[2]), BlockId::Stone);
-        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::Blocked));
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::Occupied));
         assert_eq!(g.mine_screen_cell(near_cell[0], near_cell[1], hw, hh, false), BlockId::Stone);
         assert!(!g.last_action_rejected);
 

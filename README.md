@@ -35,15 +35,16 @@
 | [docs/decisions-round6.md](docs/decisions-round6.md) | 第六轮：1.5 格跳跃、自动跳格开关、中英语言切换、水平分层亮度与等高线方案 A、去命令行窗口 |
 | [docs/decisions-round7.md](docs/decisions-round7.md) | 第七轮：非本层统一变暗、仅限本平面与 Shift 跨平面建造、选中框三态、碰撞箱对齐、30 分钟昼夜、剖开渐暗、方块硬度与裂纹、加载半径文案 |
 | [docs/decisions-round8.md](docs/decisions-round8.md) | 第八轮：固定三档缩放与滚轮切格、脚下支撑层投影、方块级曼哈顿向内变黑与第 5 格全黑、设置面板鼠标操作与排版、Quad 缓起雾化 |
-| [docs/00-实现路线.md](docs/00-实现路线.md) | 第一原则、技术选型、坐标与投影公式、全部 34 项用户指导批次表、踩坑与后续方向 |
+| [docs/decisions-round8-fix.md](docs/decisions-round8-fix.md) | 第八轮修复：水平本层顶面不再误用向内变黑、水平右键放置与选中框统一落在脚下支撑层本层格 |
+| [docs/00-实现路线.md](docs/00-实现路线.md) | 第一原则、技术选型、坐标与投影公式、全部 37 项用户指导批次表、踩坑与后续方向 |
 | [docs/01-全平台极致性能架构.md](docs/01-全平台极致性能架构.md) | 跨平台矩阵、性能硬规则与长期架构（wgpu 实例化、区块 dirty 缓存、固定 tick） |
 | [UPDATE.md](UPDATE.md) | 更新记录：最近一次为「Anima AI 材质包接入 + 运行时倒角边缘与同种方块合并」（2026-12-31） |
 
 ### 当前验证基线
 
-- `cargo test --workspace`：**148 passed / 0 failed**（`core_gen` 13、`core_slice` 23、`core_world` 7、`game` 71、`platform` 2、`render_wgpu` 30、`ui` 2）。
+- `cargo test --workspace`：**150 passed / 0 failed**（`core_gen` 13、`core_slice` 23、`core_world` 7、`game` 72、`platform` 2、`render_wgpu` 31、`ui` 2）。
 - `cargo build -p game` 成功；`VOXEL_M0_DEMO=1` 水平/垂直实机冒烟截图通过。
-- 最近提交：第八轮 D0–D7 本地实现；此前已本地合并 `feat/anima-texture-bevel-merge`（`5831de2`，本地第七轮语义优先）；第七轮起各轮改动仅本地实现，按用户要求暂不推送。
+- 最近提交：第八轮修复（水平本层顶面取消渐暗、本层格放置与选中框统一）；此前已本地合并 `feat/anima-texture-bevel-merge`（`5831de2`，本地第七轮语义优先）；第七轮起各轮改动仅本地实现，按用户要求暂不推送。
 
 ## 1. 当前已实现功能
 
@@ -132,7 +133,8 @@ voxel-slice-game/
 │   ├── decisions-settings-zoom.md   # 设置系统、缩放与加载联动、侧投影与透明方块决策记录
 │   ├── decisions-round6.md          # 第六轮：1.5 格跳跃、自动跳格、中英语言、水平分层、去控制台
 │   ├── decisions-round7.md          # 第七轮：仅本平面/跨平面、昼夜、硬度挖掘、剖开渐暗、选中框三态
-│   └── decisions-round8.md          # 第八轮：固定缩放、脚下层投影、方块级剖面变黑、设置面板鼠标操作、Quad 雾化
+│   ├── decisions-round8.md          # 第八轮：固定缩放、脚下层投影、方块级剖面变黑、设置面板鼠标操作、Quad 雾化
+│   └── decisions-round8-fix.md      # 第八轮修复：水平本层顶面取消渐暗、本层格放置与选中框统一
 ├── tools/
 │   ├── gen_cjk_font.py              # 内置 12×12 中文字库生成脚本
 │   └── anima_texture/               # Anima(AI) 材质包生成/处理流水线与选材元数据
@@ -153,7 +155,7 @@ voxel-slice-game/
 - **core_world**：`BlockId`（Air/Dirt/Grass/Stone/Wood/Plank/Cobble/Sand/Water/矿/基岩/梯子/树苗/树叶/浆果丛）、`hardness` / `is_breakable`（破坏时间秒数）、`Chunk`（16³ 稠密数组，`local_index = y*256 + z*16 + x`，含 `modified` 标记）、`VoxelWorld`（`HashMap<ChunkPos, Chunk>`，未加载区块返回 Air）。
 - **core_slice**：`SliceCamera { mode, facing, player, center, cave_mode }`、`horizontal_plane_y` / `operation_plane_y` / `is_in_operation_plane` / `plane_cell_from_plane_coord` / `vertical_plane_t` / `plane_to_world` / `world_to_plane` / `plane_to_screen_cell` / `sample` / `visible_block_in_column` / `ray_depth` / `toward_camera_step` / `is_projection_hit`。射线命中条件 `is_projection_hit = id != Air`（水、梯子、树苗、浆果丛可见可挖、带雾化；Bresenham 阻挡与剖开层仍只认 `is_solid()`）；水平从 `y_plane = player[1] - 1`（脚下支撑层，与 `operation_plane_y` 统一）向下到 y=0，垂面从 `t_plane`（玩家深度层）向世界内扫 `VERTICAL_SCAN_DEPTH = 64` 层；`Facing` 仅 `South`/`West`。`Sample.depth` 为距玩家平面的层数，驱动雾化与变暗；`TOP_DOWN_SEARCH_TOP = 48` 与 `cave_mode` 仅作提示，不改变采样与着色。
 - **core_gen**：`GenConfig { seed, sea_level, base_height }`、`generate_chunk`、`surface_height`、`biome_at`；`save.rs` 提供 `encode_save_with_drops` / `decode_save_with_drops` / `save_to_file_with_drops` / `load_from_file_with_drops`；`inventory.rs` 提供 `InventorySave` / `ItemStack` / 堆叠上限。
-- **render_wgpu**：`FrameBuffer`（CPU 像素缓冲 + `softbuffer` 呈现）与 `TileInstance`（32 字节实例，面向后续 wgpu instanced 绘制）；默认加载内嵌 Anima AI 材质图集 `assets/atlas_anima_128x128.rgba`（8×8×16px，`VOXEL_ATLAS_RGBA` 可覆盖；旧程序化图集保留为 `build_atlas_rgba_procedural()`）；`clamp_tile_px`（三档 32/48/64，默认 48）/ `zoom_step` / `viewport_half_extents` / `screen_pixel_to_cell` / `center_for_zoom_anchor` 等缩放换算；`cutout_manhattan_distance` / `cutout_depth_shade`（剖开层实心方块按格曼哈顿距离 0..=3 系数 1.0/0.75/0.5/0.25、第 5 格起全黑）；`draw_slice_with_visual`（`draw_slice_with_fog` / `draw_slice_with_marker` 委托之并传 `None`）按 `FogParams`（默认 Quad / D_MAX=48 / near170 / far205 / σ1.5）、`WorldLight`（30 分钟余弦昼夜 `day_night_factor` × 世界亮度，只作用地形与雾色）与裂纹 `cracks` 画地形二次/线性/对数雾化 + 可分离高斯模糊 + 非本层统一 `OFF_PLANE_SHADE = 0.55` 变暗 + 左上光源 1px 倒角（`BEVEL_*`，同 `BlockId` 同 `depth` 相邻格合并去接缝）+ 方块级剖开向内变黑 + 挖掘裂纹 + 玩家碰撞体恒黄实心（`player: Option<[f32; 3]>` 为足底中心世界坐标），`draw_outline_hatched` / `draw_outline_marked` 画选中框斜线与跨平面 `+`，`draw_drop_icon_px` 画掉落物。参数与决策见 `docs/decisions-render-fog.md`、`docs/decisions-settings-zoom.md`、`docs/decisions-round6.md`、`docs/decisions-round7.md`、`docs/decisions-round8.md` 与 `UPDATE.md`。
+- **render_wgpu**：`FrameBuffer`（CPU 像素缓冲 + `softbuffer` 呈现）与 `TileInstance`（32 字节实例，面向后续 wgpu instanced 绘制）；默认加载内嵌 Anima AI 材质图集 `assets/atlas_anima_128x128.rgba`（8×8×16px，`VOXEL_ATLAS_RGBA` 可覆盖；旧程序化图集保留为 `build_atlas_rgba_procedural()`）；`clamp_tile_px`（三档 32/48/64，默认 48）/ `zoom_step` / `viewport_half_extents` / `screen_pixel_to_cell` / `center_for_zoom_anchor` 等缩放换算；`cutout_manhattan_distance` / `cutout_depth_shade`（剖开层实心方块按格曼哈顿距离 0..=3 系数 1.0/0.75/0.5/0.25、第 5 格起全黑，**仅垂直侧视启用**，水平俯视本层顶面按材质原色 + 倒角绘制）；`draw_slice_with_visual`（`draw_slice_with_fog` / `draw_slice_with_marker` 委托之并传 `None`）按 `FogParams`（默认 Quad / D_MAX=48 / near170 / far205 / σ1.5）、`WorldLight`（30 分钟余弦昼夜 `day_night_factor` × 世界亮度，只作用地形与雾色）与裂纹 `cracks` 画地形二次/线性/对数雾化 + 可分离高斯模糊 + 非本层统一 `OFF_PLANE_SHADE = 0.55` 变暗 + 左上光源 1px 倒角（`BEVEL_*`，同 `BlockId` 同 `depth` 相邻格合并去接缝）+ 剖开向内变黑（仅垂直）+ 挖掘裂纹 + 玩家碰撞体恒黄实心（`player: Option<[f32; 3]>` 为足底中心世界坐标），`draw_outline_hatched` / `draw_outline_marked` 画选中框斜线与跨平面 `+`，`draw_drop_icon_px` 画掉落物。参数与决策见 `docs/decisions-render-fog.md`、`docs/decisions-settings-zoom.md`、`docs/decisions-round6.md`、`docs/decisions-round7.md`、`docs/decisions-round8.md`、`docs/decisions-round8-fix.md` 与 `UPDATE.md`。
 - **platform**：`Action` 枚举（移动/跳跃/挖放/切模式/旋转/缩放选格/背包/暂停）、`merge_input`（上升沿检测）、`FrameClock`（60Hz 累加，最多追 5 步）。
 - **ui**：`compute_hud(w, h, touch)` 给出快捷栏、模式指示与触控区的布局矩形。
 - **game**：`Game` 持有世界、相机、物理、背包、掉落物、流式管理器；`tick_dt` 为固定步进主循环；`drop.rs` 掉落物物理与拾取；`hud.rs` 快捷栏/背包像素绘制与命中检测（含 `*_with_scale` 独立 GUI 缩放）；`settings.rs` / `settings_ui.rs` 设置持久化与菜单；`i18n.rs` / `cjk_font.rs` 中英双语与内置 12×12 中文点阵字库；`inventory.rs` 槽位操作；`main.rs` 是 winit 事件循环、输入映射与 softbuffer 呈现（Windows 下 `windows_subsystem = "windows"` 无控制台）。

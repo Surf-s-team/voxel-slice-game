@@ -776,9 +776,11 @@ impl FrameBuffer {
     /// `zoom.1/zoom.2` 为当前视口与缩放对应的可见格半径。
     ///
     /// 绘制流程（「以玩家平面为起点的投影、雾化与剖开面」）：
-    /// 1. 每格取 `camera.sample` 的命中块。仅 `depth == 0` 且 `is_solid()` 的实心块被剖开：
+    /// 1. 每格取 `camera.sample` 的命中块。仅**垂直侧视** `depth == 0` 且 `is_solid()` 的实心块被剖开：
     ///    从暴露边界格（平面内四邻非实心剖开块，曼哈顿距离 `dist = 0`）起按
     ///    `cutout_depth_shade(dist)` 逐格向内变黑，第 5 格（`dist >= 4`）起完全黑不可见；
+    ///    **水平俯视**的 `d=0` 本层即玩家脚下支撑层，其 `+Y` 为空气（本身就是顶面），
+    ///    故不参与向内变黑，按图集原色 + 倒角绘制（修复记录 `docs/decisions-round8-fix.md` D1）；
     ///    `d=0` 的透明块（水/梯/树苗/浆果丛）按图集绘制（水以半透明蓝叠加于后方地形）；
     ///    `depth != 0` 的所有命中块统一乘 `OFF_PLANE_SHADE = 0.55`，按纵深做雾化（颜色向浅灰淡出）
     ///    并只对这些像素做可分离高斯模糊（σ 随 d 和 tile_px 增大）。
@@ -853,6 +855,9 @@ impl FrameBuffer {
 
         // 第 1 步：逐屏幕格采样，收集命中块（图集 tile、纵深 d、是否实心剖开块）。
         // 像素画布只覆盖可见格区域；视口比 tile 网格大/小的边距像素保持 clear 的黑色。
+        // 第八轮修复 D1：水平俯视本层是「顶面」，+Y 为空气，不再套用方块级向内变黑；
+        // 仅垂直侧视保留剖开实心块的曼哈顿向内变黑。
+        let cutout_enabled = camera.mode == core_slice::SliceMode::Vertical;
         let cw = cols * tile;
         let ch = rows * tile;
         let mut layer_cutout: Vec<bool> = Vec::with_capacity(cols * rows);
@@ -861,7 +866,9 @@ impl FrameBuffer {
             for sx in 0..cols {
                 let [u, v] = camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
                 let s = camera.sample(world, u, v);
-                layer_cutout.push(matches!(s, Some(h) if h.depth == 0 && h.block.is_solid()));
+                layer_cutout.push(
+                    cutout_enabled && matches!(s, Some(h) if h.depth == 0 && h.block.is_solid()),
+                );
                 hits.push(s);
             }
         }
@@ -891,7 +898,8 @@ impl FrameBuffer {
         }
 
         // 第 2 步：按纵深做雾化，得到每列的「最前可见层」。
-        // * `d=0` 且 `is_solid()`：实心剖开块，按 `cutout_depth_shade(dist)` 写入图集色×系数（dist>=4 全黑）；
+        // * 垂直侧视 `d=0` 且 `is_solid()`：实心剖开块，按 `cutout_depth_shade(dist)` 写入图集色×系数（dist>=4 全黑）；
+        // * 水平俯视 `d=0` 且 `is_solid()`：本层顶面，按图集原色+倒角绘制（不渐暗、不模糊）；
         // * `d=0` 且透明（水/梯/树苗/浆果丛）：按图集绘制；水以半透明蓝叠加于后方地形；
         // * `d>0`：所有命中块（含透明块）按纵深雾化，之后参与高斯模糊。
         // `front[idx] != 0` 表示该列有可见图集像素（d=0 透明或 d>0 命中）。
@@ -916,7 +924,7 @@ impl FrameBuffer {
                 let layers = background.into_iter().chain(std::iter::once(s));
                 for s in layers {
                     let solid = s.block.is_solid();
-                    let draw_atlas = s.depth > 0 || !solid;
+                    let draw_atlas = s.depth > 0 || !solid || !cutout_enabled;
                     front[idx] = u8::from(draw_atlas);
                     if !draw_atlas {
                         // 剖开实心块：整格同色系数（按平面内曼哈顿距离向内变黑），
@@ -1131,7 +1139,7 @@ impl FrameBuffer {
         }
 
         // 第 4 步：把雾化+模糊后的地形写入 RGB 缓冲，并应用 D5 昼夜/亮度与 D7 破坏裂纹。
-        // 只写有可见图集的屏幕格：d>0 命中、d=0 透明块与 dist<=3 的实心剖开格；
+        // 只写有可见图集的屏幕格：d>0 命中、d=0 透明块、水平 d=0 顶面与 dist<=3 的实心剖开格；
         // dist>=4 的实心剖开格与无命中格保持黑色。
         // D5 世界亮度乘在地形/雾色上并 clamp 255；玩家标记/选中框/掉落物在此之后绘制，不受影响。
         // D7 裂纹按该屏幕格命中块的世界坐标查进度 p，仅在该格内叠加黑色纹理，不参与第 3 步模糊。
@@ -1796,24 +1804,27 @@ mod tests {
         assert_eq!(cam.horizontal_plane_y(), cam.operation_plane_y());
         let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX); // half_w=8, half_h=6 @ 32px
         fb.draw_slice(&world, &cam, 8, 6, &atlas);
-        // 柱格 (3,0) -> 屏幕 (11,6)，depth=0 剖开：暴露边界格 dist=0 整格材质色 + 倒角
+        // 柱格 (3,0) -> 屏幕 (11,6)，depth=0 水平本层顶面（D1 修复）：材质色 + 左上光源倒角，不渐暗
         assert_eq!(cam.plane_to_screen_cell(3, 0, 8, 6), [11, 6]);
         let wood_tile = BlockId::Wood.atlas_tile(true);
         let t = MIN_TILE_PX as usize;
         assert_eq!(
             fb_px(&fb, 11 * t + t / 2, 6 * t + t / 2),
             atlas_px(&atlas, wood_tile, 8, 8),
-            "single exposed cutout block keeps full atlas color"
+            "horizontal top-layer block keeps full atlas color"
         );
+        let highlight = |base: [u8; 3]| -> [u8; 3] {
+            [0, 1, 2].map(|c| (base[c] as f32 * BEVEL_HIGHLIGHT).round().clamp(0.0, 255.0) as u8)
+        };
         assert_eq!(
             fb_px(&fb, 11 * t, 6 * t + t / 2),
-            atlas_px(&atlas, wood_tile, 0, 8),
-            "exposed boundary keeps pure atlas color (no bevel)"
+            highlight(atlas_px(&atlas, wood_tile, 0, 8)),
+            "horizontal top-layer exposed left edge gets left highlight"
         );
         assert_eq!(
             fb_px(&fb, 11 * t + t / 2, 6 * t),
-            atlas_px(&atlas, wood_tile, 8, 0),
-            "top exposed edge keeps pure atlas color"
+            highlight(atlas_px(&atlas, wood_tile, 8, 0)),
+            "horizontal top-layer top edge gets top highlight"
         );
         assert_ne!(
             fb_px(&fb, 11 * t + t / 2, 6 * t + t / 2),
@@ -2357,6 +2368,36 @@ mod tests {
         assert_eq!(fb_px(&fb, ex as usize * t + t / 2, ey as usize * t + t / 2), raw);
         // 视口外不算暴露边界：全实心 2×2 的剖开层没有任何边界源 ⇒ 全黑
         assert_eq!(cutout_manhattan_distance(&[true; 4], 2, 2), vec![u32::MAX; 4]);
+    }
+
+    #[test]
+    fn horizontal_top_layer_is_never_faded_inward() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        // 水平本层 y=5（玩家 y=6 脚下支撑层）铺满石头，+Y 方向 y=6 为空气（顶面）。
+        for x in -16..=16 {
+            for z in -16..=16 {
+                world.set_block(x, 5, z, BlockId::Stone);
+            }
+        }
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
+        assert_eq!(cam.horizontal_plane_y(), 5);
+        let t = MIN_TILE_PX;
+        let mut fb = FrameBuffer::with_tile_px(16 * t, 12 * t, MIN_TILE_PX);
+        fb.draw_slice(&world, &cam, 8, 6, &atlas);
+        let tile = BlockId::Stone.atlas_tile(true);
+        let raw = atlas_px(&atlas, tile, 8, 8);
+        // 中央与远离暴露边界的格都必须是材质原色，不得渐暗或全黑
+        for (u, v) in [(0, 0), (5, 0), (7, 0), (7, 5), (-7, -5)] {
+            let [sx, sy] = cam.plane_to_screen_cell(u, v, 8, 6);
+            assert_eq!(
+                fb_px(&fb, sx as usize * t as usize + t as usize / 2, sy as usize * t as usize + t as usize / 2),
+                raw,
+                "horizontal top-layer cell ({u},{v}) must keep full material color"
+            );
+        }
     }
 
     #[test]
