@@ -35,10 +35,11 @@
 | [docs/decisions-round6.md](docs/decisions-round6.md) | 第六轮：1.5 格跳跃、自动跳格开关、中英语言切换、水平分层亮度与等高线方案 A、去命令行窗口 |
 | [docs/00-实现路线.md](docs/00-实现路线.md) | 第一原则、技术选型、坐标与投影公式、全部 21 项用户指导批次表、踩坑与后续方向 |
 | [docs/01-全平台极致性能架构.md](docs/01-全平台极致性能架构.md) | 跨平台矩阵、性能硬规则与长期架构（wgpu 实例化、区块 dirty 缓存、固定 tick） |
+| [UPDATE.md](UPDATE.md) | 更新记录：最近一次为「Anima AI 材质包接入 + 运行时倒角边缘与同种方块合并」（2026-12-31） |
 
 ### 当前验证基线
 
-- `cargo test --workspace`：**128 passed / 0 failed**（`core_gen` 13、`core_slice` 20、`core_world` 5、`game` 66、`platform` 2、`render_wgpu` 20、`ui` 2）。
+- `cargo test --workspace`：**132 passed / 0 failed**（`core_gen` 13、`core_slice` 20、`core_world` 5、`game` 66、`platform` 2、`render_wgpu` 24、`ui` 2）。
 - `cargo build -p game` 成功；`VOXEL_M0_DEMO=1` 水平/垂直实机冒烟截图通过。
 - 最近提交：`6a0d0f8`；团队协作仓新分支 `feat/round6-jump-i18n-layered`（不推 `main`）。
 
@@ -130,13 +131,15 @@ voxel-slice-game/
 │   ├── decisions-render-fog.md      # 玩家平面投影、雾化、剖开面、阻挡决策记录
 │   ├── decisions-settings-zoom.md   # 设置系统、缩放与加载联动、侧投影与透明方块决策记录
 │   └── decisions-round6.md          # 第六轮：1.5 格跳跃、自动跳格、中英语言、水平分层、去控制台
+├── UPDATE.md                        # 更新记录（改动详情）
 ├── tools/
-│   └── gen_cjk_font.py              # 内置 12×12 中文字库生成脚本
+│   ├── gen_cjk_font.py              # 内置 12×12 中文字库生成脚本
+│   └── anima_texture/               # Anima(AI) 材质包生成/处理流水线与选材元数据
 └── crates/
     ├── core_world/                # BlockId、Chunk、VoxelWorld（纯逻辑，零依赖）
     ├── core_slice/                # SliceCamera、投影/反投影、玩家平面扫描（纯逻辑）
     ├── core_gen/                  # 地形生成、Streamer、存档编解码、背包纯数据
-    ├── render_wgpu/               # FrameBuffer、图集、TileInstance、缩放换算、wgpu 管线
+    ├── render_wgpu/               # FrameBuffer、图集（assets/atlas_anima_128x128.rgba）、TileInstance、缩放换算、wgpu 管线
     ├── platform/                  # Action 输入动作、InputState、FrameClock（60Hz）
     ├── ui/                        # 桌面/移动 HUD 布局描述（纯数据）
     └── game/                      # 组装层：Game 状态机、物理、挖放、HUD、设置面板、窗口入口
@@ -149,7 +152,7 @@ voxel-slice-game/
 - **core_world**：`BlockId`（Air/Dirt/Grass/Stone/Wood/Plank/Cobble/Sand/Water/矿/基岩/梯子/树苗/树叶/浆果丛）、`Chunk`（16³ 稠密数组，`local_index = y*256 + z*16 + x`，含 `modified` 标记）、`VoxelWorld`（`HashMap<ChunkPos, Chunk>`，未加载区块返回 Air）。
 - **core_slice**：`SliceCamera { mode, facing, player, center, cave_mode }`、`horizontal_plane_y` / `vertical_plane_t` / `plane_to_world` / `world_to_plane` / `plane_to_screen_cell` / `sample` / `visible_block_in_column` / `ray_depth` / `toward_camera_step` / `is_projection_hit`。射线命中条件 `is_projection_hit = id != Air`（水、梯子、树苗、浆果丛可见可挖、带雾化；Bresenham 阻挡与剖开层仍只认 `is_solid()`）；水平从 `y_plane = player[1] + 1` 向下到 y=0，垂面从 `t_plane`（玩家深度层）向世界内扫 `VERTICAL_SCAN_DEPTH = 64` 层；`Facing` 仅 `South`/`West`。`Sample.depth` 为距玩家平面的层数，驱动雾化与 `dim`；`TOP_DOWN_SEARCH_TOP = 48` 与 `cave_mode` 仅作提示，不改变采样与着色。
 - **core_gen**：`GenConfig { seed, sea_level, base_height }`、`generate_chunk`、`surface_height`、`biome_at`；`save.rs` 提供 `encode_save_with_drops` / `decode_save_with_drops` / `save_to_file_with_drops` / `load_from_file_with_drops`；`inventory.rs` 提供 `InventorySave` / `ItemStack` / 堆叠上限。
-- **render_wgpu**：`FrameBuffer`（CPU 像素缓冲 + `softbuffer` 呈现）与 `TileInstance`（32 字节实例，面向后续 wgpu instanced 绘制）；`build_atlas_rgba` 生成 128×64 图集；`clamp_tile_px`（16–48）/ `zoom_step` / `viewport_half_extents` / `screen_pixel_to_cell` / `center_for_zoom_anchor` 等缩放换算；`draw_slice_with_fog`（`draw_slice_with_marker` 委托之并传 `None`）按 `FogParams` 画地形线性/对数/二次雾化 + 可分离高斯模糊 + 平面层剖开黑底提亮暴露边线 + 水平俯视 `0.82^min(d,8)` 分层亮度阶梯与深度等高线 + 玩家碰撞体恒黄实心（`player: Option<[f32; 3]>` 为足底中心世界坐标），`draw_outline_hatched` 画选中框与不可操作斜线，`draw_drop_icon_px` 画掉落物。参数与决策见 `docs/decisions-render-fog.md`、`docs/decisions-settings-zoom.md` 与 `docs/decisions-round6.md`。
+- **render_wgpu**：`FrameBuffer`（CPU 像素缓冲 + `softbuffer` 呈现）与 `TileInstance`（32 字节实例，面向后续 wgpu instanced 绘制）；`build_atlas_rgba` 返回 128×128 图集（默认内嵌 Anima 材质包 `assets/atlas_anima_128x128.rgba`，可用环境变量 `VOXEL_ATLAS_RGBA` 指向的 raw RGBA 文件覆盖；旧程序化图集保留为 `build_atlas_rgba_procedural`）；`bevel_factor` + `BEVEL_HIGHLIGHT/SHADOW/CORNER_HIGHLIGHT/CORNER_SHADOW` 提供左上光源 1px 倒角，`draw_slice_with_fog` 绘制时按「同 `BlockId` 且同 `depth` 的相邻可见层 → 合并、该侧不画倒角」判邻；`clamp_tile_px`（16–48）/ `zoom_step` / `viewport_half_extents` / `screen_pixel_to_cell` / `center_for_zoom_anchor` 等缩放换算；`draw_slice_with_fog`（`draw_slice_with_marker` 委托之并传 `None`）按 `FogParams` 画地形线性/对数/二次雾化 + 可分离高斯模糊 + 平面层剖开黑底提亮暴露边线 + 水平俯视 `0.82^min(d,8)` 分层亮度阶梯与深度等高线 + 玩家碰撞体恒黄实心（`player: Option<[f32; 3]>` 为足底中心世界坐标），`draw_outline_hatched` 画选中框与不可操作斜线，`draw_drop_icon_px` 画掉落物。参数与决策见 `docs/decisions-render-fog.md`、`docs/decisions-settings-zoom.md`、`docs/decisions-round6.md` 与 `UPDATE.md`。
 - **platform**：`Action` 枚举（移动/跳跃/挖放/切模式/旋转/缩放选格/背包/暂停）、`merge_input`（上升沿检测）、`FrameClock`（60Hz 累加，最多追 5 步）。
 - **ui**：`compute_hud(w, h, touch)` 给出快捷栏、模式指示与触控区的布局矩形。
 - **game**：`Game` 持有世界、相机、物理、背包、掉落物、流式管理器；`tick_dt` 为固定步进主循环；`drop.rs` 掉落物物理与拾取；`hud.rs` 快捷栏/背包像素绘制与命中检测（含 `*_with_scale` 独立 GUI 缩放）；`settings.rs` / `settings_ui.rs` 设置持久化与菜单；`i18n.rs` / `cjk_font.rs` 中英双语与内置 12×12 中文点阵字库；`inventory.rs` 槽位操作；`main.rs` 是 winit 事件循环、输入映射与 softbuffer 呈现（Windows 下 `windows_subsystem = "windows"` 无控制台）。

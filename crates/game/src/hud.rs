@@ -224,7 +224,11 @@ fn draw_atlas_tile(
             let sx = (dx * TILE_PX as usize / icon_px as usize).min(TILE_PX as usize - 1);
             let ai = (ty + sy) * stride + (tx + sx) * 4;
             let o = (oy * width as usize + ox) * 3;
-            buf[o..o + 3].copy_from_slice(&atlas[ai..ai + 3]);
+            // 独立图标视为四周全暴露的方块，套用同一套左上光源倒角
+            let bevel = render_wgpu::bevel_factor(sx, sy, true, true, true, true);
+            for c in 0..3 {
+                buf[o + c] = (atlas[ai + c] as f32 * bevel).round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
 }
@@ -486,9 +490,27 @@ mod tests {
             let icon = m.icon_px;
             let ix = x + (m.slot_px - icon) / 2;
             let iy = y + (m.slot_px - icon) / 2;
-            let icon_pixel = [160, 161, 162];
-            assert_eq!(&buf[(iy as usize * w as usize + ix as usize) * 3..][..3], &icon_pixel, "{scale:?} icon center");
-            assert_eq!(&buf[((iy + icon - 1) as usize * w as usize + (ix + icon - 1) as usize) * 3..][..3], &icon_pixel, "{scale:?} icon scaled corner");
+            // 独立图标四周全暴露：左上角受光提亮、内部保持材质原色、右下角背光压暗
+            // （缩略图按最近邻取样，缩小时最外一圈贴图像素可能取样不到，按实际映射取期望值）
+            let base = [160u8, 161, 162];
+            let tinted = |k: f32| -> [u8; 3] {
+                [0, 1, 2].map(|c| (base[c] as f32 * k).round().clamp(0.0, 255.0) as u8)
+            };
+            let map = |d: u32| (d * TILE_PX / icon) as usize;
+            let tl = tinted(render_wgpu::bevel_factor(map(0), map(0), true, true, true, true));
+            let mid = tinted(render_wgpu::bevel_factor(map(icon / 2), map(icon / 2), true, true, true, true));
+            let br = tinted(render_wgpu::bevel_factor(map(icon - 1), map(icon - 1), true, true, true, true));
+            assert_eq!(&buf[(iy as usize * w as usize + ix as usize) * 3..][..3], &tl, "{scale:?} icon top-left bevel highlight");
+            assert_eq!(
+                &buf[((iy + icon / 2) as usize * w as usize + (ix + icon / 2) as usize) * 3..][..3],
+                &mid,
+                "{scale:?} icon interior keeps base color"
+            );
+            assert_eq!(
+                &buf[((iy + icon - 1) as usize * w as usize + (ix + icon - 1) as usize) * 3..][..3],
+                &br,
+                "{scale:?} icon bottom-right bevel shadow"
+            );
             let bar_w = ((40u32 + 1) / 2 * m.text_px).min(m.slot_px - 2 * m.text_px).max(m.text_px);
             let bx = x + m.text_px;
             let by = y + m.slot_px - 2 * m.text_px;
