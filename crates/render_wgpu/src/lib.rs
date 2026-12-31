@@ -29,7 +29,7 @@ pub const TILE_PX_STEP: u32 = 4;
 pub const DEFAULT_TILE_PX: u32 = 16;
 pub const ATLAS_COLS: u32 = 8;
 pub const ATLAS_ROWS: u32 = 8;
-pub const ATLAS_SIZE: u32 = TILE_PX * ATLAS_COLS; // 128x64
+pub const ATLAS_SIZE: u32 = TILE_PX * ATLAS_COLS; // 128x128
 pub const MAX_INSTANCES: u32 = 200_000;
 /// 玩家碰撞体积高度（格），与 `game::PLAYER_HEIGHT` 一致。
 pub const PLAYER_HEIGHT: f32 = 1.7;
@@ -410,9 +410,45 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// 生成 128x64 RGBA 像素图集：16 顶面 + 16 侧面（星露谷风格低饱和手绘感）。
-/// 每格 16x16，程序化生成，不依赖外部图片资源。
+/// 内嵌的 Anima 材质包（`assets/atlas_anima_128x128.rgba`，128×128 RGBA 原始像素）。
+/// 由 `tools/anima_texture/build_atlas_anima.py` 生成：8×8 格 × 16px，顶面 tile 0–31、
+/// 侧面 tile 32–63，编号与程序化图集完全一致。图集只存纯材质、不烘焙边框；边缘倒角
+/// 与同种方块合并由 [`FrameBuffer::draw_slice_with_fog`] 在绘制时按邻接与深度实时计算。
+static ATLAS_ANIMA_RGBA: &[u8] = include_bytes!("../assets/atlas_anima_128x128.rgba");
+
+/// 128×128 RGBA 图集的字节数（8×8 格 × 16px × 4 通道）。
+pub const ATLAS_RGBA_LEN: usize = (ATLAS_SIZE * TILE_PX * ATLAS_ROWS) as usize * 4;
+
+/// 生成 128×128 RGBA 像素图集（16 顶面 + 16 侧面，每格 16×16）。
+///
+/// 数据源优先级：
+/// 1. 环境变量 `VOXEL_ATLAS_RGBA` 指向的原始 RGBA 文件（字节数必须等于 `ATLAS_RGBA_LEN`），
+///    可在不重新编译的情况下替换材质包；
+/// 2. 内嵌的 Anima 材质包（`assets/atlas_anima_128x128.rgba`，默认）。
+///
+/// 旧的程序化图集保留为 [`build_atlas_rgba_procedural`]，可直接调用回退。
 pub fn build_atlas_rgba() -> Vec<u8> {
+    if let Some(path) = std::env::var_os("VOXEL_ATLAS_RGBA") {
+        match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() == ATLAS_RGBA_LEN => return bytes,
+            Ok(bytes) => eprintln!(
+                "VOXEL_ATLAS_RGBA: {} 字节数 {} != {}，改用内嵌 Anima 材质包",
+                path.to_string_lossy(),
+                bytes.len(),
+                ATLAS_RGBA_LEN
+            ),
+            Err(err) => eprintln!(
+                "VOXEL_ATLAS_RGBA: 读取 {} 失败（{err}），改用内嵌 Anima 材质包",
+                path.to_string_lossy()
+            ),
+        }
+    }
+    ATLAS_ANIMA_RGBA.to_vec()
+}
+
+/// 旧版程序化图集（128×128 RGBA）：16 顶面 + 16 侧面（星露谷风格低饱和手绘感）。
+/// 每格 16x16，程序化生成，不依赖外部图片资源；保留作对比与回退。
+pub fn build_atlas_rgba_procedural() -> Vec<u8> {
     let w = ATLAS_SIZE as usize;
     let h = (TILE_PX * ATLAS_ROWS) as usize;
     let mut buf = vec![0u8; w * h * 4];
@@ -473,6 +509,35 @@ pub fn build_atlas_rgba() -> Vec<u8> {
 
 pub fn shader_source() -> &'static str {
     SHADER
+}
+
+/// 贴图内某像素（`ax` 列 / `ay` 行，0..TILE_PX）在给定露边状态下的倒角亮度系数。
+///
+/// 左上光源、1 texel 宽的倒角：上/左露边提亮、下/右露边压暗；上边与左边同时暴露的左上角
+/// 取更强的受光系数，下边与右边同时暴露的右下角取更强的背光系数；水平边（上/下）优先于
+/// 垂直边（左/右），所以右上角跟随上边提亮、左下角跟随下边压暗。未落在露边上的像素返回 1.0。
+///
+/// 「露边」由调用方按邻接关系判定：邻居不是「同 BlockId 且同投影深度」时该侧才裸露；
+/// 合并侧不画倒角，多个同种方块相邻时接缝消失、连成一整块。
+pub fn bevel_factor(ax: usize, ay: usize, top: bool, left: bool, bottom: bool, right: bool) -> f32 {
+    let last = TILE_PX as usize - 1;
+    let on_top = top && ay == 0;
+    let on_bottom = bottom && ay == last;
+    let on_left = left && ax == 0;
+    let on_right = right && ax == last;
+    if on_top {
+        return if on_left { BEVEL_CORNER_HIGHLIGHT } else { BEVEL_HIGHLIGHT };
+    }
+    if on_bottom {
+        return if on_right { BEVEL_CORNER_SHADOW } else { BEVEL_SHADOW };
+    }
+    if on_left {
+        return BEVEL_HIGHLIGHT;
+    }
+    if on_right {
+        return BEVEL_SHADOW;
+    }
+    1.0
 }
 
 /// 计算 viewport 覆盖的格子数（用于调试与性能预算）。
@@ -705,6 +770,25 @@ impl FrameBuffer {
             }
         }
 
+        // 第 1.5 步：平面层透明水下面的第一命中（d≥1）作为水的底色，提前收集，
+        // 既供第 2 步叠色，也供倒角判邻（水下的地形同样要按自己的邻居决定是否合并）。
+        let mut bg_hits: Vec<Option<core_slice::Sample>> = vec![None; cols * rows];
+        for sy in 0..rows {
+            for sx in 0..cols {
+                let idx = sy * cols + sx;
+                if let Some(s) = hits[idx] {
+                    if s.depth == 0
+                        && !s.block.is_solid()
+                        && s.block == core_world::BlockId::Water
+                    {
+                        let [u, v] =
+                            camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
+                        bg_hits[idx] = deeper_hit(world, camera, u, v, 1);
+                    }
+                }
+            }
+        }
+
         // 第 2 步：按纵深做雾化，得到每列的「最前可见层」。
         // * `d=0` 且 `is_solid()`：实心剖开块，内部纯黑（不写 fogged）；
         // * `d=0` 且透明（水/梯/树苗/浆果丛）：按图集绘制；水以半透明蓝叠加于后方地形；
@@ -719,15 +803,7 @@ impl FrameBuffer {
                 let Some(s) = hits[idx] else { continue };
                 // 若平面层为透明水，先把后方第一命中（d>0）作为底色写入，再叠加水。
                 // 若平面层为实心剖开块，整格保持纯黑，不写后方地形；其它情况只画 s 本身。
-                let background = if s.depth == 0
-                    && !s.block.is_solid()
-                    && s.block == core_world::BlockId::Water
-                {
-                    let [u, v] = camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
-                    deeper_hit(world, camera, u, v, 1)
-                } else {
-                    None
-                };
+                let background = bg_hits[idx];
                 let layers = background.into_iter().chain(std::iter::once(s));
                 for s in layers {
                     let solid = s.block.is_solid();
@@ -757,13 +833,38 @@ impl FrameBuffer {
                     let t = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
                     let px = (t % ATLAS_COLS) as usize * TILE_PX as usize;
                     let py = (t / ATLAS_COLS) as usize * TILE_PX as usize;
+                    // 倒角判邻：四邻是否也有「同 BlockId 且同 depth」的可见层。
+                    // 同种同深度 → 该侧合并且不画倒角（多块连成一整块）；异种/异深度/越界/无命中 → 露边。
+                    let same_layer_at = |dx: i32, dy: i32| -> bool {
+                        let nx = sx as i32 + dx;
+                        let ny = sy as i32 + dy;
+                        if nx < 0 || nx >= cols as i32 || ny < 0 || ny >= rows as i32 {
+                            return false;
+                        }
+                        let ni = ny as usize * cols + nx as usize;
+                        let visible = |h: &core_slice::Sample| -> bool {
+                            (h.depth > 0 || !h.block.is_solid())
+                                && h.block == s.block
+                                && h.depth == s.depth
+                        };
+                        hits[ni].as_ref().is_some_and(visible)
+                            || bg_hits[ni]
+                                .as_ref()
+                                .is_some_and(|b| b.block == s.block && b.depth == s.depth)
+                    };
+                    let top_open = !same_layer_at(0, -1);
+                    let bottom_open = !same_layer_at(0, 1);
+                    let left_open = !same_layer_at(-1, 0);
+                    let right_open = !same_layer_at(1, 0);
                     for dy in 0..tile {
+                        let ay = dy * TILE_PX as usize / tile;
                         for dx in 0..tile {
-                            let ai = (py + dy * TILE_PX as usize / tile) * stride
-                                + (px + dx * TILE_PX as usize / tile) * 4;
+                            let ax = dx * TILE_PX as usize / tile;
+                            let ai = (py + ay) * stride + (px + ax) * 4;
                             let ox = sx * tile + dx;
                             let oy = sy * tile + dy;
                             let o = (oy * cw + ox) * 3;
+                            let bevel = bevel_factor(ax, ay, top_open, left_open, bottom_open, right_open);
                             for c in 0..3 {
                                 let base = atlas[ai + c] as f32;
                                 let shaded = base * off_plane_shade;
@@ -1216,6 +1317,125 @@ mod tests {
         let buf = build_atlas_rgba();
         assert_eq!(buf.len(), ATLAS_SIZE as usize * (TILE_PX * ATLAS_ROWS) as usize * 4);
         assert!(buf.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn embedded_anima_atlas_is_full_size_and_pure_material() {
+        use core_world::BlockId;
+        assert_eq!(ATLAS_ANIMA_RGBA.len(), ATLAS_RGBA_LEN);
+        assert!(ATLAS_ANIMA_RGBA.chunks_exact(4).all(|p| p[3] == 255), "atlas is fully opaque");
+        let atlas = build_atlas_rgba();
+        // 草方块顶面(2)与侧面(34)不同：侧面是上绿下土的断面
+        assert_ne!(
+            atlas_px(&atlas, BlockId::Grass.atlas_tile(true), 8, 8),
+            atlas_px(&atlas, BlockId::Grass.atlas_tile(false), 8, 8),
+        );
+        // 图集只存纯材质：倒角由渲染时按邻居/深度实时叠加，边缘不再烘焙统一暗边
+        assert_eq!(atlas, ATLAS_ANIMA_RGBA.to_vec());
+        // 未使用槽位保持纯黑不透明（与旧图集约定一致）
+        assert_eq!(atlas_px(&atlas, 12, 8, 8), [0, 0, 0]);
+    }
+
+    #[test]
+    fn bevel_factor_follows_top_left_light_and_horizontal_priority() {
+        // 非边缘像素（含次外圈）不受影响
+        assert_eq!(bevel_factor(8, 8, true, true, true, true), 1.0);
+        assert_eq!(bevel_factor(7, 7, true, true, true, true), 1.0);
+        assert_eq!(bevel_factor(14, 8, true, true, true, true), 1.0, "only the outer 1 texel is beveled");
+        assert_eq!(bevel_factor(8, 14, true, true, true, true), 1.0);
+        // 上/左受光提亮、下/右背光压暗
+        assert_eq!(bevel_factor(0, 8, false, true, false, false), BEVEL_HIGHLIGHT);
+        assert_eq!(bevel_factor(8, 0, true, false, false, false), BEVEL_HIGHLIGHT);
+        assert_eq!(bevel_factor(15, 8, false, false, false, true), BEVEL_SHADOW);
+        assert_eq!(bevel_factor(8, 15, false, false, true, false), BEVEL_SHADOW);
+        // 左上角 / 右下角更强调
+        assert_eq!(bevel_factor(0, 0, true, true, false, false), BEVEL_CORNER_HIGHLIGHT);
+        assert_eq!(bevel_factor(15, 15, false, false, true, true), BEVEL_CORNER_SHADOW);
+        // 水平边优先于垂直边：右上角跟随上边提亮，左下角跟随下边压暗
+        assert_eq!(bevel_factor(15, 0, true, false, false, true), BEVEL_HIGHLIGHT);
+        assert_eq!(bevel_factor(0, 15, false, true, true, false), BEVEL_SHADOW);
+        // 被同种同深度邻居合并的一侧（未暴露）不画倒角
+        assert_eq!(bevel_factor(0, 0, false, false, false, false), 1.0);
+        assert_eq!(bevel_factor(15, 8, false, false, false, false), 1.0);
+        assert_eq!(bevel_factor(0, 8, false, false, false, false), 1.0);
+    }
+
+    fn tinted(p: [u8; 3], k: f32) -> [u8; 3] {
+        [0, 1, 2].map(|c| (p[c] as f32 * k).round().clamp(0.0, 255.0) as u8)
+    }
+
+    #[test]
+    fn same_block_same_depth_neighbors_merge_and_exposed_or_different_blocks_keep_bevel() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        // 玩家 y=4 → y_plane=5；在头层放 [梯子][梯子][树苗]（非实心、depth=0、直接按图集绘制不雾化）
+        world.set_block(0, 5, 0, BlockId::Ladder);
+        world.set_block(1, 5, 0, BlockId::Ladder);
+        world.set_block(2, 5, 0, BlockId::Sapling);
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]);
+        let mut fb = FrameBuffer::new(256, 192);
+        fb.draw_slice(&world, &cam, 8, 6, &atlas);
+        let px_at = |fb: &FrameBuffer, u: i32, v: i32, dx: usize, dy: usize| -> [u8; 3] {
+            let [sx, sy] = cam.plane_to_screen_cell(u, v, 8, 6);
+            fb_px(fb, sx as usize * 16 + dx, sy as usize * 16 + dy)
+        };
+        let ladder = BlockId::Ladder.atlas_tile(true);
+        let sapling = BlockId::Sapling.atlas_tile(true);
+        // 1) 同种同深度相邻：接缝两侧都不画倒角，直接用材质原色连接（像一个整体大块）
+        assert_eq!(px_at(&fb, 0, 0, 15, 8), atlas_px(&atlas, ladder, 15, 8), "merged seam: left tile right column");
+        assert_eq!(px_at(&fb, 1, 0, 0, 8), atlas_px(&atlas, ladder, 0, 8), "merged seam: right tile left column");
+        assert_eq!(px_at(&fb, 0, 0, 8, 8), atlas_px(&atlas, ladder, 8, 8), "merged interior untouched");
+        // 2) 合并体的外轮廓仍露边：左上受光提亮、右下背光压暗
+        assert_eq!(px_at(&fb, 0, 0, 0, 8), tinted(atlas_px(&atlas, ladder, 0, 8), BEVEL_HIGHLIGHT), "outer left lit");
+        assert_eq!(px_at(&fb, 0, 0, 8, 0), tinted(atlas_px(&atlas, ladder, 8, 0), BEVEL_HIGHLIGHT), "top exposed lit");
+        assert_eq!(px_at(&fb, 0, 0, 8, 15), tinted(atlas_px(&atlas, ladder, 8, 15), BEVEL_SHADOW), "bottom exposed shadowed");
+        assert_eq!(px_at(&fb, 1, 0, 15, 8), tinted(atlas_px(&atlas, ladder, 15, 8), BEVEL_SHADOW), "right side facing sapling shadowed");
+        // 3) 异种相邻：各自画自己的暴露边 —— 梯子右侧暗边 + 树苗左侧亮边
+        assert_eq!(px_at(&fb, 2, 0, 0, 8), tinted(atlas_px(&atlas, sapling, 0, 8), BEVEL_HIGHLIGHT), "sapling left lit");
+        assert_eq!(px_at(&fb, 2, 0, 15, 8), tinted(atlas_px(&atlas, sapling, 15, 8), BEVEL_SHADOW), "sapling right shadowed");
+    }
+
+    #[test]
+    fn same_block_at_different_depth_keeps_bevel_edge() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        // 玩家 y=4 → y_plane=5。x<=0 的石头在 y=3（depth=2），x>=1 的石头抬高到 y=4（depth=1）：
+        // 屏幕平面上相邻且同为石头，但深度不同（台阶）→ 不合并，交界处保留倒角。
+        for x in -6..=6 {
+            for z in -6..=6 {
+                if x <= 0 {
+                    world.set_block(x, 3, z, BlockId::Stone);
+                } else {
+                    world.set_block(x, 4, z, BlockId::Stone);
+                }
+            }
+        }
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]);
+        let params = FogParams { sigma_max: 0.0, ..FogParams::default() };
+        let mut fb = FrameBuffer::new(256, 192);
+        fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(params.clone()));
+        // depth=1 的石头在 x=1 列，其左侧邻居是 depth=2 的同类石头：不同深度 → 露边提亮
+        let [sx, sy] = cam.plane_to_screen_cell(1, 0, 8, 6);
+        let stone = BlockId::Stone.atlas_tile(true);
+        let lit = tinted(atlas_px(&atlas, stone, 0, 8), BEVEL_HIGHLIGHT);
+        assert_near(
+            fb_px(&fb, sx as usize * 16, sy as usize * 16 + 8),
+            fogged_pixel(lit, 1, &params, true),
+            3,
+            "depth-step edge keeps lit bevel",
+        );
+        // 同一 depth 内部（x=2 的左侧邻居 x=1 同 depth）不画倒角：像素回到材质原色×分层/雾化
+        let [sx2, sy2] = cam.plane_to_screen_cell(2, 0, 8, 6);
+        assert_near(
+            fb_px(&fb, sx2 as usize * 16, sy2 as usize * 16 + 8),
+            fogged_pixel(atlas_px(&atlas, stone, 0, 8), 1, &params, true),
+            3,
+            "same-depth neighbour merged: no bevel on shared seam",
+        );
     }
 
     #[test]

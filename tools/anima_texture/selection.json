@@ -1,0 +1,323 @@
+{
+  "note": "Voxel Slice Anima texture set - selection & processing",
+  "side_gain": 0.86,
+  "edge": {
+    "mode": "runtime bevel + same-block/depth merge (render_wgpu)",
+    "highlight": 1.18,
+    "shadow": 0.72,
+    "corner_highlight": 1.3,
+    "corner_shadow": 0.58,
+    "width_texels": 1,
+    "merge_rule": "same BlockId and same projected depth"
+  },
+  "materials": {
+    "dirt": {
+      "candidate": "dirt_3.png",
+      "seed": 543757,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, top-down view, seamless tileable pattern of dirt soil ground, warm brown earth with small pebbles, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.72,
+        "brightness": 0.8
+      }
+    },
+    "grass_top": {
+      "candidate": "grass_top_2.png",
+      "seed": 535938,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, top-down view, seamless tileable pattern of lush green grass field, short grass blades, fresh green, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.88,
+        "brightness": 0.95
+      }
+    },
+    "grass_side": {
+      "candidate": "grass_side_2.png",
+      "seed": 536038,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art side view texture of a grass block in a platformer game, green grass layer along the top edge, brown dirt soil with small pebbles below, clear horizontal grass-dirt boundary, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.85,
+        "brightness": 0.95
+      }
+    },
+    "stone": {
+      "candidate": "stone_2.png",
+      "seed": 536138,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, top-down view, seamless tileable pattern of rough grey stone rock surface, cracked granite, medium grey, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.35,
+        "brightness": 0.8
+      }
+    },
+    "wood_top": {
+      "candidate": "wood_top_2.png",
+      "seed": 536238,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, top-down view, wooden log cross section, concentric tree growth rings, warm brown wood, tree trunk end, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.88,
+        "brightness": 0.95
+      }
+    },
+    "wood_side": {
+      "candidate": "wood_side_3.png",
+      "seed": 544257,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, seamless tileable pattern of tree bark, vertical dark brown ridges and grooves, wooden log side, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.85,
+        "brightness": 0.88
+      }
+    },
+    "plank": {
+      "candidate": "plank_1.png",
+      "seed": 528519,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, seamless tileable pattern of wooden planks, horizontal wooden boards with dark seams, warm light brown wood, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.85,
+        "brightness": 0.93
+      }
+    },
+    "cobble": {
+      "candidate": "cobble_1.png",
+      "seed": 528619,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, seamless tileable pattern of cobblestone pavement, rounded grey stones with dark gaps, mossy medieval road, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.72,
+        "brightness": 0.9
+      }
+    },
+    "sand": {
+      "candidate": "sand_3.png",
+      "seed": 544557,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, top-down view, seamless tileable pattern of fine pale yellow sand, desert beach surface, soft ripples, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.9,
+        "brightness": 0.96
+      }
+    },
+    "water": {
+      "candidate": "water_2.png",
+      "seed": 536738,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, top-down view, seamless tileable pattern of deep blue water surface, gentle ripples and small waves, clear blue, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.88,
+        "brightness": 0.92
+      }
+    },
+    "ore_iron": {
+      "candidate": "ore_iron_4.png",
+      "seed": 933333,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, seamless tileable pattern of grey stone embedded with iron ore, pale silver-grey and beige metallic nuggets scattered in grey rock, mining game, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.45,
+        "brightness": 0.92
+      }
+    },
+    "ore_copper": {
+      "candidate": "ore_copper_3.png",
+      "seed": 544857,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, seamless tileable pattern of grey stone embedded with copper ore, orange and green oxidized copper chunks and speckles in grey rock, mining game, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.85,
+        "brightness": 0.95
+      }
+    },
+    "ore_coal": {
+      "candidate": "ore_coal_0.png",
+      "seed": 521200,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, seamless tileable pattern of grey stone embedded with coal ore, black coal lumps and dark flecks in grey rock, mining game, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.55,
+        "brightness": 0.9
+      }
+    },
+    "bedrock": {
+      "candidate": "bedrock_3.png",
+      "seed": 545057,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, seamless tileable pattern of very dark bedrock, black and charcoal jagged rock, ominous deep underground stone, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.6,
+        "brightness": 1.0
+      }
+    },
+    "ladder": {
+      "candidate": "ladder_0.png",
+      "seed": 521400,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, wooden ladder seen from the front, two vertical side rails and evenly spaced horizontal rungs, grey-brown wood, dark background, fills entire frame, game asset, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.55,
+        "brightness": 0.95
+      }
+    },
+    "sapling": {
+      "candidate": "sapling_4.png",
+      "seed": 911111,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, top-down view of a small green tree seedling growing out of dark brown soil, fresh green leaves, centered, fills entire frame, game asset, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.85,
+        "brightness": 0.95
+      }
+    },
+    "leaves": {
+      "candidate": "leaves_2.png",
+      "seed": 537438,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, top-down view, seamless tileable pattern of dense green tree leaves foliage canopy, deep forest green, clustered leaf shapes, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.85,
+        "brightness": 0.95
+      }
+    },
+    "berrybush": {
+      "candidate": "berrybush_3.png",
+      "seed": 545457,
+      "prompt": "year 2026, newest, masterpiece, best quality, score_7, highres, aesthetic, safe, pixel art texture, top-down view of a wild berry bush, dense green leaves with bright red berries, fills entire frame, game asset, flat colors, limited palette, crisp hard pixels, fills entire frame, no characters, no text, no watermark, no border",
+      "adjust": {
+        "saturation": 0.85,
+        "brightness": 0.95
+      }
+    }
+  },
+  "blocks": [
+    {
+      "BlockId": "Dirt",
+      "name": "泥土",
+      "top_material": "dirt",
+      "side_material": "dirt",
+      "top_tile": 1,
+      "side_tile": 33,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "Grass",
+      "name": "草方块",
+      "top_material": "grass_top",
+      "side_material": "grass_side",
+      "top_tile": 2,
+      "side_tile": 34,
+      "anisotropic": true
+    },
+    {
+      "BlockId": "Stone",
+      "name": "石头",
+      "top_material": "stone",
+      "side_material": "stone",
+      "top_tile": 3,
+      "side_tile": 35,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "Wood",
+      "name": "原木",
+      "top_material": "wood_top",
+      "side_material": "wood_side",
+      "top_tile": 4,
+      "side_tile": 36,
+      "anisotropic": true
+    },
+    {
+      "BlockId": "Plank",
+      "name": "木板",
+      "top_material": "plank",
+      "side_material": "plank",
+      "top_tile": 5,
+      "side_tile": 37,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "Cobble",
+      "name": "圆石",
+      "top_material": "cobble",
+      "side_material": "cobble",
+      "top_tile": 6,
+      "side_tile": 38,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "Sand",
+      "name": "沙子",
+      "top_material": "sand",
+      "side_material": "sand",
+      "top_tile": 7,
+      "side_tile": 39,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "Water",
+      "name": "水",
+      "top_material": "water",
+      "side_material": "water",
+      "top_tile": 8,
+      "side_tile": 40,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "OreIron",
+      "name": "铁矿",
+      "top_material": "ore_iron",
+      "side_material": "ore_iron",
+      "top_tile": 9,
+      "side_tile": 41,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "OreCopper",
+      "name": "铜矿",
+      "top_material": "ore_copper",
+      "side_material": "ore_copper",
+      "top_tile": 10,
+      "side_tile": 42,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "OreCoal",
+      "name": "煤矿",
+      "top_material": "ore_coal",
+      "side_material": "ore_coal",
+      "top_tile": 11,
+      "side_tile": 43,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "Bedrock",
+      "name": "基岩",
+      "top_material": "bedrock",
+      "side_material": "bedrock",
+      "top_tile": 15,
+      "side_tile": 47,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "Ladder",
+      "name": "梯子",
+      "top_material": "ladder",
+      "side_material": "ladder",
+      "top_tile": 16,
+      "side_tile": 48,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "Sapling",
+      "name": "树苗",
+      "top_material": "sapling",
+      "side_material": "sapling",
+      "top_tile": 17,
+      "side_tile": 49,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "Leaves",
+      "name": "树叶",
+      "top_material": "leaves",
+      "side_material": "leaves",
+      "top_tile": 18,
+      "side_tile": 50,
+      "anisotropic": false
+    },
+    {
+      "BlockId": "BerryBush",
+      "name": "浆果丛",
+      "top_material": "berrybush",
+      "side_material": "berrybush",
+      "top_tile": 19,
+      "side_tile": 51,
+      "anisotropic": false
+    }
+  ]
+}

@@ -36,6 +36,7 @@
 | [docs/decisions-round7.md](docs/decisions-round7.md) | 第七轮：非本层统一变暗、仅限本平面与 Shift 跨平面建造、选中框三态、碰撞箱对齐、30 分钟昼夜、剖开渐暗、方块硬度与裂纹、加载半径文案 |
 | [docs/00-实现路线.md](docs/00-实现路线.md) | 第一原则、技术选型、坐标与投影公式、全部 21 项用户指导批次表、踩坑与后续方向 |
 | [docs/01-全平台极致性能架构.md](docs/01-全平台极致性能架构.md) | 跨平台矩阵、性能硬规则与长期架构（wgpu 实例化、区块 dirty 缓存、固定 tick） |
+| [UPDATE.md](UPDATE.md) | 更新记录：最近一次为「Anima AI 材质包接入 + 运行时倒角边缘与同种方块合并」（2026-12-31） |
 
 ### 当前验证基线
 
@@ -133,12 +134,13 @@ voxel-slice-game/
 │   ├── decisions-round6.md          # 第六轮：1.5 格跳跃、自动跳格、中英语言、水平分层、去控制台
 │   └── decisions-round7.md          # 第七轮：仅本平面/跨平面、昼夜、硬度挖掘、剖开渐暗、选中框三态
 ├── tools/
-│   └── gen_cjk_font.py              # 内置 12×12 中文字库生成脚本
+│   ├── gen_cjk_font.py              # 内置 12×12 中文字库生成脚本
+│   └── anima_texture/               # Anima(AI) 材质包生成/处理流水线与选材元数据
 └── crates/
     ├── core_world/                # BlockId、Chunk、VoxelWorld（纯逻辑，零依赖）
     ├── core_slice/                # SliceCamera、投影/反投影、玩家平面扫描（纯逻辑）
     ├── core_gen/                  # 地形生成、Streamer、存档编解码、背包纯数据
-    ├── render_wgpu/               # FrameBuffer、图集、TileInstance、缩放换算、wgpu 管线
+    ├── render_wgpu/               # FrameBuffer、图集（assets/atlas_anima_128x128.rgba）、TileInstance、缩放换算、wgpu 管线
     ├── platform/                  # Action 输入动作、InputState、FrameClock（60Hz）
     ├── ui/                        # 桌面/移动 HUD 布局描述（纯数据）
     └── game/                      # 组装层：Game 状态机、物理、挖放、HUD、设置面板、窗口入口
