@@ -85,10 +85,18 @@ impl SettingsUi {
     }
 }
 
-/// 总行数：11 个参数行 + 22 个绑定行。
-pub const ROW_COUNT: usize = 11 + BindingId::ALL.len();
-pub const PARAM_ROWS: usize = 11;
+/// 总行数：12 个参数行 + 18 个绑定行。
+pub const ROW_COUNT: usize = PARAM_ROWS + BindingId::ALL.len();
+pub const PARAM_ROWS: usize = 12;
 const VISIBLE_ROWS: usize = 14;
+
+/// 两列排版常量：左列标签、右列 `< 值 >`；按 960×576 与 GUI 缩放自适应。
+const TEXT_SCALE: u32 = 2;
+const HEADER_H: u32 = 40;
+const FOOTER_H: u32 = 36;
+const ROW_PAD_X: u32 = 14;
+const ARROW_W: u32 = 30;
+const ROW_W: u32 = 700;
 
 fn glyph(ch: u8) -> Option<[u8; 7]> {
     FONT.iter().find(|(c, _)| *c == ch).map(|(_, g)| *g)
@@ -181,57 +189,126 @@ const GUI_SCALES: [GuiScale; 5] = [
     GuiScale::S200,
 ];
 
-impl SettingsUi {
-    /// 返回当前选中行的展示文本（标签 + 值），按 `settings.language` 本地化。
-    pub fn row_text(&self, settings: &Settings, eff_radius: i32, row: usize) -> String {
-        let lang = settings.language;
-        if row < PARAM_ROWS {
-            let (label, value) = match row {
-                0 => (i18n::param_label(lang, row), settings.fog_curve.name().to_string()),
-                1 => (i18n::param_label(lang, row), format!("{}", settings.fog_d_max.round() as i32)),
-                2 => (
-                    i18n::param_label(lang, row),
-                    format!("{},{},{}", settings.fog_near[0], settings.fog_near[1], settings.fog_near[2]),
-                ),
-                3 => (
-                    i18n::param_label(lang, row),
-                    format!("{},{},{}", settings.fog_far[0], settings.fog_far[1], settings.fog_far[2]),
-                ),
-                4 => (i18n::param_label(lang, row), format!("{}", settings.fog_sigma_max)),
-                5 => (
-                    i18n::param_label(lang, row),
-                    match lang {
-                        Language::Zh => format!("{} 个方块", eff_radius),
-                        Language::En => format!("{} BLOCKS", eff_radius),
-                    },
-                ),
-                6 => (i18n::param_label(lang, row), format!("{:.2}X", settings.gui_scale.factor())),
-                7 => (
-                    i18n::param_label(lang, row),
-                    match settings.language {
-                        Language::Zh => "中文".to_string(),
-                        Language::En => "EN".to_string(),
-                    },
-                ),
-                8 => (i18n::param_label(lang, row), i18n::on_off(lang, settings.auto_step).to_string()),
-                9 => (i18n::param_label(lang, row), i18n::on_off(lang, settings.plane_only).to_string()),
-                10 => (
-                    i18n::param_label(lang, row),
-                    format!("{}%", (settings.world_brightness * 100.0).round() as i32),
-                ),
-                _ => unreachable!(),
-            };
-            // 中文 12px 比英文 5px 宽，标签列按视觉宽度补空格对齐
-            let label_w = label.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
-            let pad = 14usize.saturating_sub(label_w);
-            format!("{}{}: {}", label, " ".repeat(pad), value)
-        } else {
-            let id = BindingId::ALL[row - PARAM_ROWS];
-            let label = i18n::key_label(lang, id);
-            let label_w = label.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
-            let pad = 14usize.saturating_sub(label_w);
-            format!("{}{}: {}", label, " ".repeat(pad), settings.key_of(id))
+/// `draw`、`hit_test` 共用的布局参数（全部为像素坐标）。
+#[derive(Clone, Copy, Debug)]
+struct PanelGeometry {
+    x0: u32,
+    y0: u32,
+    panel_w: u32,
+    panel_h: u32,
+    row_h: u32,
+    row_y0: u32,
+    scale: u32,
+    label_x: u32,
+    left_arrow_x0: u32,
+    right_arrow_x0: u32,
+    arrow_w: u32,
+}
+
+impl PanelGeometry {
+    fn row_y(&self, visible_index: usize) -> u32 {
+        self.row_y0 + visible_index as u32 * self.row_h
+    }
+}
+
+/// 文本视觉宽度（ASCII 1 单位，中文/全角 2 单位），用于对齐与裁切。
+fn visual_width(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// 按视觉宽度上限截断文本（保证两列不重叠）。
+fn clamp_visual(text: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if used + w > max_units {
+            break;
         }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+impl SettingsUi {
+    /// 面板几何：随 `width/height` 与 `settings.gui_scale` 缩放，保证 960×576 下不溢出。
+    fn panel_geometry(width: u32, height: u32, settings: &Settings) -> PanelGeometry {
+        let factor = settings.gui_scale.factor();
+        let scale = ((TEXT_SCALE as f32 * factor).round() as u32).clamp(1, 4);
+        let raw_line_h = (scale * 12 + 10).max(24);
+        let content_h = raw_line_h * VISIBLE_ROWS as u32 + HEADER_H + FOOTER_H;
+        let max_h = height.saturating_sub(16).max(1);
+        let panel_h = content_h.min(max_h);
+        let panel_w = (ROW_W * scale / TEXT_SCALE + ROW_PAD_X * 2)
+            .min(width.saturating_sub(16).max(1));
+        let x0 = width.saturating_sub(panel_w) / 2;
+        let y0 = height.saturating_sub(panel_h) / 2;
+        let row_h = raw_line_h
+            .min((panel_h.saturating_sub(HEADER_H + FOOTER_H)) / VISIBLE_ROWS as u32)
+            .max(1);
+        let row_y0 = y0 + HEADER_H;
+        let value_right = x0 + panel_w.saturating_sub(ROW_PAD_X);
+        let raw_arrow_w = (ARROW_W * scale / TEXT_SCALE).max(8);
+        let right_arrow_x0 = value_right.saturating_sub(raw_arrow_w);
+        let left_arrow_x0 = x0
+            + ROW_PAD_X
+            + (panel_w.saturating_sub(ROW_PAD_X * 2)) / 2
+            + 40 * scale / TEXT_SCALE;
+        let left_arrow_x0 = left_arrow_x0.min(right_arrow_x0.saturating_sub(raw_arrow_w * 2));
+        let arrow_w = raw_arrow_w.min(right_arrow_x0.saturating_sub(left_arrow_x0)).max(1);
+        PanelGeometry {
+            x0, y0, panel_w, panel_h, row_h, row_y0, scale,
+            label_x: x0 + ROW_PAD_X,
+            left_arrow_x0, right_arrow_x0, arrow_w,
+        }
+    }
+
+    fn scroll_offset(&self) -> usize {
+        self.selected
+            .saturating_sub(VISIBLE_ROWS - 2)
+            .min(ROW_COUNT.saturating_sub(VISIBLE_ROWS))
+    }
+
+    /// 返回指定行的 `(label_text, value_text)`，按 `settings.language` 本地化。
+    /// 左列纯标签、右列纯值，由 `draw` 分两列绘制，避免中英文长度差异造成错位。
+    pub fn row_layout(&self, settings: &Settings, eff_radius: i32, row: usize) -> (String, String) {
+        if row < PARAM_ROWS {
+            let label = i18n::param_label(settings.language, row).to_string();
+            let value = match row {
+                0 => settings.fog_curve.name().to_string(),
+                1 => format!("{}", settings.fog_d_max.round() as i32),
+                2 => format!("{},{},{}", settings.fog_near[0], settings.fog_near[1], settings.fog_near[2]),
+                3 => format!("{},{},{}", settings.fog_far[0], settings.fog_far[1], settings.fog_far[2]),
+                4 => format!("{}", settings.fog_sigma_max),
+                5 => match settings.language {
+                    Language::Zh => format!("{}×16 个方块", eff_radius),
+                    Language::En => format!("{}×16 BLOCKS", eff_radius),
+                },
+                6 => format!("{:.2}X", settings.gui_scale.factor()),
+                7 => match settings.language {
+                    Language::Zh => "中文".to_string(),
+                    Language::En => "EN".to_string(),
+                },
+                8 => i18n::on_off(settings.language, settings.auto_step).to_string(),
+                9 => i18n::on_off(settings.language, settings.plane_only).to_string(),
+                10 => format!("{}%", (settings.world_brightness * 100.0).round() as i32),
+                11 => format!("{}PX", settings.zoom_px),
+                _ => String::new(),
+            };
+            (label, value)
+        } else if let Some(&id) = BindingId::ALL.get(row - PARAM_ROWS) {
+            (i18n::key_label(settings.language, id).to_string(), settings.key_of(id).to_string())
+        } else {
+            (String::new(), String::new())
+        }
+    }
+
+    /// 兼容旧接口：返回当前选中行的单行展示文本（标签 + 值）。
+    pub fn row_text(&self, settings: &Settings, eff_radius: i32, row: usize) -> String {
+        let (label, value) = self.row_layout(settings, eff_radius, row);
+        let pad = 14usize.saturating_sub(visual_width(&label));
+        format!("{}{}: {}", label, " ".repeat(pad), value)
     }
 
     /// 左右键改值；返回是否改了需要保存的设置。
@@ -240,63 +317,66 @@ impl SettingsUi {
             return false;
         }
         let dir = dir.signum();
-        let changed = if self.selected < PARAM_ROWS {
-            match self.selected {
-                0 => {
-                    let i = FOG_CURVES.iter().position(|&c| c == settings.fog_curve).unwrap_or(0);
-                    let next = (i as i32 + dir).rem_euclid(FOG_CURVES.len() as i32) as usize;
-                    settings.fog_curve = FOG_CURVES[next];
-                    true
-                }
-                1 => {
-                    settings.fog_d_max = (settings.fog_d_max + dir as f32 * 2.0).clamp(4.0, 64.0);
-                    true
-                }
-                2 | 3 => {
-                    let c = if self.selected == 2 { &mut settings.fog_near } else { &mut settings.fog_far };
-                    for v in c.iter_mut() {
-                        *v = (*v as i32 + dir * 8).clamp(0, 255) as u8;
-                    }
-                    true
-                }
-                4 => {
-                    settings.fog_sigma_max =
-                        ((settings.fog_sigma_max + dir as f32 * 0.5) * 2.0).round() / 2.0;
-                    settings.fog_sigma_max = settings.fog_sigma_max.clamp(0.0, 8.0);
-                    true
-                }
-                5 => {
-                    settings.load_radius = (settings.load_radius + dir).clamp(1, 8);
-                    true
-                }
-                6 => {
-                    let i = GUI_SCALES.iter().position(|&s| s == settings.gui_scale).unwrap_or(1);
-                    let next = (i as i32 + dir).rem_euclid(GUI_SCALES.len() as i32) as usize;
-                    settings.gui_scale = GUI_SCALES[next];
-                    true
-                }
-                7 => {
-                    settings.language = settings.language.toggle();
-                    true
-                }
-                8 => {
-                    settings.auto_step = !settings.auto_step;
-                    true
-                }
-                9 => {
-                    settings.plane_only = !settings.plane_only;
-                    true
-                }
-                10 => {
-                    settings.world_brightness = Settings::clamp_world_brightness(
-                        ((settings.world_brightness * 100.0).round() + dir as f32 * 10.0) / 100.0,
-                    );
-                    true
-                }
-                _ => false,
+        if self.selected >= PARAM_ROWS {
+            return false;
+        }
+        let changed = match self.selected {
+            0 => {
+                let i = FOG_CURVES.iter().position(|&c| c == settings.fog_curve).unwrap_or(0);
+                let next = (i as i32 + dir).rem_euclid(FOG_CURVES.len() as i32) as usize;
+                settings.fog_curve = FOG_CURVES[next];
+                true
             }
-        } else {
-            false
+            1 => {
+                settings.fog_d_max = (settings.fog_d_max + dir as f32 * 2.0).clamp(4.0, 64.0);
+                true
+            }
+            2 | 3 => {
+                let c = if self.selected == 2 { &mut settings.fog_near } else { &mut settings.fog_far };
+                for v in c.iter_mut() {
+                    *v = (*v as i32 + dir * 8).clamp(0, 255) as u8;
+                }
+                true
+            }
+            4 => {
+                settings.fog_sigma_max =
+                    ((settings.fog_sigma_max + dir as f32 * 0.5) * 2.0).round() / 2.0;
+                settings.fog_sigma_max = settings.fog_sigma_max.clamp(0.0, 8.0);
+                true
+            }
+            5 => {
+                settings.load_radius = (settings.load_radius + dir).clamp(1, 8);
+                true
+            }
+            6 => {
+                let i = GUI_SCALES.iter().position(|&s| s == settings.gui_scale).unwrap_or(1);
+                let next = (i as i32 + dir).rem_euclid(GUI_SCALES.len() as i32) as usize;
+                settings.gui_scale = GUI_SCALES[next];
+                true
+            }
+            7 => {
+                settings.language = settings.language.toggle();
+                true
+            }
+            8 => {
+                settings.auto_step = !settings.auto_step;
+                true
+            }
+            9 => {
+                settings.plane_only = !settings.plane_only;
+                true
+            }
+            10 => {
+                settings.world_brightness = Settings::clamp_world_brightness(
+                    ((settings.world_brightness * 100.0).round() + dir as f32 * 10.0) / 100.0,
+                );
+                true
+            }
+            11 => {
+                settings.zoom_px = Settings::zoom_step(settings.zoom_px, dir);
+                true
+            }
+            _ => false,
         };
         if changed {
             self.message = Some(FootKey::Saved);
@@ -319,12 +399,7 @@ impl SettingsUi {
         if self.capturing {
             self.capturing = false;
             let id = BindingId::ALL[self.selected - PARAM_ROWS];
-            let ok = if id == BindingId::ScrollZoom {
-                settings.bindings.scroll_zoom = key.to_string();
-                true
-            } else {
-                settings.bind(id, key)
-            };
+            let ok = settings.bind(id, key);
             if ok {
                 self.message = Some(FootKey::Bound);
                 return (true, true);
@@ -341,28 +416,86 @@ impl SettingsUi {
                 self.move_selection(1);
                 (true, false)
             }
-            "ArrowLeft" => (true, self.adjust(settings, -1) || {
-                if self.selected >= PARAM_ROWS
-                    && BindingId::ALL[self.selected - PARAM_ROWS] == BindingId::ScrollZoom
-                {
-                    settings.bindings.scroll_zoom = "ScrollDown".to_string();
-                    true
-                } else { false }
-            }),
-            "ArrowRight" => (true, self.adjust(settings, 1) || {
-                if self.selected >= PARAM_ROWS
-                    && BindingId::ALL[self.selected - PARAM_ROWS] == BindingId::ScrollZoom
-                {
-                    settings.bindings.scroll_zoom = "ScrollUp".to_string();
-                    true
-                } else { false }
-            }),
+            "ArrowLeft" => (true, self.adjust(settings, -1)),
+            "ArrowRight" => (true, self.adjust(settings, 1)),
             "Enter" | "NumpadEnter" if self.selected >= PARAM_ROWS => {
                 self.capturing = true;
                 self.message = Some(FootKey::Press);
                 (true, false)
             }
             _ => (true, false),
+        }
+    }
+
+    /// 鼠标命中测试：返回 `(row, dir)`，dir=-1 左箭头、+1 右箭头、0 行中间；
+    /// 面板外返回 `None`。
+    pub fn hit_test(
+        &self,
+        width: u32,
+        height: u32,
+        settings: &Settings,
+        eff_radius: i32,
+        px: u32,
+        py: u32,
+    ) -> Option<(usize, i32)> {
+        let _ = eff_radius;
+        let geo = Self::panel_geometry(width, height, settings);
+        if px < geo.x0 || px >= geo.x0 + geo.panel_w
+            || py < geo.row_y0 || py >= geo.row_y0 + geo.row_h * VISIBLE_ROWS as u32
+        {
+            return None;
+        }
+        let visible = ((py - geo.row_y0) / geo.row_h) as usize;
+        if visible >= VISIBLE_ROWS {
+            return None;
+        }
+        let row = self.scroll_offset() + visible;
+        if row >= ROW_COUNT {
+            return None;
+        }
+        let dir = if px >= geo.left_arrow_x0 && px < geo.left_arrow_x0 + geo.arrow_w {
+            -1
+        } else if px >= geo.right_arrow_x0 && px < geo.right_arrow_x0 + geo.arrow_w {
+            1
+        } else {
+            0
+        };
+        Some((row, dir))
+    }
+
+    /// 鼠标点击处理：返回 `(consumed, settings_changed)`。
+    /// 参数行点左右箭头调值，点中间仅选中；绑定行点中间进入按键捕获。
+    /// `gui_scale` 用于按当前 GUI 缩放命中面板（与绘制一致）。
+    pub fn handle_click(
+        &mut self,
+        settings: &mut Settings,
+        eff_radius: i32,
+        width: u32,
+        height: u32,
+        px: u32,
+        py: u32,
+        gui_scale: crate::settings::GuiScale,
+    ) -> (bool, bool) {
+        let scale_settings = Settings { gui_scale, ..settings.clone() };
+        let Some((row, dir)) = self.hit_test(width, height, &scale_settings, eff_radius, px, py) else {
+            return (false, false);
+        };
+        if self.capturing {
+            return (true, false);
+        }
+        self.selected = row;
+        if row < PARAM_ROWS {
+            if dir != 0 {
+                (true, self.adjust(settings, dir))
+            } else {
+                (true, false)
+            }
+        } else if dir == 0 {
+            self.capturing = true;
+            self.message = Some(FootKey::Press);
+            (true, false)
+        } else {
+            (true, false)
         }
     }
 
@@ -375,40 +508,48 @@ impl SettingsUi {
         settings: &Settings,
         eff_radius: i32,
     ) {
-        let px = match settings.gui_scale {
-            GuiScale::S075 => 2,
-            GuiScale::S100 | GuiScale::S125 => 2,
-            GuiScale::S150 | GuiScale::S200 => 3,
-        };
-        let line_h = (12 * px + 6).max(7 * px + 6);
-        let panel_w = (58 * 6 * px + 24).min(width.saturating_sub(16));
-        let panel_h = (line_h * (VISIBLE_ROWS + 3) as u32 + 16).min(height.saturating_sub(16));
-        let x0 = width.saturating_sub(panel_w) / 2;
-        let y0 = height.saturating_sub(panel_h) / 2;
-        fill_rect(buf, width, height, x0, y0, panel_w, panel_h, [18, 20, 26], 0.92);
-        border_rect(buf, width, height, x0, y0, panel_w, panel_h, [215, 190, 130]);
+        let geo = Self::panel_geometry(width, height, settings);
+        let px = geo.scale;
+        fill_rect(buf, width, height, geo.x0, geo.y0, geo.panel_w, geo.panel_h, [18, 20, 26], 0.94);
+        border_rect(buf, width, height, geo.x0, geo.y0, geo.panel_w, geo.panel_h, [215, 190, 130]);
 
-        let tx = x0 + 12;
         draw_text(
-            buf, width, height, tx, y0 + 8,
+            buf, width, height, geo.label_x, geo.y0 + 8,
             i18n::header(settings.language), px, [255, 225, 150],
         );
-        let scroll = self.selected.saturating_sub(VISIBLE_ROWS - 2).min(ROW_COUNT - VISIBLE_ROWS);
+        let scroll = self.scroll_offset();
         for i in 0..VISIBLE_ROWS {
             let row = scroll + i;
             if row >= ROW_COUNT {
                 break;
             }
-            let ry = y0 + 8 + line_h + i as u32 * line_h;
+            let ry = geo.row_y(i);
             let sel = row == self.selected;
             if sel {
-                fill_rect(buf, width, height, tx - 4, ry - 2, panel_w - 16, line_h - 2, [60, 90, 70], 0.75);
+                fill_rect(
+                    buf, width, height,
+                    geo.x0 + 6, ry.saturating_sub(2),
+                    geo.panel_w.saturating_sub(12), geo.row_h.saturating_sub(2),
+                    [60, 90, 70], 0.75,
+                );
             }
-            let text = self.row_text(settings, eff_radius, row);
+            let (label, value) = self.row_layout(settings, eff_radius, row);
             let color = if sel { [255, 240, 160] } else { [220, 222, 218] };
-            draw_text(buf, width, height, tx, ry, &text, px, color);
+            let arrow_color = if sel { [255, 225, 150] } else { [170, 178, 170] };
+            let label_max = (geo.left_arrow_x0.saturating_sub(geo.label_x) / (6 * px.max(1))).max(1) as usize;
+            let value_max = (geo.right_arrow_x0.saturating_sub(geo.left_arrow_x0 + geo.arrow_w) / (6 * px.max(1))).max(1) as usize;
+            let label_text = clamp_visual(&label, label_max);
+            let label_y = ry + (geo.row_h.saturating_sub(12 * px) / 2);
+            draw_text(buf, width, height, geo.label_x, label_y, &label_text, px, color);
+            draw_text(buf, width, height, geo.left_arrow_x0 + 2, ry, "<", px, arrow_color);
+            let val_text = clamp_visual(&value, value_max);
+            let val_w = (visual_width(&val_text) * 6 * px as usize) as u32;
+            let val_slot = geo.right_arrow_x0.saturating_sub(geo.left_arrow_x0 + geo.arrow_w);
+            let val_x = geo.left_arrow_x0 + geo.arrow_w + val_slot.saturating_sub(val_w) / 2;
+            draw_text(buf, width, height, val_x, label_y, &val_text, px, color);
+            draw_text(buf, width, height, geo.right_arrow_x0 + 2, ry, ">", px, arrow_color);
         }
-        let foot = y0 + panel_h - line_h;
+        let foot = geo.y0 + geo.panel_h - FOOTER_H + 6;
         let foot_key = if let Some(k) = self.message {
             k
         } else if self.capturing {
@@ -416,7 +557,11 @@ impl SettingsUi {
         } else {
             FootKey::Close
         };
-        draw_text(buf, width, height, tx, foot, i18n::foot(settings.language, foot_key), px, [255, 150, 120]);
+        draw_text(buf, width, height, geo.label_x, foot, i18n::foot(settings.language, foot_key), px, [255, 150, 120]);
+        let indicator = format!("{}/{}", scroll + 1, ROW_COUNT);
+        let ind_w = visual_width(&indicator) * 6 * px as usize;
+        let ind_x = (geo.x0 + geo.panel_w).saturating_sub(ROW_PAD_X + ind_w as u32);
+        draw_text(buf, width, height, ind_x, foot, &indicator, px, [170, 178, 170]);
     }
 }
 
@@ -424,22 +569,46 @@ impl SettingsUi {
 mod tests {
     use super::*;
 
+    fn hit_arrow(
+        ui: &SettingsUi,
+        settings: &Settings,
+        w: u32,
+        h: u32,
+        row: usize,
+        dir: i32,
+    ) -> (u32, u32) {
+        let geo = SettingsUi::panel_geometry(w, h, settings);
+        let visible = row - ui.scroll_offset();
+        let y = geo.row_y(visible) + geo.row_h / 2;
+        let x = if dir < 0 {
+            geo.left_arrow_x0 + geo.arrow_w / 2
+        } else if dir > 0 {
+            geo.right_arrow_x0 + geo.arrow_w / 2
+        } else {
+            geo.left_arrow_x0 + geo.arrow_w + 20
+        };
+        (x, y)
+    }
+
     #[test]
     fn row_count_and_labels_cover_all_settings() {
-        assert_eq!(PARAM_ROWS, 11);
-        assert_eq!(ROW_COUNT, 11 + BindingId::ALL.len());
-        assert_eq!(ROW_COUNT, 33);
+        assert_eq!(PARAM_ROWS, 12);
+        assert_eq!(ROW_COUNT, 12 + BindingId::ALL.len());
+        assert_eq!(ROW_COUNT, 30);
         let s = Settings { language: Language::En, ..Settings::default() };
         let ui = SettingsUi::default();
-        assert_eq!(ui.row_text(&s, 2, 0), "FOG CURVE     : Linear");
-        assert_eq!(ui.row_text(&s, 5, 5), "LOAD RADIUS   : 5 BLOCKS");
-        assert_eq!(ui.row_text(&s, 2, 7), "LANGUAGE      : EN");
-        assert_eq!(ui.row_text(&s, 2, 8), "AUTO STEP     : ON");
-        assert_eq!(ui.row_text(&s, 2, 9), "PLANE ONLY    : ON");
-        assert_eq!(ui.row_text(&s, 2, 10), "WORLD BRIGHT  : 100%");
-        assert!(ui.row_text(&s, 2, 11).starts_with("MOVE_UP"));
+        assert_eq!(ui.row_layout(&s, 2, 0), ("FOG CURVE".into(), "Quad".into()));
+        assert_eq!(ui.row_layout(&s, 5, 5), ("LOAD RADIUS".into(), "5×16 BLOCKS".into()));
+        assert_eq!(ui.row_layout(&s, 2, 7), ("LANGUAGE".into(), "EN".into()));
+        assert_eq!(ui.row_layout(&s, 2, 8), ("AUTO STEP".into(), "ON".into()));
+        assert_eq!(ui.row_layout(&s, 2, 9), ("PLANE ONLY".into(), "ON".into()));
+        assert_eq!(ui.row_layout(&s, 2, 10), ("WORLD BRIGHT".into(), "100%".into()));
+        assert_eq!(ui.row_layout(&s, 2, 11), ("ZOOM".into(), "48PX".into()));
+        assert_eq!(ui.row_layout(&s, 2, 12).0, "MOVE_UP");
+        assert_eq!(ui.row_layout(&s, 2, 12).1, "KeyW");
         for row in 0..PARAM_ROWS {
-            assert!(!ui.row_text(&s, 3, row).contains("EFF"), "row {row} must not show EFF");
+            let (label, value) = ui.row_layout(&s, 3, row);
+            assert!(!label.contains("EFF") && !value.contains("EFF"), "row {row} must not show EFF");
         }
     }
 
@@ -448,17 +617,49 @@ mod tests {
         let mut s = Settings::default();
         s.language = Language::Zh;
         let ui = SettingsUi::default();
-        let row = ui.row_text(&s, 2, 7);
-        assert!(row.contains("语言") && row.contains("中文"), "{row}");
-        assert!(row.contains("自动跳格") || ui.row_text(&s, 2, 8).contains("自动跳格"));
-        assert_eq!(ui.row_text(&s, 5, 5), "加载半径      : 5 个方块");
-        assert_eq!(ui.row_text(&s, 2, 9), "仅限本平面    : 开启");
-        assert_eq!(ui.row_text(&s, 2, 10), "世界亮度      : 100%");
+        assert_eq!(ui.row_layout(&s, 2, 7), ("界面语言".into(), "中文".into()));
+        assert_eq!(ui.row_layout(&s, 2, 8), ("自动跳格".into(), "开启".into()));
+        assert_eq!(ui.row_layout(&s, 5, 5), ("加载半径".into(), "5×16 个方块".into()));
+        assert_eq!(ui.row_layout(&s, 2, 9), ("仅限本平面".into(), "开启".into()));
+        assert_eq!(ui.row_layout(&s, 2, 10), ("世界亮度".into(), "100%".into()));
+        assert_eq!(ui.row_layout(&s, 2, 11), ("缩放".into(), "48PX".into()));
         for row in 0..PARAM_ROWS {
             let text = ui.row_text(&s, 3, row);
             assert!(!text.contains("EFF"), "row {row} must not show EFF");
             for ch in text.chars().filter(|c| !c.is_ascii()) {
                 assert!(cjk_glyph(ch).is_some(), "missing glyph for '{ch}' in row {row}");
+            }
+        }
+        // 全量中文文案遍历校验：所有 i18n 中文文案与两列参数值均有点阵字
+        let all_zh = [
+            i18n::SETTINGS_HEADER_ZH,
+            i18n::FOOT_SAVED_ZH,
+            i18n::FOOT_BOUND_ZH,
+            i18n::FOOT_CONFLICT_ZH,
+            i18n::FOOT_CANCELLED_ZH,
+            i18n::FOOT_PRESS_ZH,
+            i18n::FOOT_CLOSE_ZH,
+            &i18n::window_title(Language::Zh, 48, 1.0),
+        ];
+        for text in all_zh {
+            for ch in text.chars().filter(|c| !c.is_ascii()) {
+                assert!(cjk_glyph(ch).is_some(), "missing glyph for '{ch}' in '{text}'");
+            }
+        }
+        for row in 0..PARAM_ROWS {
+            for ch in i18n::param_label(Language::Zh, row).chars().filter(|c| !c.is_ascii()) {
+                assert!(cjk_glyph(ch).is_some(), "missing glyph for '{ch}' in zh param {row}");
+            }
+            for radius in [1, 3, 8] {
+                let (_, value) = ui.row_layout(&s, radius, row);
+                for ch in value.chars().filter(|c| !c.is_ascii()) {
+                    assert!(cjk_glyph(ch).is_some(), "missing glyph for '{ch}' in zh value {row}");
+                }
+            }
+        }
+        for id in BindingId::ALL {
+            for ch in i18n::key_label(Language::Zh, id).chars().filter(|c| !c.is_ascii()) {
+                assert!(cjk_glyph(ch).is_some(), "missing glyph for '{ch}' in {:?}", id);
             }
         }
         // 中文渲染必须真的画出像素
@@ -471,9 +672,9 @@ mod tests {
     fn adjust_changes_fog_and_load_and_gui_and_new_options() {
         let mut s = Settings::default();
         let mut ui = SettingsUi::default();
-        assert_eq!(s.fog_curve, FogCurve::Linear);
+        assert_eq!(s.fog_curve, FogCurve::Quad);
         assert!(ui.adjust(&mut s, 1));
-        assert_eq!(s.fog_curve, FogCurve::Log);
+        assert_eq!(s.fog_curve, FogCurve::Linear);
         ui.selected = 5;
         assert!(ui.adjust(&mut s, 2));
         assert_eq!(s.load_radius, 3);
@@ -508,6 +709,68 @@ mod tests {
             ui.adjust(&mut s, 1);
         }
         assert_eq!(s.world_brightness, 2.0, "clamp upper bound");
+        ui.selected = 11;
+        assert_eq!(s.zoom_px, 48);
+        assert!(ui.adjust(&mut s, 1));
+        assert_eq!(s.zoom_px, 64);
+        assert!(ui.adjust(&mut s, 1));
+        assert_eq!(s.zoom_px, 64);
+        assert!(ui.adjust(&mut s, -1));
+        assert_eq!(s.zoom_px, 48);
+        assert!(ui.adjust(&mut s, -1));
+        assert_eq!(s.zoom_px, 32);
+    }
+
+    #[test]
+    fn hit_test_and_handle_click_drive_two_column_mouse_ui() {
+        let mut s = Settings::default();
+        let mut ui = SettingsUi::default();
+        let (w, h) = (960, 576);
+        let gui_scale = s.gui_scale;
+        assert_eq!(ui.hit_test(w, h, &s, 3, 0, 0), None);
+        let (x, y) = hit_arrow(&ui, &s, w, h, 11, 1);
+        assert_eq!(ui.hit_test(w, h, &s, 3, x, y), Some((11, 1)));
+        assert_eq!(ui.handle_click(&mut s, 3, w, h, x, y, gui_scale), (true, true));
+        assert_eq!(s.zoom_px, 64);
+        assert_eq!(ui.selected, 11);
+        let (x, y) = hit_arrow(&ui, &s, w, h, 11, -1);
+        assert_eq!(ui.handle_click(&mut s, 3, w, h, x, y, gui_scale), (true, true));
+        assert_eq!(s.zoom_px, 48);
+        // 点参数行中间只选中，不调值
+        let (x, y) = hit_arrow(&ui, &s, w, h, 11, 0);
+        assert_eq!(ui.hit_test(w, h, &s, 3, x, y), Some((11, 0)));
+        assert_eq!(ui.handle_click(&mut s, 3, w, h, x, y, gui_scale), (true, false));
+        assert_eq!(s.zoom_px, 48);
+        // 点绑定行中间进入按键捕获
+        let (x, y) = hit_arrow(&ui, &s, w, h, PARAM_ROWS, 0);
+        assert_eq!(ui.hit_test(w, h, &s, 3, x, y), Some((PARAM_ROWS, 0)));
+        assert_eq!(ui.handle_click(&mut s, 3, w, h, x, y, gui_scale), (true, false));
+        assert!(ui.capturing);
+        assert_eq!(ui.handle_key(&mut s, "KeyZ"), (true, true));
+        assert_eq!(s.key_of(BindingId::MoveUp), "KeyZ");
+        // 滚动后的行号命中正确
+        ui.selected = ROW_COUNT - 1;
+        let (x, y) = hit_arrow(&ui, &s, w, h, ui.selected, 0);
+        assert_eq!(ui.hit_test(w, h, &s, 3, x, y), Some((ROW_COUNT - 1, 0)));
+    }
+
+    #[test]
+    fn two_column_layout_adapts_to_gui_scale_without_overlap() {
+        for scale in [GuiScale::S075, GuiScale::S100, GuiScale::S125, GuiScale::S150, GuiScale::S200] {
+            let mut s = Settings { gui_scale: scale, ..Settings::default() };
+            for lang in [Language::Zh, Language::En] {
+                s.language = lang;
+                let geo = SettingsUi::panel_geometry(960, 576, &s);
+                assert!(geo.x0 >= 8 && geo.x0 + geo.panel_w <= 960 - 8);
+                assert!(geo.y0 >= 8 && geo.y0 + geo.panel_h <= 576 - 8);
+                assert!(geo.label_x + 200 < geo.left_arrow_x0, "label column must not overlap arrows");
+                assert!(geo.right_arrow_x0 + geo.arrow_w <= geo.x0 + geo.panel_w - ROW_PAD_X);
+                let ui = SettingsUi::default();
+                let mut buf = vec![0u8; 960 * 576 * 3];
+                ui.draw(&mut buf, 960, 576, &s, 3);
+                assert!(buf.iter().any(|&b| b != 0));
+            }
+        }
     }
 
     #[test]

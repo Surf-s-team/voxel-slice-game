@@ -3,9 +3,9 @@
 
 use crate::settings::{BindingId, Language};
 
-pub const SETTINGS_HEADER_ZH: &str = "设置  方向键:选择/修改  回车:绑定  ESC:关闭";
+pub const SETTINGS_HEADER_ZH: &str = "设置  方向键/箭头:选择修改  回车:绑定  ESC:关闭";
 
-pub const SETTINGS_HEADER_EN: &str = "SETTINGS  ARROWS:SELECT/CHANGE  ENTER:BIND  ESC:CLOSE";
+pub const SETTINGS_HEADER_EN: &str = "SETTINGS  ARROWS/CLICK:CHANGE  ENTER:BIND  ESC:CLOSE";
 pub const FOOT_SAVED_EN: &str = "SAVED";
 pub const FOOT_SAVED_ZH: &str = "已保存";
 pub const FOOT_BOUND_EN: &str = "KEY BOUND";
@@ -17,7 +17,7 @@ pub const FOOT_CANCELLED_ZH: &str = "已取消";
 pub const FOOT_PRESS_EN: &str = "PRESS A NEW KEY";
 pub const FOOT_PRESS_ZH: &str = "请按新按键";
 pub const FOOT_CLOSE_EN: &str = "ESC:CLOSE";
-pub const FOOT_CLOSE_ZH: &str = "ESC:关闭";
+pub const FOOT_CLOSE_ZH: &str = "ESC:关闭  点击箭头调值";
 
 pub fn foot(lang: Language, key: FootKey) -> &'static str {
     match lang {
@@ -72,6 +72,7 @@ pub fn param_label(lang: Language, row: usize) -> &'static str {
             8 => "自动跳格",
             9 => "仅限本平面",
             10 => "世界亮度",
+            11 => "缩放",
             _ => "",
         },
         Language::En => match row {
@@ -86,6 +87,7 @@ pub fn param_label(lang: Language, row: usize) -> &'static str {
             8 => "AUTO STEP",
             9 => "PLANE ONLY",
             10 => "WORLD BRIGHT",
+            11 => "ZOOM",
             _ => "",
         },
     }
@@ -121,10 +123,6 @@ pub fn key_label(lang: Language, id: BindingId) -> &'static str {
             BindingId::Pause => "PAUSE",
             BindingId::Save => "SAVE",
             BindingId::Load => "LOAD",
-            BindingId::ZoomReset => "ZOOM_RESET",
-            BindingId::ZoomIn => "ZOOM_IN",
-            BindingId::ZoomOut => "ZOOM_OUT",
-            BindingId::ScrollZoom => "SCROLL_ZOOM",
         },
         Language::Zh => match id {
             BindingId::MoveUp => "向前",
@@ -145,10 +143,6 @@ pub fn key_label(lang: Language, id: BindingId) -> &'static str {
             BindingId::Pause => "暂停",
             BindingId::Save => "保存",
             BindingId::Load => "读取",
-            BindingId::ZoomReset => "重置缩放",
-            BindingId::ZoomIn => "放大",
-            BindingId::ZoomOut => "缩小",
-            BindingId::ScrollZoom => "滚轮缩放",
         },
     }
 }
@@ -157,11 +151,11 @@ pub fn window_title(lang: Language, tile_px: u32, gui_scale: f32) -> String {
     let zoom = tile_px as f32 / 16.0;
     match lang {
         Language::Zh => format!(
-            "体素切片 - 俯视/侧视投影 | 缩放 {:.2}x ({}px/格) | GUI {:.2}x | Tab 切换视图, R 旋转, +/- 或滚轮缩放, F10 重置, Esc 设置",
+            "体素切片 - 俯视/侧视投影 | 缩放 {:.2}x ({}px/格) | GUI {:.2}x | Tab 切换视图, R 旋转, 滚轮切物品栏, Esc 设置",
             zoom, tile_px, gui_scale
         ),
         Language::En => format!(
-            "Voxel Slice - Top-Down/Side Projection | Zoom {:.2}x ({}px/tile) | GUI {:.2}x | Tab view, R rotate, +/- or wheel zoom, F10 reset, Esc settings",
+            "Voxel Slice - Top-Down/Side Projection | Zoom {:.2}x ({}px/tile) | GUI {:.2}x | Tab view, R rotate, wheel selects hotbar, Esc settings",
             zoom, tile_px, gui_scale
         ),
     }

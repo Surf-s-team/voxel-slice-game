@@ -3,8 +3,11 @@
 
 use std::path::Path;
 
-const DEFAULT_FOG_D_MAX: f32 = 24.0;
-const DEFAULT_FOG_SIGMA_MAX: f32 = 2.5;
+/// D3：世界缩放固定 3 档（px/格），默认取中间档 48。
+pub const ZOOM_LEVELS: [u32; 3] = [32, 48, 64];
+pub const DEFAULT_ZOOM_PX: u32 = 48;
+const DEFAULT_FOG_D_MAX: f32 = 48.0;
+const DEFAULT_FOG_SIGMA_MAX: f32 = 1.5;
 const DEFAULT_LOAD_RADIUS: i32 = 2;
 pub const DEFAULT_WORLD_BRIGHTNESS: f32 = 1.0;
 pub const WORLD_BRIGHTNESS_MIN: f32 = 0.5;
@@ -20,7 +23,7 @@ pub enum FogCurve {
 
 impl Default for FogCurve {
     fn default() -> Self {
-        Self::Linear
+        Self::Quad
     }
 }
 
@@ -151,15 +154,12 @@ pub enum BindingId {
     Pause,
     Save,
     Load,
-    ZoomReset,
-    ZoomIn,
-    ZoomOut,
-    ScrollZoom,
 }
 
 impl BindingId {
     /// 全部可绑定 ID（顺序即 TOML / 设置面板中的展示顺序）。
-    pub const ALL: [Self; 22] = [
+    /// D3：缩放与滚轮缩放绑定已彻底移除；滚轮固定切换快捷栏，不在绑定表中。
+    pub const ALL: [Self; 18] = [
         Self::MoveUp,
         Self::MoveDown,
         Self::MoveLeft,
@@ -178,10 +178,6 @@ impl BindingId {
         Self::Pause,
         Self::Save,
         Self::Load,
-        Self::ZoomReset,
-        Self::ZoomIn,
-        Self::ZoomOut,
-        Self::ScrollZoom,
     ];
 
     /// `settings.toml` `[bindings]` 段里的键名。
@@ -205,10 +201,6 @@ impl BindingId {
             Self::Pause => "pause",
             Self::Save => "save",
             Self::Load => "load",
-            Self::ZoomReset => "zoom_reset",
-            Self::ZoomIn => "zoom_in",
-            Self::ZoomOut => "zoom_out",
-            Self::ScrollZoom => "scroll_zoom",
         }
     }
 
@@ -216,7 +208,7 @@ impl BindingId {
         Self::ALL.into_iter().find(|id| id.toml_key() == name)
     }
 
-    /// 该动作在 `main.rs` 中的默认按键（winit `KeyCode` 命名 + 滚轮虚拟键名）。
+    /// 该动作在 `main.rs` 中的默认按键（winit `KeyCode` 命名）。
     pub fn default_key(self) -> &'static str {
         match self {
             Self::MoveUp => "KeyW",
@@ -238,10 +230,6 @@ impl BindingId {
             Self::Pause => "KeyP",
             Self::Save => "F5",
             Self::Load => "F9",
-            Self::ZoomReset => "F10",
-            Self::ZoomIn => "NumpadAdd",
-            Self::ZoomOut => "NumpadSubtract",
-            Self::ScrollZoom => "ScrollUp",
         }
     }
 
@@ -253,9 +241,6 @@ impl BindingId {
             Self::MoveLeft => &["ArrowLeft"],
             Self::MoveRight => &["ArrowRight"],
             Self::Inventory => &["Escape"],
-            Self::ZoomIn => &["Equal", "Plus"],
-            Self::ZoomOut => &["Minus", "Underscore"],
-            Self::ScrollZoom => &["ScrollDown"],
             _ => &[],
         }
     }
@@ -282,10 +267,6 @@ pub struct Bindings {
     pub pause: String,
     pub save: String,
     pub load: String,
-    pub zoom_reset: String,
-    pub zoom_in: String,
-    pub zoom_out: String,
-    pub scroll_zoom: String,
 }
 
 impl Default for Bindings {
@@ -309,10 +290,6 @@ impl Default for Bindings {
             pause: BindingId::Pause.default_key().to_string(),
             save: BindingId::Save.default_key().to_string(),
             load: BindingId::Load.default_key().to_string(),
-            zoom_reset: BindingId::ZoomReset.default_key().to_string(),
-            zoom_in: BindingId::ZoomIn.default_key().to_string(),
-            zoom_out: BindingId::ZoomOut.default_key().to_string(),
-            scroll_zoom: BindingId::ScrollZoom.default_key().to_string(),
         }
     }
 }
@@ -338,10 +315,6 @@ impl Bindings {
             BindingId::Pause => &self.pause,
             BindingId::Save => &self.save,
             BindingId::Load => &self.load,
-            BindingId::ZoomReset => &self.zoom_reset,
-            BindingId::ZoomIn => &self.zoom_in,
-            BindingId::ZoomOut => &self.zoom_out,
-            BindingId::ScrollZoom => &self.scroll_zoom,
         }
     }
 
@@ -365,10 +338,6 @@ impl Bindings {
             BindingId::Pause => &mut self.pause,
             BindingId::Save => &mut self.save,
             BindingId::Load => &mut self.load,
-            BindingId::ZoomReset => &mut self.zoom_reset,
-            BindingId::ZoomIn => &mut self.zoom_in,
-            BindingId::ZoomOut => &mut self.zoom_out,
-            BindingId::ScrollZoom => &mut self.scroll_zoom,
         }
     }
 }
@@ -384,6 +353,7 @@ pub struct Settings {
     pub load_radius: i32,
     pub gui_scale: GuiScale,
     pub language: Language,
+    pub zoom_px: u32,
     pub auto_step: bool,
     pub plane_only: bool,
     pub day_night_enabled: bool,
@@ -397,11 +367,12 @@ impl Default for Settings {
             fog_curve: FogCurve::default(),
             fog_d_max: DEFAULT_FOG_D_MAX,
             fog_near: [170, 170, 170],
-            fog_far: [245, 245, 245],
+            fog_far: [205, 205, 205],
             fog_sigma_max: DEFAULT_FOG_SIGMA_MAX,
             load_radius: DEFAULT_LOAD_RADIUS,
             gui_scale: GuiScale::default(),
             language: Language::default(),
+            zoom_px: DEFAULT_ZOOM_PX,
             auto_step: true,
             plane_only: true,
             day_night_enabled: true,
@@ -418,6 +389,27 @@ impl Settings {
             return DEFAULT_WORLD_BRIGHTNESS;
         }
         v.clamp(WORLD_BRIGHTNESS_MIN, WORLD_BRIGHTNESS_MAX)
+    }
+
+    /// D3：把任意像素值夹到最近的设置档位 `ZOOM_LEVELS`。
+    pub fn clamp_zoom_px(px: u32) -> u32 {
+        ZOOM_LEVELS
+            .into_iter()
+            .min_by_key(|&level| (level as i64 - px as i64).abs())
+            .unwrap_or(DEFAULT_ZOOM_PX)
+    }
+
+    /// D3：按档位步进缩放（dir > 0 放大，dir < 0 缩小），首尾不回绕。
+    pub fn zoom_step(px: u32, dir: i32) -> u32 {
+        if dir == 0 {
+            return Self::clamp_zoom_px(px);
+        }
+        let cur = ZOOM_LEVELS
+            .iter()
+            .position(|&level| level == Self::clamp_zoom_px(px))
+            .unwrap_or(1);
+        let next = (cur as i32 + dir.signum()).clamp(0, ZOOM_LEVELS.len() as i32 - 1) as usize;
+        ZOOM_LEVELS[next]
     }
 
     /// 查询某动作的当前键位。
@@ -549,6 +541,11 @@ impl Settings {
                             }
                         }
                     }
+                    "zoom_px" => {
+                        if let Some(v) = parse_u32(val) {
+                            out.zoom_px = Self::clamp_zoom_px(v);
+                        }
+                    }
                     _ => {}
                 },
                 "gameplay" => match key {
@@ -608,6 +605,7 @@ impl Settings {
         s.push_str("[ui]\n");
         s.push_str(&format!("gui_scale = \"{}\"\n", self.gui_scale.name()));
         s.push_str(&format!("language = \"{}\"\n\n", self.language.name()));
+        s.push_str(&format!("zoom_px = {}\n", Self::clamp_zoom_px(self.zoom_px)));
         s.push_str("[gameplay]\n");
         s.push_str(&format!("auto_step = {}\n\n", self.auto_step));
         s.push_str("# 平面操作与昼夜/亮度调节\n");
@@ -700,6 +698,10 @@ fn parse_i32(val: &str) -> Option<i32> {
     val.parse::<i32>().ok()
 }
 
+fn parse_u32(val: &str) -> Option<u32> {
+    val.parse::<u32>().ok()
+}
+
 fn parse_bool(val: &str) -> Option<bool> {
     match val.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
@@ -760,7 +762,7 @@ mod tests {
     fn default_bindings_cover_all_ids_without_conflicts() {
         let s = Settings::default();
         let ids = BindingId::ALL;
-        assert_eq!(ids.len(), 22, "16 actions + 6 system bindings");
+        assert_eq!(ids.len(), 18, "14 platform actions + 4 menu bindings");
         let mut seen = std::collections::HashSet::new();
         for id in ids {
             let key = s.key_of(id);
@@ -785,20 +787,23 @@ mod tests {
         assert_eq!(s.key_of(BindingId::Pause), "KeyP");
         assert_eq!(s.key_of(BindingId::Save), "F5");
         assert_eq!(s.key_of(BindingId::Load), "F9");
-        assert_eq!(s.key_of(BindingId::ZoomReset), "F10");
-        assert_eq!(s.key_of(BindingId::ZoomIn), "NumpadAdd");
-        assert_eq!(s.key_of(BindingId::ZoomOut), "NumpadSubtract");
-        assert_eq!(s.key_of(BindingId::ScrollZoom), "ScrollUp");
+        let toml = s.to_toml_string();
+        for removed in ["zoom_reset", "zoom_in", "zoom_out", "scroll_zoom"] {
+            assert!(!toml.contains(removed), "removed binding {removed} must not be serialized");
+        }
     }
 
     #[test]
     fn default_values_match_decisions() {
         let s = Settings::default();
-        assert_eq!(s.fog_curve, FogCurve::Linear);
-        assert_eq!(s.fog_d_max, 24.0);
+        assert_eq!(ZOOM_LEVELS, [32, 48, 64]);
+        assert_eq!(DEFAULT_ZOOM_PX, 48);
+        assert_eq!(s.zoom_px, 48);
+        assert_eq!(s.fog_curve, FogCurve::Quad);
+        assert_eq!(s.fog_d_max, 48.0);
         assert_eq!(s.fog_near, [170, 170, 170]);
-        assert_eq!(s.fog_far, [245, 245, 245]);
-        assert_eq!(s.fog_sigma_max, 2.5);
+        assert_eq!(s.fog_far, [205, 205, 205]);
+        assert_eq!(s.fog_sigma_max, 1.5);
         assert_eq!(s.load_radius, 2);
         assert_eq!(s.gui_scale, GuiScale::S100);
         assert_eq!(s.language, Language::Zh);
@@ -816,6 +821,28 @@ mod tests {
     }
 
     #[test]
+    fn zoom_levels_are_the_only_valid_steps() {
+        assert_eq!(Settings::clamp_zoom_px(0), 32);
+        assert_eq!(Settings::clamp_zoom_px(31), 32);
+        assert_eq!(Settings::clamp_zoom_px(40), 32);
+        assert_eq!(Settings::clamp_zoom_px(41), 48);
+        assert_eq!(Settings::clamp_zoom_px(47), 48);
+        assert_eq!(Settings::clamp_zoom_px(48), 48);
+        assert_eq!(Settings::clamp_zoom_px(56), 48);
+        assert_eq!(Settings::clamp_zoom_px(58), 64);
+        assert_eq!(Settings::clamp_zoom_px(9999), 64);
+        assert_eq!(Settings::zoom_step(32, -1), 32);
+        assert_eq!(Settings::zoom_step(32, 1), 48);
+        assert_eq!(Settings::zoom_step(48, 1), 64);
+        assert_eq!(Settings::zoom_step(64, 1), 64);
+        assert_eq!(Settings::zoom_step(64, -1), 48);
+        assert_eq!(Settings::zoom_step(48, -1), 32);
+        assert_eq!(Settings::from_toml("[ui]\nzoom_px = 63\n").zoom_px, 64);
+        assert_eq!(Settings::from_toml("[ui]\nzoom_px = 47\n").zoom_px, 48);
+        assert_eq!(Settings::from_toml("[ui]\nzoom_px = \"bad\"\n").zoom_px, 48);
+    }
+
+    #[test]
     fn toml_roundtrip_preserves_all_fields() {
         let mut s = Settings::default();
         s.fog_curve = FogCurve::Log;
@@ -826,6 +853,7 @@ mod tests {
         s.load_radius = 5;
         s.gui_scale = GuiScale::S150;
         s.language = Language::En;
+        s.zoom_px = 64;
         s.auto_step = false;
         s.plane_only = false;
         s.day_night_enabled = false;
@@ -840,6 +868,7 @@ mod tests {
         assert!(text.contains("plane_only = false"), "missing plane_only key");
         assert!(text.contains("day_night_enabled = false"), "missing day_night_enabled key");
         assert!(text.contains("world_brightness = 1.7"), "missing world_brightness key");
+        assert!(text.contains("zoom_px = 64"), "missing zoom_px key");
         assert!(text.contains('#'), "saved TOML should be human readable with comments");
         let loaded = Settings::from_file(&p);
         assert_eq!(loaded.fog_curve, s.fog_curve);
@@ -850,6 +879,7 @@ mod tests {
         assert_eq!(loaded.load_radius, s.load_radius);
         assert_eq!(loaded.gui_scale, s.gui_scale);
         assert_eq!(loaded.language, s.language);
+        assert_eq!(loaded.zoom_px, s.zoom_px);
         assert_eq!(loaded.auto_step, s.auto_step);
         assert_eq!(loaded.plane_only, s.plane_only);
         assert_eq!(loaded.day_night_enabled, s.day_night_enabled);
@@ -864,7 +894,7 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert_eq!(Settings::from_file(&p).bindings, Settings::default().bindings);
         std::fs::write(&p, "this is = [not valid toml\n").unwrap();
-        assert_eq!(Settings::from_file(&p).fog_d_max, 24.0);
+        assert_eq!(Settings::from_file(&p).fog_d_max, 48.0);
         assert_eq!(Settings::from_file(&p).bindings, Settings::default().bindings);
         let _ = std::fs::remove_file(&p);
     }
@@ -894,11 +924,12 @@ mod tests {
         assert_eq!(s.fog_curve, FogCurve::Quad, "valid curve kept");
         assert_eq!(s.fog_d_max, 128.0, "d_max clamped");
         assert_eq!(s.fog_near, [170, 170, 170], "out-of-range channel falls back");
-        assert_eq!(s.fog_far, [245, 245, 245], "wrong array length falls back");
+        assert_eq!(s.fog_far, [205, 205, 205], "wrong array length falls back");
         assert_eq!(s.fog_sigma_max, 0.0, "sigma clamped");
         assert_eq!(s.load_radius, 1, "radius clamped");
         assert_eq!(s.gui_scale, GuiScale::S200, "valid gui scale kept");
         assert_eq!(s.language, Language::Zh, "unknown language falls back");
+        assert_eq!(s.zoom_px, 48, "missing zoom_px falls back to default 48");
         assert!(s.auto_step, "invalid auto_step falls back");
         assert!(s.plane_only, "旧配置缺 plane_only 回退默认");
         assert!(s.day_night_enabled, "旧配置缺 day_night_enabled 回退默认");

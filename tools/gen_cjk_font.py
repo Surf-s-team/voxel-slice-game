@@ -13,11 +13,12 @@ CHARS = (
     "取消保存新键冲突固定返回退出标题体积视图俯视侧视"
     "已为请深度颜界面前后左右跃互挖掘切换旋转朝剖下物品背包暂停读重小滚轮素片投影或"
     "仅限本平面世界亮度半个方块昼夜"
+    "箭头点击调整数值区块鼠标操作×栏"
     "，。：（）/+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz "
 )
 FONT_PATH = Path(r"C:\Windows\Fonts\simhei.ttf")
 OUT = ROOT / "crates" / "game" / "src" / "cjk_font.rs"
-RASTERIZE_ALL = False  # 仅把 CHARS 中缺失的字追加进现有字库，保持既有点阵字节不变
+RASTERIZE_ALL = False  # 增量模式：保留既有点阵字节，仅追加 CHARS 中缺失的字
 
 W, H, SCALE = 12, 12, 4
 
@@ -53,7 +54,6 @@ def main() -> None:
             seen.add(ch)
             lines.append(rasterize(ch, font))
     else:
-        # 增量模式：保留现有字库的点阵字节，仅追加 CHARS 中缺失的新字
         if OUT.exists():
             for line in OUT.read_text(encoding="utf-8").splitlines():
                 if line.startswith("    ('") and line.endswith("),"):

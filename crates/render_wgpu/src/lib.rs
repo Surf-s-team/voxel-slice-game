@@ -1,15 +1,17 @@
 //! 单 atlas + 单次 instanced draw call 的 2D 投影渲染器（wgpu）。
 //! 32 字节/实例；10 万可见格 ≈ 3.2MB 上传，SVG 风格像素贴图图集由 game 侧提供。
 //! CPU 侧 `FrameBuffer` 与 GPU 管线共用同一套 atlas 与 `core_slice::SliceCamera::sample`
-//! 投影规则：投影平面以玩家为起点——水平 = 从玩家头部层向下（−Y）到 y=0 的第一命中；
+//! 投影规则：投影平面以玩家为起点——水平 = 从玩家脚下支撑层
+//! `camera.operation_plane_y()`（D1，与 `horizontal_plane_y()` 一致）向下（−Y）到 y=0 的第一命中；
 //! 垂直 = 从玩家深度层向世界内部的第一命中（详见 `core_slice` 模块文档）。
 //!
 //! `FrameBuffer` 的绘制流程（「以玩家平面为起点的投影、雾化与剖开面」）：
-//! 1. 平面层上的实心命中块（depth == 0 且 `is_solid()`）被剖开：从暴露边（平面内四邻居
-//!    非实心剖开块）向方块内部逐像素渐暗至黑，外缘约 3–4px 保留材质色，不提亮；
+//! 1. 平面层上的实心命中块（depth == 0 且 `is_solid()`）被剖开：按平面内曼哈顿距离从
+//!    暴露边界格（`dist = 0`）逐格向内变黑（`cutout_depth_shade`，第 5 格 `dist >= 4`
+//!    起 RGB = 0，完全不可见），不再使用像素级 `cutout_fade_px` 外缘渐暗；
 //!    平面层透明块（水/梯/树苗/浆果丛）按图集绘制（水为半透明蓝，叠加于后方地形）；
 //! 2. 凡 `ray_depth != 0` 的采样面统一乘 `OFF_PLANE_SHADE = 0.55`（第七轮 D1，取消分层阶梯与
-//!    深度等高线），再按纵深 d 做雾化（默认线性曲线，颜色向浅灰白淡出，
+//!    深度等高线），再按纵深 d 做雾化（D7 默认二次缓起 `Quad`，颜色向浅灰淡出，
 //!    可选 `FogCurve::{Linear, Log, Quad}` 与 `FogParams` 覆盖），透明块同样参与；
 //! 3. 只对雾化地形做高斯模糊（σ 随 d 与 tile_px 增大，可分离两遍），剖开格、玩家标记、
 //!    选中框、背包不参与；
@@ -22,11 +24,13 @@
 use bytemuck::{Pod, Zeroable};
 
 pub const TILE_PX: u32 = 16;
-/// 运行时缩放的每格像素范围与默认档（16..=48，步长 4；16 为默认 1.0x，只放大）。
-pub const MIN_TILE_PX: u32 = 16;
-pub const MAX_TILE_PX: u32 = 48;
-pub const TILE_PX_STEP: u32 = 4;
-pub const DEFAULT_TILE_PX: u32 = 16;
+/// D3：缩放固定三档 `32 / 48 / 64 px/格`，默认 `DEFAULT_TILE_PX = 48`。
+pub const MIN_TILE_PX: u32 = 32;
+pub const MAX_TILE_PX: u32 = 64;
+pub const TILE_PX_STEP: u32 = 16;
+pub const DEFAULT_TILE_PX: u32 = 48;
+/// D3：合法的缩放档位集合（只允许这三档）。
+pub const TILE_PX_LEVELS: [u32; 3] = [32, 48, 64];
 pub const ATLAS_COLS: u32 = 8;
 pub const ATLAS_ROWS: u32 = 8;
 pub const ATLAS_SIZE: u32 = TILE_PX * ATLAS_COLS; // 128x128
@@ -39,14 +43,14 @@ pub const PLAYER_WIDTH: f32 = 0.6;
 pub const PLAYER_HEIGHT_EPS: f32 = 0.25;
 
 // ───────────────────────── 第四轮：雾化 / 剖开面 / 斜线填充 常量 ─────────────────────────
-/// 雾色近端（α→0）：浅灰白。
+/// D7：雾色近端（α→0）：浅灰。
 pub const FOG_NEAR: [f32; 3] = [170.0, 170.0, 170.0];
-/// 雾色远端（α→1）：更白。
-pub const FOG_FAR: [f32; 3] = [245.0, 245.0, 245.0];
+/// D7：雾色远端（α→1）：浅灰（不再泛白）。
+pub const FOG_FAR: [f32; 3] = [205.0, 205.0, 205.0];
 /// 雾化曲线的最大纵深：d ≥ FOG_D_MAX 时 α = 1。
-pub const FOG_D_MAX: f32 = 24.0;
-/// 高斯模糊的最大标准差（像素，默认 16px 档位下）；σ(d) = FOG_SIGMA_MAX * α(d) * (tile_px / 16)。
-pub const FOG_SIGMA_MAX: f32 = 2.5;
+pub const FOG_D_MAX: f32 = 48.0;
+/// D7：高斯模糊的最大标准差（像素，默认 16px 档位下）；σ(d) = FOG_SIGMA_MAX * α(d) * (tile_px / 16)。
+pub const FOG_SIGMA_MAX: f32 = 1.5;
 /// 剖开面线框的提亮倍数（D6 已停用，仅保留常量以兼容既有引用；绘制不再调用）。
 pub const CUTOUT_LINE_GAIN: f32 = 1.45;
 /// D1：凡 `ray_depth != 0` 的采样面统一压暗系数，本层保持 1.0。
@@ -59,10 +63,20 @@ pub const DAY_NIGHT_PERIOD_SECONDS: f32 = 1800.0;
 /// D5：用户亮度调节区间。
 pub const WORLD_BRIGHTNESS_MIN: f32 = 0.5;
 pub const WORLD_BRIGHTNESS_MAX: f32 = 2.0;
-/// D6：剖开块外缘保留材质色并向内渐暗至黑的衰减宽度（像素）：`tile_px/4` 夹到 3..=6。
+/// D6 遗留兼容 API：旧像素级剖开外缘渐暗宽度（`tile_px/4` 夹到 3..=6）。
+/// D2 起渲染不再使用像素级外缘渐暗，改为 `cutout_depth_shade` 方块级向内变黑。
 #[inline]
 pub fn cutout_fade_px(tile_px: u32) -> f32 {
     ((tile_px as f32) / 4.0).max(3.0).min(6.0)
+}
+
+/// D2/D4：剖开层实心块按平面内曼哈顿距离向内逐格变黑的系数。
+/// `dist = 0` 为暴露边界格（保留原材质色 1.0），向内 `dist = 1..=3` 按
+/// `[0.75, 0.5, 0.25]` 递减，`dist >= 4`（第 5 格及更深）为 0.0（RGB = 0，完全不可见）。
+#[inline]
+pub fn cutout_depth_shade(dist: u32) -> f32 {
+    const CUTOUT_DEPTH_COEFFS: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
+    CUTOUT_DEPTH_COEFFS.get(dist as usize).copied().unwrap_or(0.0)
 }
 /// D3：跨平面 `+` 标记的间距（像素）：`max(4, tile_px / 4)`。
 #[inline]
@@ -125,16 +139,16 @@ pub fn day_night_factor(elapsed_seconds: f32) -> f32 {
     (mid + amp * (std::f32::consts::TAU * phase).cos()).clamp(DAY_NIGHT_MIN, DAY_NIGHT_MAX)
 }
 
-/// 雾化曲线族：默认线性；结构与 `game::settings::FogCurve` 一致，
+/// 雾化曲线族：D7 默认二次缓起 `Quad`；结构与 `game::settings::FogCurve` 一致，
 /// lead 接线时可直接按变体名映射（例如 `Settings::fog_alpha(curve, depth, d_max)`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FogCurve {
-    /// α(d) = d / d_max（默认）
-    #[default]
+    /// α(d) = d / d_max
     Linear,
     /// α(d) = ln(1+d) / ln(1+d_max)
     Log,
-    /// α(d) = (d / d_max)^2
+    /// α(d) = (d / d_max)^2（D7 默认）
+    #[default]
     Quad,
 }
 
@@ -151,7 +165,7 @@ pub struct FogParams {
 impl Default for FogParams {
     fn default() -> Self {
         Self {
-            curve: FogCurve::Linear,
+            curve: FogCurve::default(),
             d_max: FOG_D_MAX,
             near: [FOG_NEAR[0] as u8, FOG_NEAR[1] as u8, FOG_NEAR[2] as u8],
             far: [FOG_FAR[0] as u8, FOG_FAR[1] as u8, FOG_FAR[2] as u8],
@@ -174,24 +188,24 @@ pub fn fog_alpha_curve(curve: FogCurve, depth: f32, d_max: f32) -> f32 {
     }
 }
 
-/// 默认曲线（线性）下的雾化系数。
+/// 默认曲线（D7：Quad）下的雾化系数。
 #[inline]
 pub fn fog_alpha(depth: i32) -> f32 {
-    fog_alpha_curve(FogCurve::Linear, depth as f32, FOG_D_MAX)
+    fog_alpha_curve(FogCurve::default(), depth as f32, FOG_D_MAX)
 }
 
-/// 纵深 d 对应的高斯标准差（像素）：σ(d, tile_px) = sigma_max * α(d) * (tile_px / 16)。
-/// d = 0 时为 0（不模糊）。
+/// 纵深 d 对应的高斯标准差（像素）：σ(d, tile_px) = sigma_max * sqrt(α(d)) * (tile_px / 16)。
+/// D7 Quad 下 α 起始很缓，用 sqrt 使雾一出现就有轻微模糊；d = 0 时仍为 0（不模糊）。
 #[inline]
 pub fn fog_sigma(depth: i32) -> f32 {
-    FOG_SIGMA_MAX * fog_alpha(depth)
+    FOG_SIGMA_MAX * fog_alpha(depth).sqrt()
 }
 
 /// 指定雾化参数与缩放档位下的高斯标准差（像素）。
 #[inline]
 pub fn fog_sigma_with_params(depth: i32, params: &FogParams, tile_px: u32) -> f32 {
     params.sigma_max
-        * fog_alpha_curve(params.curve, depth as f32, params.d_max)
+        * fog_alpha_curve(params.curve, depth as f32, params.d_max).sqrt()
         * ((tile_px as f32) / (TILE_PX as f32))
 }
 
@@ -206,7 +220,11 @@ fn deeper_hit(
 ) -> Option<core_slice::Sample> {
     match camera.mode {
         core_slice::SliceMode::Horizontal => {
-            let y_plane = camera.horizontal_plane_y();
+            // D1：水平本层 = 脚下支撑层，与操作平面 `operation_plane_y()` 一致。
+            let y_plane = camera.operation_plane_y();
+            if y_plane < 0 {
+                return None;
+            }
             (0..=(y_plane - start_depth).max(0)).rev().find_map(|y| {
                 let id = world.get_block(u, y, v);
                 core_slice::SliceCamera::is_projection_hit(id).then(|| core_slice::Sample {
@@ -243,7 +261,8 @@ fn deeper_hit(
     }
 }
 
-/// D6 剖开块外缘渐暗宽度（像素）：`cutout_fade_px(tile_px)`，保留旧函数名兼容。
+/// D6 遗留兼容 API：旧剖开块外缘渐暗宽度（像素）= `cutout_fade_px(tile_px)` 四舍五入。
+/// D2 起渲染不再使用像素级渐暗，改为 `cutout_depth_shade` 方块级曼哈顿距离向内变黑。
 #[inline]
 pub fn cutout_line_width(tile_px: u32) -> usize {
     cutout_fade_px(tile_px).round() as usize
@@ -259,6 +278,67 @@ pub fn hatch_spacing(tile_px: u32) -> usize {
 #[inline]
 pub fn hatch_width(tile_px: u32) -> usize {
     ((tile_px / 16) as usize).max(1)
+}
+
+/// D2/D4：计算剖开层实心块每格到最近暴露边界格的平面内曼哈顿距离。
+/// `dist = 0` 表示本格是暴露边界格（四邻中至少有一个真实世界/层内邻格不在剖开层实心集合中）；
+/// 视口外邻格不算暴露边界（视作同层实心，不产生边界源），向内逐格 +1；
+/// 非剖开格或没有暴露边界时返回 `u32::MAX`。采用行列两次线性扫描（曼哈顿距离变换），
+/// 与多源 BFS 等价且为 O(cols * rows)。
+pub fn cutout_manhattan_distance(layer_cutout: &[bool], cols: usize, rows: usize) -> Vec<u32> {
+    const INF: u32 = u32::MAX / 4;
+    let mut dist = vec![INF; cols * rows];
+    for sy in 0..rows {
+        for sx in 0..cols {
+            let idx = sy * cols + sx;
+            if !layer_cutout[idx] {
+                continue;
+            }
+            let boundary = [(0i32, -1i32), (0, 1), (-1, 0), (1, 0)]
+                .into_iter()
+                .any(|(dx, dy)| {
+                    let nx = sx as i32 + dx;
+                    let ny = sy as i32 + dy;
+                    nx >= 0 && nx < cols as i32 && ny >= 0 && ny < rows as i32
+                        && !layer_cutout[ny as usize * cols + nx as usize]
+                });
+            if boundary {
+                dist[idx] = 0;
+            }
+        }
+    }
+    // 行方向：从左到右、从右到左传播距离
+    for sy in 0..rows {
+        for sx in 1..cols {
+            let idx = sy * cols + sx;
+            dist[idx] = dist[idx].min(dist[idx - 1].saturating_add(1));
+        }
+        for sx in (0..cols - 1).rev() {
+            let idx = sy * cols + sx;
+            dist[idx] = dist[idx].min(dist[idx + 1].saturating_add(1));
+        }
+    }
+    // 列方向：从上到下、从下到上传播距离
+    for sy in 1..rows {
+        for sx in 0..cols {
+            let idx = sy * cols + sx;
+            dist[idx] = dist[idx].min(dist[idx - cols].saturating_add(1));
+        }
+    }
+    for sy in (0..rows - 1).rev() {
+        for sx in 0..cols {
+            let idx = sy * cols + sx;
+            dist[idx] = dist[idx].min(dist[idx + cols].saturating_add(1));
+        }
+    }
+    for (i, d) in dist.iter_mut().enumerate() {
+        if !layer_cutout[i] {
+            *d = u32::MAX;
+        } else if *d >= INF {
+            *d = u32::MAX;
+        }
+    }
+    dist
 }
 
 /// 32 字节 GPU 实例，#[repr(C)] 对齐安全。
@@ -559,23 +639,29 @@ pub fn instance_buffer_bytes(count: u32) -> u64 {
     count as u64 * std::mem::size_of::<TileInstance>() as u64
 }
 
-/// 把任意每格像素夹取并量化到合法的缩放档位。
+/// D3：把任意每格像素夹取到唯一合法的三档 `{32, 48, 64}`。
 pub fn clamp_tile_px(px: u32) -> u32 {
-    let px = px.clamp(MIN_TILE_PX, MAX_TILE_PX);
-    let steps = (px - MIN_TILE_PX) / TILE_PX_STEP;
-    (MIN_TILE_PX + steps * TILE_PX_STEP).min(MAX_TILE_PX)
+    if px <= MIN_TILE_PX {
+        MIN_TILE_PX
+    } else if px <= TILE_PX_LEVELS[1] {
+        // 33..=48 归到 48（更接近用户选择的较大档）
+        TILE_PX_LEVELS[1]
+    } else {
+        MAX_TILE_PX
+    }
 }
 
-/// 缩放倍率（默认 16px/格 == 1.0x）。
+/// 缩放倍率（D3 默认 48px/格 == 1.0x；32px 为 2/3x，64px 为 4/3x）。
 pub fn zoom_factor(tile_px: u32) -> f32 {
     tile_px as f32 / DEFAULT_TILE_PX as f32
 }
 
-/// 相对缩放：delta > 0 放大、delta < 0 缩小；夹取到 [MIN_TILE_PX, MAX_TILE_PX]。
+/// D3：相对缩放，沿 `{32, 48, 64}` 三档步进：delta > 0 放大、delta < 0 缩小，钳制在两端。
 pub fn zoom_step(tile_px: u32, delta: i32) -> u32 {
-    let cur = clamp_tile_px(tile_px) as i32;
-    let next = cur.saturating_add(delta.saturating_mul(TILE_PX_STEP as i32));
-    clamp_tile_px(next.max(0) as u32)
+    let cur = clamp_tile_px(tile_px);
+    let idx = TILE_PX_LEVELS.iter().position(|&v| v == cur).unwrap_or(1);
+    let next = (idx as i32).saturating_add(delta).clamp(0, TILE_PX_LEVELS.len() as i32 - 1);
+    TILE_PX_LEVELS[next as usize]
 }
 
 /// 视口与缩放共同决定可见格半径（每侧至少 1 格，避免 0 尺寸视口相除/空绘制）。
@@ -684,18 +770,18 @@ impl FrameBuffer {
     }
 
     /// 在投影画面之上叠加玩家碰撞体积（`player: Option<[f32; 3]>` = 足底中心浮点世界坐标），
-    /// 方便无头验收与调试。使用默认雾化参数（线性曲线、D_MAX=24、σ_max=2.5）。
+    /// 方便无头验收与调试。使用默认雾化参数（D7：Quad 曲线、D_MAX=48、σ_max=1.5）。
     /// `zoom` 传 Some((tile_px, half_w, half_h)) 时按运行时缩放绘制；None 沿用 `self.tile_px`。
     /// `half_w/half_h` 为相机中心格半径（与 `camera.screen_cell_to_plane` 一致），
     /// `zoom.1/zoom.2` 为当前视口与缩放对应的可见格半径。
     ///
     /// 绘制流程（「以玩家平面为起点的投影、雾化与剖开面」）：
     /// 1. 每格取 `camera.sample` 的命中块。仅 `depth == 0` 且 `is_solid()` 的实心块被剖开：
-    ///    从暴露边（平面内四邻居非实心剖开块）向内部逐像素渐暗至黑，外缘保留材质色，
-    ///    衰减宽度 `cutout_fade_px(tile_px)`；`d=0` 的透明块（水/梯/树苗/浆果丛）
-    ///    按图集绘制（水以半透明蓝叠加于后方地形）；`depth != 0` 的所有命中块统一乘
-    ///    `OFF_PLANE_SHADE = 0.55`，按纵深做雾化（颜色向浅灰白淡出）并只对这些像素做
-    ///    可分离高斯模糊（σ 随 d 和 tile_px 增大）。
+    ///    从暴露边界格（平面内四邻非实心剖开块，曼哈顿距离 `dist = 0`）起按
+    ///    `cutout_depth_shade(dist)` 逐格向内变黑，第 5 格（`dist >= 4`）起完全黑不可见；
+    ///    `d=0` 的透明块（水/梯/树苗/浆果丛）按图集绘制（水以半透明蓝叠加于后方地形）；
+    ///    `depth != 0` 的所有命中块统一乘 `OFF_PLANE_SHADE = 0.55`，按纵深做雾化（颜色向浅灰淡出）
+    ///    并只对这些像素做可分离高斯模糊（σ 随 d 和 tile_px 增大）。
     /// 2. 玩家碰撞体与物理同源（足底所在列、高 `PLAYER_HEIGHT - PLAYER_HEIGHT_EPS`、宽 0.6 格），
     ///    恒为亮黄色实心正交投影；不再画遮挡态。
     /// 3. 选中框/斜线/`+` 填充/掉落物/背包由调用方在其后叠加，不参与模糊。
@@ -780,6 +866,11 @@ impl FrameBuffer {
             }
         }
 
+        // D2/D4：对剖开层实心块求到最近暴露边界格的平面内曼哈顿距离。
+        // 暴露边界格（四邻有非剖开实心/空气/无命中/视口外）dist = 0，向内逐格 +1。
+        // 使用行列两次线性扫描求曼哈顿距离变换（多源 BFS 的精确等价），O(cols*rows)。
+        let cutout_dist = cutout_manhattan_distance(&layer_cutout, cols, rows);
+
         // 第 1.5 步：平面层透明水下面的第一命中（d≥1）作为水的底色，提前收集，
         // 既供第 2 步叠色，也供倒角判邻（水下的地形同样要按自己的邻居决定是否合并）。
         let mut bg_hits: Vec<Option<core_slice::Sample>> = vec![None; cols * rows];
@@ -800,19 +891,27 @@ impl FrameBuffer {
         }
 
         // 第 2 步：按纵深做雾化，得到每列的「最前可见层」。
-        // * `d=0` 且 `is_solid()`：实心剖开块，内部纯黑（不写 fogged）；
+        // * `d=0` 且 `is_solid()`：实心剖开块，按 `cutout_depth_shade(dist)` 写入图集色×系数（dist>=4 全黑）；
         // * `d=0` 且透明（水/梯/树苗/浆果丛）：按图集绘制；水以半透明蓝叠加于后方地形；
         // * `d>0`：所有命中块（含透明块）按纵深雾化，之后参与高斯模糊。
         // `front[idx] != 0` 表示该列有可见图集像素（d=0 透明或 d>0 命中）。
         let mut fogged: Vec<f32> = vec![0.0; cw * ch * 3];
+        let mut cutout_shade: Vec<f32> = vec![0.0; cols * rows];
         let mut front: Vec<u8> = vec![0; cols * rows];
         let mut blurred_mask: Vec<bool> = vec![false; cols * rows];
         for sy in 0..rows {
             for sx in 0..cols {
                 let idx = sy * cols + sx;
-                let Some(s) = hits[idx] else { continue };
+                let Some(s) = hits[idx] else {
+                    if layer_cutout[idx] {
+                        let shade = cutout_depth_shade(cutout_dist[idx]);
+                        cutout_shade[idx] = shade;
+                        front[idx] = u8::from(shade > 0.0);
+                    }
+                    continue;
+                };
                 // 若平面层为透明水，先把后方第一命中（d>0）作为底色写入，再叠加水。
-                // 若平面层为实心剖开块，整格保持纯黑，不写后方地形；其它情况只画 s 本身。
+                // 若平面层为实心剖开块，按方块级向内变黑系数绘制，不写后方地形；其它情况只画 s 本身。
                 let background = bg_hits[idx];
                 let layers = background.into_iter().chain(std::iter::once(s));
                 for s in layers {
@@ -820,7 +919,46 @@ impl FrameBuffer {
                     let draw_atlas = s.depth > 0 || !solid;
                     front[idx] = u8::from(draw_atlas);
                     if !draw_atlas {
-                        continue; // 实心剖开块：内部纯黑
+                        // 剖开实心块：整格同色系数（按平面内曼哈顿距离向内变黑），
+                        // 暴露边界格保留材质色 + 倒角，向内逐格递减，dist>=4 全黑。
+                        let shade = cutout_depth_shade(cutout_dist[idx]);
+                        cutout_shade[idx] = shade;
+                        front[idx] = u8::from(shade > 0.0);
+                        if shade <= 0.0 {
+                            continue;
+                        }
+                        let t = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
+                        let px = (t % ATLAS_COLS) as usize * TILE_PX as usize;
+                        let py = (t / ATLAS_COLS) as usize * TILE_PX as usize;
+                        // 剖开层暴露边界格（dist=0）保留纯材质色，不画倒角；
+                        // 向内 dist>=1 的格按「同剖开实心块」合并语义仅在露边画倒角。
+                        let (top_open, bottom_open, left_open, right_open) =
+                            if cutout_dist[idx] == 0 {
+                                (false, false, false, false)
+                            } else {
+                                let same_cutout = |dx: i32, dy: i32| -> bool {
+                                    let nx = sx as i32 + dx;
+                                    let ny = sy as i32 + dy;
+                                    nx >= 0 && nx < cols as i32 && ny >= 0 && ny < rows as i32
+                                        && layer_cutout[ny as usize * cols + nx as usize]
+                                        && cutout_shade[ny as usize * cols + nx as usize] > 0.0
+                                };
+                                (!same_cutout(0, -1), !same_cutout(0, 1),
+                                 !same_cutout(-1, 0), !same_cutout(1, 0))
+                            };
+                        for dy in 0..tile {
+                            let ay = dy * TILE_PX as usize / tile;
+                            for dx in 0..tile {
+                                let ax = dx * TILE_PX as usize / tile;
+                                let ai = (py + ay) * stride + (px + ax) * 4;
+                                let o = (sy * tile + dy) * cw * 3 + (sx * tile + dx) * 3;
+                                let bevel = bevel_factor(ax, ay, top_open, left_open, bottom_open, right_open);
+                                for c in 0..3 {
+                                    fogged[o + c] = atlas[ai + c] as f32 * bevel * shade;
+                                }
+                            }
+                        }
+                        continue;
                     }
                     blurred_mask[idx] = s.depth > 0;
                     let alpha = if s.depth > 0 {
@@ -993,7 +1131,8 @@ impl FrameBuffer {
         }
 
         // 第 4 步：把雾化+模糊后的地形写入 RGB 缓冲，并应用 D5 昼夜/亮度与 D7 破坏裂纹。
-        // 只写有可见图集的屏幕格：d>0 命中与 d=0 透明块；实心剖开格与无命中格保持黑色。
+        // 只写有可见图集的屏幕格：d>0 命中、d=0 透明块与 dist<=3 的实心剖开格；
+        // dist>=4 的实心剖开格与无命中格保持黑色。
         // D5 世界亮度乘在地形/雾色上并 clamp 255；玩家标记/选中框/掉落物在此之后绘制，不受影响。
         // D7 裂纹按该屏幕格命中块的世界坐标查进度 p，仅在该格内叠加黑色纹理，不参与第 3 步模糊。
         for sy in 0..rows {
@@ -1037,70 +1176,6 @@ impl FrameBuffer {
             }
         }
 
-        // 第 5 步（D6）：平面层（d=0）实心剖开块的外缘材质色渐暗至黑，不画任何提亮线。
-        // 某边暴露 = 平面内该方向邻居不是实心剖开块（空气/透明/越界）。
-        // 对每个像素求到最近暴露边的距离 dist，fade = (1 - dist / fade_px).clamp(0,1)，
-        // 合并四边取 max(fade)，图集原色 × fade 写入；内部自然为黑。
-        let fade_px = cutout_fade_px(tile_px);
-        let is_cutout = |u: i32, v: i32| -> bool {
-            if u < 0 || u >= cols as i32 || v < 0 || v >= rows as i32 {
-                return false;
-            }
-            layer_cutout[(v as usize) * cols + (u as usize)]
-        };
-        for sy in 0..rows {
-            for sx in 0..cols {
-                let idx = sy * cols + sx;
-                if !layer_cutout[idx] {
-                    continue;
-                }
-                let tile_id = hits[idx].unwrap().tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
-                let px = (tile_id % ATLAS_COLS) as usize * TILE_PX as usize;
-                let py = (tile_id / ATLAS_COLS) as usize * TILE_PX as usize;
-                let left_open = !is_cutout(sx as i32 - 1, sy as i32);
-                let right_open = !is_cutout(sx as i32 + 1, sy as i32);
-                let top_open = !is_cutout(sx as i32, sy as i32 - 1);
-                let bottom_open = !is_cutout(sx as i32, sy as i32 + 1);
-                let x0 = sx * tile;
-                let y0 = sy * tile;
-                for dy in 0..tile {
-                    let oy = y0 + dy;
-                    if oy >= h {
-                        continue;
-                    }
-                    for dx in 0..tile {
-                        let ox = x0 + dx;
-                        if ox >= w {
-                            continue;
-                        }
-                        let mut fade = 0.0f32;
-                        if left_open {
-                            fade = fade.max(1.0 - (dx as f32) / fade_px);
-                        }
-                        if right_open {
-                            fade = fade.max(1.0 - ((tile - 1 - dx) as f32) / fade_px);
-                        }
-                        if top_open {
-                            fade = fade.max(1.0 - (dy as f32) / fade_px);
-                        }
-                        if bottom_open {
-                            fade = fade.max(1.0 - ((tile - 1 - dy) as f32) / fade_px);
-                        }
-                        fade = fade.clamp(0.0, 1.0);
-                        if fade <= 0.0 {
-                            continue;
-                        }
-                        let ai = (py + dy * TILE_PX as usize / tile) * stride
-                            + (px + dx * TILE_PX as usize / tile) * 4;
-                        let o = (oy * w + ox) * 3;
-                        for c in 0..3 {
-                            self.rgb[o + c] = ((atlas[ai + c] as f32) * fade).round().clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                }
-            }
-        }
-
         // 第 6 步：玩家碰撞体积。与 `game::Game::body_cells` / `collides` 严格同源——
         // 占足底所在列 `(floor(px), floor(pz))`，宽度 `PLAYER_WIDTH = 0.6` 格
         // （中心 ±PLAYER_HALF_W = ±0.3），垂直高度 `[py, py + PLAYER_HEIGHT - PLAYER_HEIGHT_EPS]`
@@ -1123,7 +1198,11 @@ impl FrameBuffer {
             let py = p[1];
             // 玩家在平面上的占格中心：水平取所在列中心 (cx+0.5, cz+0.5)；垂直水平轴同理。
             let (u_mid, v_mid, v_top, v_bot) = match camera.mode {
-                core_slice::SliceMode::Horizontal => (cx as f32 + 0.5, cz as f32 + 0.5, 0.0, 0.0),
+                core_slice::SliceMode::Horizontal => {
+                    // D1：水平俯视本层 = 脚下支撑层，黄色碰撞块与脚下地面同层
+                    // （core_slice::world_to_plane 的水平投影为 [x, z]，与高度无关）。
+                    (cx as f32 + 0.5, cz as f32 + 0.5, 0.0, 0.0)
+                }
                 core_slice::SliceMode::Vertical => {
                     let axis = match camera.facing {
                         core_slice::Facing::South => cx as f32 + 0.5,
@@ -1381,31 +1460,35 @@ mod tests {
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
-        // 玩家 y=4 → y_plane=5；在头层放 [梯子][梯子][树苗]（非实心、depth=0、直接按图集绘制不雾化）
-        world.set_block(0, 5, 0, BlockId::Ladder);
-        world.set_block(1, 5, 0, BlockId::Ladder);
-        world.set_block(2, 5, 0, BlockId::Sapling);
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]);
-        let mut fb = FrameBuffer::new(256, 192);
-        fb.draw_slice(&world, &cam, 8, 6, &atlas);
+        // D1：水平模式 y_plane=player.y-1；sample() 从 y_plane 向下扫描首个非空气命中。
+        // 玩家 y=3 → y_plane=2，在 y=2 放 [梯子][梯子][树苗]（非实心、depth=0、按图集绘制）。
+        world.set_block(0, 2, 0, BlockId::Ladder);
+        world.set_block(1, 2, 0, BlockId::Ladder);
+        world.set_block(2, 2, 0, BlockId::Sapling);
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 3, 0]);
+        let params = FogParams { sigma_max: 0.0, ..FogParams::default() };
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
+        fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(params));
         let px_at = |fb: &FrameBuffer, u: i32, v: i32, dx: usize, dy: usize| -> [u8; 3] {
             let [sx, sy] = cam.plane_to_screen_cell(u, v, 8, 6);
-            fb_px(fb, sx as usize * 16 + dx, sy as usize * 16 + dy)
+            fb_px(fb, sx as usize * MIN_TILE_PX as usize + dx, sy as usize * MIN_TILE_PX as usize + dy)
         };
         let ladder = BlockId::Ladder.atlas_tile(true);
         let sapling = BlockId::Sapling.atlas_tile(true);
-        // 1) 同种同深度相邻：接缝两侧都不画倒角，直接用材质原色连接（像一个整体大块）
-        assert_eq!(px_at(&fb, 0, 0, 15, 8), atlas_px(&atlas, ladder, 15, 8), "merged seam: left tile right column");
-        assert_eq!(px_at(&fb, 1, 0, 0, 8), atlas_px(&atlas, ladder, 0, 8), "merged seam: right tile left column");
-        assert_eq!(px_at(&fb, 0, 0, 8, 8), atlas_px(&atlas, ladder, 8, 8), "merged interior untouched");
+        // d=0 透明块不雾化、不压暗；倒角仍生效。
+        let fog_at = |p: [u8; 3]| p;
+        // 1) 同种同深度相邻：接缝两侧都不画倒角，直接用材质原色连接（tile_px=32 放大 2× 采样）
+        assert_eq!(px_at(&fb, 0, 0, 30, 16), fog_at(atlas_px(&atlas, ladder, 15, 8)), "merged seam: left tile right column");
+        assert_eq!(px_at(&fb, 1, 0, 2, 16), fog_at(atlas_px(&atlas, ladder, 1, 8)), "merged seam: right tile left column");
+        assert_eq!(px_at(&fb, 0, 0, 16, 16), fog_at(atlas_px(&atlas, ladder, 8, 8)), "merged interior untouched");
         // 2) 合并体的外轮廓仍露边：左上受光提亮、右下背光压暗
-        assert_eq!(px_at(&fb, 0, 0, 0, 8), tinted(atlas_px(&atlas, ladder, 0, 8), BEVEL_HIGHLIGHT), "outer left lit");
-        assert_eq!(px_at(&fb, 0, 0, 8, 0), tinted(atlas_px(&atlas, ladder, 8, 0), BEVEL_HIGHLIGHT), "top exposed lit");
-        assert_eq!(px_at(&fb, 0, 0, 8, 15), tinted(atlas_px(&atlas, ladder, 8, 15), BEVEL_SHADOW), "bottom exposed shadowed");
-        assert_eq!(px_at(&fb, 1, 0, 15, 8), tinted(atlas_px(&atlas, ladder, 15, 8), BEVEL_SHADOW), "right side facing sapling shadowed");
+        assert_eq!(px_at(&fb, 0, 0, 0, 16), fog_at(tinted(atlas_px(&atlas, ladder, 0, 8), BEVEL_HIGHLIGHT)), "outer left lit");
+        assert_eq!(px_at(&fb, 0, 0, 16, 0), fog_at(tinted(atlas_px(&atlas, ladder, 8, 0), BEVEL_HIGHLIGHT)), "top exposed lit");
+        assert_eq!(px_at(&fb, 0, 0, 16, 31), fog_at(tinted(atlas_px(&atlas, ladder, 8, 15), BEVEL_SHADOW)), "bottom exposed shadowed");
+        assert_eq!(px_at(&fb, 1, 0, 31, 16), fog_at(tinted(atlas_px(&atlas, ladder, 15, 8), BEVEL_SHADOW)), "right side facing sapling shadowed");
         // 3) 异种相邻：各自画自己的暴露边 —— 梯子右侧暗边 + 树苗左侧亮边
-        assert_eq!(px_at(&fb, 2, 0, 0, 8), tinted(atlas_px(&atlas, sapling, 0, 8), BEVEL_HIGHLIGHT), "sapling left lit");
-        assert_eq!(px_at(&fb, 2, 0, 15, 8), tinted(atlas_px(&atlas, sapling, 15, 8), BEVEL_SHADOW), "sapling right shadowed");
+        assert_eq!(px_at(&fb, 2, 0, 0, 16), fog_at(tinted(atlas_px(&atlas, sapling, 0, 8), BEVEL_HIGHLIGHT)), "sapling left lit");
+        assert_eq!(px_at(&fb, 2, 0, 31, 16), fog_at(tinted(atlas_px(&atlas, sapling, 15, 8), BEVEL_SHADOW)), "sapling right shadowed");
     }
 
     #[test]
@@ -1414,27 +1497,27 @@ mod tests {
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
-        // 玩家 y=4 → y_plane=5。x<=0 的石头在 y=3（depth=2），x>=1 的石头抬高到 y=4（depth=1）：
+        // 玩家 y=4 → y_plane=3。x<=0 的石头在 y=1（depth=2），x>=1 的石头抬高到 y=2（depth=1）：
         // 屏幕平面上相邻且同为石头，但深度不同（台阶）→ 不合并，交界处保留倒角。
         for x in -6..=6 {
             for z in -6..=6 {
                 if x <= 0 {
-                    world.set_block(x, 3, z, BlockId::Stone);
+                    world.set_block(x, 1, z, BlockId::Stone);
                 } else {
-                    world.set_block(x, 4, z, BlockId::Stone);
+                    world.set_block(x, 2, z, BlockId::Stone);
                 }
             }
         }
         let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]);
         let params = FogParams { sigma_max: 0.0, ..FogParams::default() };
-        let mut fb = FrameBuffer::new(256, 192);
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(params.clone()));
         // depth=1 的石头在 x=1 列，其左侧邻居是 depth=2 的同类石头：不同深度 → 露边提亮
         let [sx, sy] = cam.plane_to_screen_cell(1, 0, 8, 6);
         let stone = BlockId::Stone.atlas_tile(true);
         let lit = tinted(atlas_px(&atlas, stone, 0, 8), BEVEL_HIGHLIGHT);
         assert_near(
-            fb_px(&fb, sx as usize * 16, sy as usize * 16 + 8),
+            fb_px(&fb, sx as usize * MIN_TILE_PX as usize, sy as usize * MIN_TILE_PX as usize + 8),
             fogged_pixel(lit, 1, &params, true),
             3,
             "depth-step edge keeps lit bevel",
@@ -1442,7 +1525,7 @@ mod tests {
         // 同一 depth 内部（x=2 的左侧邻居 x=1 同 depth）不画倒角：像素回到材质原色×分层/雾化
         let [sx2, sy2] = cam.plane_to_screen_cell(2, 0, 8, 6);
         assert_near(
-            fb_px(&fb, sx2 as usize * 16, sy2 as usize * 16 + 8),
+            fb_px(&fb, sx2 as usize * MIN_TILE_PX as usize, sy2 as usize * MIN_TILE_PX as usize + 8),
             fogged_pixel(atlas_px(&atlas, stone, 0, 8), 1, &params, true),
             3,
             "same-depth neighbour merged: no bevel on shared seam",
@@ -1451,30 +1534,42 @@ mod tests {
 
     #[test]
     fn zoom_clamp_and_step_bounds() {
+        assert_eq!(MIN_TILE_PX, 32);
+        assert_eq!(DEFAULT_TILE_PX, 48);
+        assert_eq!(MAX_TILE_PX, 64);
+        assert_eq!(TILE_PX_LEVELS, [32, 48, 64]);
         assert_eq!(clamp_tile_px(0), MIN_TILE_PX);
-        assert_eq!(MIN_TILE_PX, 16, "one block must be at least 16x16 px");
         assert_eq!(clamp_tile_px(8), MIN_TILE_PX);
-        assert_eq!(clamp_tile_px(15), MIN_TILE_PX);
+        assert_eq!(clamp_tile_px(31), MIN_TILE_PX);
+        assert_eq!(clamp_tile_px(32), 32);
+        assert_eq!(clamp_tile_px(33), 48);
+        assert_eq!(clamp_tile_px(47), 48);
+        assert_eq!(clamp_tile_px(48), 48);
+        assert_eq!(clamp_tile_px(49), 64);
+        assert_eq!(clamp_tile_px(63), 64);
+        assert_eq!(clamp_tile_px(64), 64);
         assert_eq!(clamp_tile_px(DEFAULT_TILE_PX), DEFAULT_TILE_PX);
         assert_eq!(clamp_tile_px(999), MAX_TILE_PX);
         assert_eq!(zoom_factor(DEFAULT_TILE_PX), 1.0);
-        assert_eq!(zoom_factor(MAX_TILE_PX), 3.0);
-        assert_eq!(zoom_step(DEFAULT_TILE_PX, 1), 20);
-        assert_eq!(zoom_step(DEFAULT_TILE_PX, -1), DEFAULT_TILE_PX, "zoom only magnifies");
+        assert!((zoom_factor(MIN_TILE_PX) - 32.0 / 48.0).abs() < 1e-6);
+        assert!((zoom_factor(MAX_TILE_PX) - 64.0 / 48.0).abs() < 1e-6);
+        assert_eq!(zoom_step(MIN_TILE_PX, 1), DEFAULT_TILE_PX);
+        assert_eq!(zoom_step(DEFAULT_TILE_PX, 1), MAX_TILE_PX);
+        assert_eq!(zoom_step(DEFAULT_TILE_PX, -1), MIN_TILE_PX);
+        assert_eq!(zoom_step(DEFAULT_TILE_PX, 100), MAX_TILE_PX);
         assert_eq!(zoom_step(MIN_TILE_PX, -100), MIN_TILE_PX);
         assert_eq!(zoom_step(MAX_TILE_PX, 100), MAX_TILE_PX);
-        assert_eq!(zoom_step(20, -10), MIN_TILE_PX);
+        assert_eq!(zoom_step(49, -1), DEFAULT_TILE_PX);
         // 量化保证任意档位都落在合法集合内
         for px in 0..=128 {
             let c = clamp_tile_px(px);
-            assert!(c >= MIN_TILE_PX && c <= MAX_TILE_PX);
-            assert_eq!((c - MIN_TILE_PX) % TILE_PX_STEP, 0);
+            assert!(TILE_PX_LEVELS.contains(&c));
         }
     }
 
     #[test]
     fn screen_pixel_and_cell_roundtrip() {
-        for tile_px in (MIN_TILE_PX..=MAX_TILE_PX).step_by(TILE_PX_STEP as usize) {
+        for tile_px in TILE_PX_LEVELS {
             for (sx, sy) in [(0, 0), (1, 3), (29, 17), (100, 60)] {
                 let (x, y) = cell_to_screen_pixel(sx, sy, tile_px);
                 assert_eq!(screen_pixel_to_cell(x as f64, y as f64, tile_px), (sx, sy));
@@ -1484,49 +1579,51 @@ mod tests {
                 );
             }
         }
-        assert_eq!(screen_pixel_to_cell(-1.0, -1.0, 16), (-1, -1));
-        assert_eq!(screen_pixel_to_cell(0.0, 15.0, 16), (0, 0));
-        assert_eq!(screen_pixel_to_cell(16.0, 16.0, 16), (1, 1));
+        assert_eq!(screen_pixel_to_cell(-1.0, -1.0, MIN_TILE_PX), (-1, -1));
+        assert_eq!(screen_pixel_to_cell(0.0, MIN_TILE_PX as f64 - 1.0, MIN_TILE_PX), (0, 0));
+        assert_eq!(screen_pixel_to_cell(MIN_TILE_PX as f64, MIN_TILE_PX as f64, MIN_TILE_PX), (1, 1));
     }
 
     #[test]
     fn viewport_half_extents_shrink_when_zooming_in() {
-        assert_eq!(viewport_half_extents(960, 576, 8), (30, 18), "clamped to 16px min");
-        assert_eq!(viewport_half_extents(960, 576, 16), (30, 18));
+        assert_eq!(viewport_half_extents(960, 576, 8), (15, 9), "clamped to 32px min");
+        assert_eq!(viewport_half_extents(960, 576, 32), (15, 9));
+        assert_eq!(viewport_half_extents(960, 576, DEFAULT_TILE_PX), (10, 6));
+        assert_eq!(viewport_half_extents(960, 576, 64), (7, 4));
         assert_eq!(viewport_half_extents(960, 576, 48), (10, 6));
-        assert_eq!(viewport_half_extents(0, 0, 16), (1, 1));
+        assert_eq!(viewport_half_extents(0, 0, DEFAULT_TILE_PX), (1, 1));
     }
 
     #[test]
     fn zoom_anchor_keeps_pointed_cell_stable() {
-        let (half_w, half_h) = viewport_half_extents(960, 576, 16);
+        let (half_w, half_h) = viewport_half_extents(960, 576, 32);
         let center0 = [100, -40];
         let anchor = (320.0, 180.0);
-        let (ax, ay) = screen_pixel_to_cell(anchor.0, anchor.1, 16);
+        let (ax, ay) = screen_pixel_to_cell(anchor.0, anchor.1, 32);
         let plane0 = [center0[0] + ax - half_w, center0[1] + ay - half_h];
-        let center1 = center_for_zoom_anchor(center0, half_w, half_h, anchor, 16, 32);
-        let (half_w1, half_h1) = viewport_half_extents(960, 576, 32);
-        let (ax1, ay1) = screen_pixel_to_cell(anchor.0, anchor.1, 32);
+        let center1 = center_for_zoom_anchor(center0, half_w, half_h, anchor, 32, 48);
+        let (half_w1, half_h1) = viewport_half_extents(960, 576, 48);
+        let (ax1, ay1) = screen_pixel_to_cell(anchor.0, anchor.1, 48);
         let plane1 = [center1[0] + ax1 - half_w1, center1[1] + ay1 - half_h1];
         assert_eq!(plane0, plane1);
         // 再缩回默认档，中心回到原处
-        let center2 = center_for_zoom_anchor(center1, half_w1, half_h1, anchor, 32, 16);
+        let center2 = center_for_zoom_anchor(center1, half_w1, half_h1, anchor, 48, 32);
         assert_eq!(center2, center0);
     }
 
     #[test]
     fn framebuffer_resize_reallocates_only_on_change() {
-        let mut fb = FrameBuffer::with_tile_px(960, 576, 16);
+        let mut fb = FrameBuffer::with_tile_px(960, 576, DEFAULT_TILE_PX);
         let len = fb.rgb.len();
-        fb.resize(960, 576, 16);
+        fb.resize(960, 576, DEFAULT_TILE_PX);
         assert_eq!(fb.rgb.len(), len);
-        fb.resize(960, 576, 32);
+        fb.resize(960, 576, MAX_TILE_PX);
         assert_eq!(fb.rgb.len(), len);
-        assert_eq!(fb.tile_px, 32);
-        assert_eq!(fb.half_extents(), (15, 9));
+        assert_eq!(fb.tile_px, MAX_TILE_PX);
+        assert_eq!(fb.half_extents(), (7, 4));
         fb.resize(960, 576, 8);
-        assert_eq!(fb.tile_px, MIN_TILE_PX, "cannot shrink below 16px");
-        fb.resize(100, 80, 32);
+        assert_eq!(fb.tile_px, MIN_TILE_PX, "cannot shrink below 32px");
+        fb.resize(100, 80, MIN_TILE_PX);
         assert_eq!((fb.width, fb.height), (100, 80));
         assert_eq!(fb.rgb.len(), 100 * 80 * 3);
     }
@@ -1534,25 +1631,27 @@ mod tests {
     #[test]
     fn draw_drop_icon_renders_inside_cell_bounds() {
         let atlas = build_atlas_rgba();
-        let mut fb = FrameBuffer::new(64, 32);
+        let t = MIN_TILE_PX as usize;
+        let mut fb = FrameBuffer::with_tile_px((3 * t) as u32, (2 * t) as u32, MIN_TILE_PX);
         let before = fb.rgb.clone();
-        fb.draw_drop_icon_px(2, 1, core_world::BlockId::Stone.atlas_tile(true), &atlas, true, 16);
+        fb.draw_drop_icon_px(2, 1, core_world::BlockId::Stone.atlas_tile(true), &atlas, true, MIN_TILE_PX as i32);
         assert_ne!(fb.rgb, before, "drop icon should paint pixels");
         // 图标外的像素应保持原样
-        for y in 0..16usize {
-            for x in 0..32usize {
-                if !(32..48).contains(&x) || !(16..32).contains(&y) {
-                    let o = (y * 64 + x) * 3;
+        for y in 0..2 * t {
+            for x in 0..3 * t {
+                if !(2 * t..3 * t).contains(&x) || !(t..2 * t).contains(&y)
+                {
+                    let o = (y * 3 * t + x) * 3;
                     assert_eq!(&fb.rgb[o..o + 3], &before[o..o + 3]);
                 }
             }
         }
         // 越界坐标不应 panic
-        fb.draw_drop_icon_px(-1, 99, 999, &atlas, false, 16);
-        // 缩放 32px 时也应正常绘制且不越界
+        fb.draw_drop_icon_px(-1, 99, 999, &atlas, false, MIN_TILE_PX as i32);
+        // 缩放 64px 时也应正常绘制且不越界
         let mut big = FrameBuffer::new(960, 576);
-        big.resize(960, 576, 32);
-        big.draw_drop_icon_px(2, 1, core_world::BlockId::Stone.atlas_tile(true), &atlas, true, 32);
+        big.resize(960, 576, MAX_TILE_PX);
+        big.draw_drop_icon_px(2, 1, core_world::BlockId::Stone.atlas_tile(true), &atlas, true, MAX_TILE_PX as i32);
         assert!(big.rgb.iter().any(|&b| b != 0));
     }
 
@@ -1587,32 +1686,26 @@ mod tests {
         ]
     }
 
-    /// 与第 5 步（D6）同源的剖开块外缘渐暗像素期望值。
+    /// 与 D2 方块级剖开渐暗同源的期望像素：整格 `cutout_depth_shade(dist)` × 倒角 × 图集色。
     fn expected_cutout_px(
         atlas: &[u8],
         tile: u16,
         dx: usize,
         dy: usize,
         tile_px: u32,
+        dist: u32,
         left_open: bool,
         right_open: bool,
         top_open: bool,
         bottom_open: bool,
     ) -> [u8; 3] {
-        let fade_px = cutout_fade_px(tile_px);
+        let shade = cutout_depth_shade(dist);
         let t = tile_px as usize;
-        let mut fade = 0.0f32;
-        if left_open { fade = fade.max(1.0 - dx as f32 / fade_px); }
-        if right_open { fade = fade.max(1.0 - (t - 1 - dx) as f32 / fade_px); }
-        if top_open { fade = fade.max(1.0 - dy as f32 / fade_px); }
-        if bottom_open { fade = fade.max(1.0 - (t - 1 - dy) as f32 / fade_px); }
-        fade = fade.clamp(0.0, 1.0);
-        let base = atlas_px(atlas, tile, dx * TILE_PX as usize / t, dy * TILE_PX as usize / t);
-        [
-            (base[0] as f32 * fade).round() as u8,
-            (base[1] as f32 * fade).round() as u8,
-            (base[2] as f32 * fade).round() as u8,
-        ]
+        let ax = dx * TILE_PX as usize / t;
+        let ay = dy * TILE_PX as usize / t;
+        let bevel = bevel_factor(ax, ay, top_open, left_open, bottom_open, right_open);
+        let base = atlas_px(atlas, tile, ax, ay);
+        [0, 1, 2].map(|c| (base[c] as f32 * bevel * shade).round().clamp(0.0, 255.0) as u8)
     }
 
     fn assert_near(actual: [u8; 3], expected: [u8; 3], tol: i32, ctx: &str) {
@@ -1627,44 +1720,49 @@ mod tests {
     }
 
     #[test]
-    fn fog_curve_default_is_linear_and_all_curves_have_exact_endpoints() {
-        assert_eq!(FOG_D_MAX, 24.0);
-        assert_eq!(FOG_SIGMA_MAX, 2.5);
+    fn fog_curve_default_is_quad_d7_and_all_curves_have_exact_endpoints() {
+        assert_eq!(FOG_D_MAX, 48.0);
+        assert_eq!(FOG_SIGMA_MAX, 1.5);
         assert_eq!(FOG_NEAR, [170.0, 170.0, 170.0]);
-        assert_eq!(FOG_FAR, [245.0, 245.0, 245.0]);
-        assert_eq!(FogParams::default().curve, FogCurve::Linear);
+        assert_eq!(FOG_FAR, [205.0, 205.0, 205.0]);
+        assert_eq!(FogCurve::default(), FogCurve::Quad);
+        assert_eq!(FogParams::default().curve, FogCurve::Quad);
+        assert_eq!(FogParams::default().d_max, FOG_D_MAX);
+        assert_eq!(FogParams::default().near, [170, 170, 170]);
+        assert_eq!(FogParams::default().far, [205, 205, 205]);
+        assert_eq!(FogParams::default().sigma_max, FOG_SIGMA_MAX);
         assert_eq!(fog_alpha(0), 0.0);
-        assert!((fog_alpha(1) - 1.0 / 24.0).abs() < 1e-6);
-        assert!((fog_alpha(12) - 0.5).abs() < 1e-6);
-        assert_eq!(fog_alpha(24), 1.0);
+        assert!((fog_alpha(12) - 0.0625).abs() < 1e-6, "Quad at d=12: (12/48)^2");
+        assert!((fog_alpha(24) - 0.25).abs() < 1e-6, "Quad at d=24: (24/48)^2");
+        assert_eq!(fog_alpha(48), 1.0);
         assert_eq!(fog_alpha(100), 1.0);
         assert_eq!(fog_sigma(0), 0.0);
-        assert!((fog_sigma(24) - FOG_SIGMA_MAX).abs() < 1e-6);
+        assert!((fog_sigma(48) - FOG_SIGMA_MAX).abs() < 1e-6);
         let mut prev = 0.0;
-        for d in 1..=24 {
+        for d in 1..=48 {
             let a = fog_alpha(d);
             assert!(a > prev);
             prev = a;
         }
         // 线性 / 对数 / 二次三条曲线的端点与严格单调性
         for curve in [FogCurve::Linear, FogCurve::Log, FogCurve::Quad] {
-            assert_eq!(fog_alpha_curve(curve, -1.0, 24.0), 0.0);
-            assert_eq!(fog_alpha_curve(curve, 0.0, 24.0), 0.0);
-            assert_eq!(fog_alpha_curve(curve, 24.0, 24.0), 1.0);
-            assert_eq!(fog_alpha_curve(curve, 100.0, 24.0), 1.0);
+            assert_eq!(fog_alpha_curve(curve, -1.0, FOG_D_MAX), 0.0);
+            assert_eq!(fog_alpha_curve(curve, 0.0, FOG_D_MAX), 0.0);
+            assert_eq!(fog_alpha_curve(curve, FOG_D_MAX, FOG_D_MAX), 1.0);
+            assert_eq!(fog_alpha_curve(curve, 100.0, FOG_D_MAX), 1.0);
             let mut prev = 0.0;
             for i in 1..=100 {
-                let a = fog_alpha_curve(curve, i as f32 * 24.0 / 100.0, 24.0);
+                let a = fog_alpha_curve(curve, i as f32 * FOG_D_MAX / 100.0, FOG_D_MAX);
                 assert!(a > prev, "{curve:?} must be strictly increasing");
                 assert!((0.0..=1.0).contains(&a));
                 prev = a;
             }
         }
         // 中点形状区分：线性 0.5、对数 > 0.5（与 game::settings::FogCurve::Log 同式）、二次 0.25
-        assert!((fog_alpha_curve(FogCurve::Linear, 12.0, 24.0) - 0.5).abs() < 1e-6);
-        assert!((fog_alpha_curve(FogCurve::Log, 12.0, 24.0) - 13.0_f32.ln() / 25.0_f32.ln()).abs() < 1e-5);
-        assert!(fog_alpha_curve(FogCurve::Log, 12.0, 24.0) > 0.5);
-        assert!((fog_alpha_curve(FogCurve::Quad, 12.0, 24.0) - 0.25).abs() < 1e-6);
+        assert!((fog_alpha_curve(FogCurve::Linear, 24.0, FOG_D_MAX) - 0.5).abs() < 1e-6);
+        assert!((fog_alpha_curve(FogCurve::Log, 24.0, FOG_D_MAX) - 25.0_f32.ln() / 49.0_f32.ln()).abs() < 1e-5);
+        assert!(fog_alpha_curve(FogCurve::Log, 24.0, FOG_D_MAX) > 0.5);
+        assert!((fog_alpha_curve(FogCurve::Quad, 24.0, FOG_D_MAX) - 0.25).abs() < 1e-6);
 
         assert_eq!(OFF_PLANE_SHADE, 0.55);
         assert_eq!(cutout_fade_px(16), 4.0);
@@ -1678,53 +1776,59 @@ mod tests {
     }
 
     #[test]
-    fn draw_horizontal_starts_at_head_layer_with_fog_and_cutout() {
+    fn draw_horizontal_starts_at_foot_support_layer_with_fog_and_cutout() {
         use core_slice::{Facing, SliceCamera, SliceMode};
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
         for x in -6..=6 {
             for z in -6..=6 {
-                world.set_block(x, 3, z, BlockId::Stone);
+                world.set_block(x, 4, z, BlockId::Stone);
             }
         }
-        // 远处高柱：顶部树叶在 y=21（玩家头顶层之上，不显示）；y=11 正好在平面层。
-        for y in 4..=20 {
+        // D1：玩家 y=10 → y_plane = operation_plane_y = 9（脚下支撑层）；地面 y=4 → depth=5。
+        // 柱子在 y=9（平面层剖开）、y=10..20（玩家身体/头层及以上，不显示）与 y=21 树叶。
+        for y in 9..=20 {
             world.set_block(3, y, 0, BlockId::Wood);
         }
         world.set_block(3, 21, 0, BlockId::Leaves);
-        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 10, 0]); // y_plane = 11
-        let mut fb = FrameBuffer::new(256, 192); // half_w=8, half_h=6 @ 16px
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 10, 0]); // y_plane = 9
+        assert_eq!(cam.horizontal_plane_y(), cam.operation_plane_y());
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX); // half_w=8, half_h=6 @ 32px
         fb.draw_slice(&world, &cam, 8, 6, &atlas);
-        // 柱格 (3,0) -> 屏幕 (11,6)，depth=0 剖开：内部纯黑，四边外缘材质色渐暗至黑
+        // 柱格 (3,0) -> 屏幕 (11,6)，depth=0 剖开：暴露边界格 dist=0 整格材质色 + 倒角
         assert_eq!(cam.plane_to_screen_cell(3, 0, 8, 6), [11, 6]);
         let wood_tile = BlockId::Wood.atlas_tile(true);
-        assert_eq!(fb_px(&fb, 11 * 16 + 8, 6 * 16 + 8), [0, 0, 0], "cutout interior is black");
+        let t = MIN_TILE_PX as usize;
         assert_eq!(
-            fb_px(&fb, 11 * 16, 6 * 16 + 8),
-            expected_cutout_px(&atlas, wood_tile, 0, 8, 16, true, true, true, true),
-            "left exposed edge retains atlas color"
+            fb_px(&fb, 11 * t + t / 2, 6 * t + t / 2),
+            atlas_px(&atlas, wood_tile, 8, 8),
+            "single exposed cutout block keeps full atlas color"
         );
         assert_eq!(
-            fb_px(&fb, 11 * 16 + 8, 6 * 16),
-            expected_cutout_px(&atlas, wood_tile, 8, 0, 16, true, true, true, true),
-            "top exposed edge retains atlas color"
+            fb_px(&fb, 11 * t, 6 * t + t / 2),
+            atlas_px(&atlas, wood_tile, 0, 8),
+            "exposed boundary keeps pure atlas color (no bevel)"
         );
-        assert_eq!(fb_px(&fb, 11 * 16 + 6, 6 * 16 + 6), [0, 0, 0], "no bright line inward");
+        assert_eq!(
+            fb_px(&fb, 11 * t + t / 2, 6 * t),
+            atlas_px(&atlas, wood_tile, 8, 0),
+            "top exposed edge keeps pure atlas color"
+        );
         assert_ne!(
-            fb_px(&fb, 11 * 16 + 8, 6 * 16 + 8),
+            fb_px(&fb, 11 * t + t / 2, 6 * t + t / 2),
             atlas_px(&atlas, BlockId::Leaves.atlas_tile(true), 8, 8),
-            "leaves above head layer must be invisible"
+            "leaves above foot support layer must be invisible"
         );
-        // 地面格 (-4,0) -> 屏幕 (4,6)，命中 y=3，depth=8：向浅灰白雾化
+        // 地面格 (-4,0) -> 屏幕 (4,6)，命中 y=4，depth=5：Quad 默认曲线浅灰雾化
         let gcell = cam.plane_to_screen_cell(-4, 0, 8, 6);
         assert_eq!(gcell, [4, 6]);
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8);
         assert_near(
-            fb_px(&fb, gcell[0] as usize * 16 + 8, gcell[1] as usize * 16 + 8),
-            fogged_pixel(stone, 8, &FogParams::default(), true),
+            fb_px(&fb, gcell[0] as usize * t + t / 2, gcell[1] as usize * t + t / 2),
+            fogged_pixel(stone, 5, &FogParams::default(), true),
             3,
-            "fogged ground at depth 8",
+            "fogged ground at depth 5",
         );
         // 朝向不影响俯视画面（仅 cave_mode 提示）
         let before = fb.rgb.clone();
@@ -1754,27 +1858,30 @@ mod tests {
                 world.set_block(x, y, -3, BlockId::Stone);
             }
         }
-        let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
-        let mut fb = FrameBuffer::new(256, 192);
+        let cam = SliceCamera::new(SliceMode::Vertical, [2, 6, 0]);
+        let t = MIN_TILE_PX as usize;
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice(&world, &cam, 8, 6, &atlas);
-        // 墙内部格 (0,6,0) -> 屏幕 (8,8)：四邻都是剖开块，整格全黑
-        assert_eq!(cam.plane_to_screen_cell(0, -6, 8, 6), [8, 8]);
-        assert_eq!(fb_px(&fb, 8 * 16 + 8, 8 * 16 + 8), [0, 0, 0], "interior cutout is black");
-        // 右边缘格 (3,6,0) -> 屏幕 (11,8)：右侧邻接非剖开列 → 右边外缘保留材质色并渐暗
-        assert_eq!(cam.plane_to_screen_cell(3, -6, 8, 6), [11, 8]);
-        assert_eq!(fb_px(&fb, 11 * 16 + 8, 8 * 16 + 8), [0, 0, 0]);
+        // 相机中心 x=2、half_w=8：右边缘格 (3,6,0) -> 屏幕 (9,8)，暴露边界格 dist=0 保留纯材质色
+        assert_eq!(cam.plane_to_screen_cell(2, -6, 8, 6), [8, 8]);
+        assert_eq!(cam.plane_to_screen_cell(3, -6, 8, 6), [9, 8]);
         assert_eq!(
-            fb_px(&fb, 11 * 16 + 15, 8 * 16 + 8),
-            expected_cutout_px(&atlas, BlockId::Plank.atlas_tile(false), 15, 8, 16, false, true, true, true),
-            "right exposed edge retains atlas color"
+            fb_px(&fb, 9 * t + t / 2, 8 * t + t / 2),
+            atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 8, 8),
+            "exposed boundary cutout keeps atlas color"
+        );
+        assert_eq!(
+            fb_px(&fb, 9 * t + t - 1, 8 * t + t / 2),
+            atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 15, 8),
+            "right exposed edge retains pure atlas color"
         );
         // 近墙之外 (x=5, y=6)：射线向 -Z 命中 z=-3 石墙，depth=3 → 雾化
         let [u, v] = cam.world_to_plane(5, 6, -3).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
-        assert_eq!(cell, [13, 8]);
+        assert_eq!(cell, [11, 8]);
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8);
         assert_near(
-            fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
+            fb_px(&fb, cell[0] as usize * t + t / 2, cell[1] as usize * t + t / 2),
             fogged_pixel(stone, 3, &FogParams::default(), false),
             3,
             "fogged stone at depth 3",
@@ -1782,7 +1889,7 @@ mod tests {
         // 完全没有命中的列 (x=7, y=6)：保持黑色
         let [u, v] = cam.world_to_plane(7, 6, -3).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
-        assert_eq!(fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8), [0, 0, 0]);
+        assert_eq!(fb_px(&fb, cell[0] as usize * t + t / 2, cell[1] as usize * t + t / 2), [0, 0, 0]);
         assert_eq!(fb_px(&fb, 1, 1), [0, 0, 0]);
     }
 
@@ -1797,19 +1904,21 @@ mod tests {
                 world.set_block(x, 3, z, BlockId::Stone);
             }
         }
-        // 水平：玩家无论头顶层是否命中，碰撞体都是亮黄实心 0.6×0.6 格
+        // 水平 D1：玩家脚下支撑层 y=5，地面 y=3（depth=2）在脚下层已被雾化为地形；
+        // 玩家碰撞体与脚下地面同层，恒为亮黄实心 0.6×0.6 格
         let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]); // y_plane=7
-        let mut fb = FrameBuffer::new(256, 192);
+        let t = MIN_TILE_PX as usize;
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
         let c = cam.plane_to_screen_cell(0, 0, 8, 6);
-        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 8, c[1] as usize * 16 + 8), [255, 220, 80]);
-        // 玩家在地面之下（y=1，y_plane=2，地面 y=3 在头顶层之上）仍画黄色实心，无橙色描边
+        assert_eq!(fb_px(&fb, c[0] as usize * t + t / 2, c[1] as usize * t + t / 2), [255, 220, 80]);
+        // 玩家在地下（y=1 → y_plane=0，地面 y=3 在扫描起点之上不可见）仍画黄色实心，无橙色描边
         cam.player = [0, 1, 0];
         cam.sync_to_player();
         fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 1.0, 0.5]), None);
-        assert_eq!(fb_px(&fb, c[0] as usize * 16 + 8, c[1] as usize * 16 + 8), [255, 220, 80]);
-        // 0.6 格宽：中心 ±4.8px → 格内 x=3..12 为碰撞体，x=2 在外侧，不应是黄色
-        assert_ne!(fb_px(&fb, c[0] as usize * 16 + 2, c[1] as usize * 16 + 8), [255, 220, 80]);
+        assert_eq!(fb_px(&fb, c[0] as usize * t + t / 2, c[1] as usize * t + t / 2), [255, 220, 80]);
+        // 0.6 格宽：中心 ±0.3*t，格内距中心 0.4*t 处（x=0.1*t）在碰撞体外
+        assert_ne!(fb_px(&fb, c[0] as usize * t + t / 10, c[1] as usize * t + t / 2), [255, 220, 80]);
 
         // 垂直：玩家 (0,6,0) 朝南，z=0 的墙在平面层被剖开；玩家仍恒为黄色实心竖矩形
         let mut vworld = VoxelWorld::new();
@@ -1822,32 +1931,33 @@ mod tests {
         let cell = vcam.plane_to_screen_cell(0, -6, 8, 6);
         assert_eq!(cell, [8, 8]);
         fb.draw_slice_with_marker(&vworld, &vcam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
-        // 物理碰撞体 [py, py + H - eps] = [6.0, 7.45]；相机中心 v=-(py+2)=-8，
-        // 故脚底屏幕 y=(-6+8+6)*16=128，上界 y=(-7.45+8+6)*16=104.8 → iy0=round=105（半开区间），
-        // 碰撞体画 y=105..127；y=104 是上边界外第一行（旧偏高实现会画 y=88..127）。
-        for y in 105..128 {
-            assert_eq!(fb_px(&fb, 8 * 16 + 8, y), [255, 220, 80], "vertical player body y={y}");
+        // 物理碰撞体 [py, py + H - eps] = [6.0, 7.45]；相机中心 v=-(py+2)=-8，tile_px=32，
+        // 故脚底屏幕 y=(-6+8+6)*32=256，上界 y=(-7.45+8+6)*32=209.6 → iy0=round=210，
+        // 碰撞体画 y=210..255；y=209 是上边界外第一行，y=256 是脚底外第一行。
+        for y in 210..256 {
+            assert_eq!(fb_px(&fb, 8 * t + t / 2, y), [255, 220, 80], "vertical player body y={y}");
         }
-        assert_ne!(fb_px(&fb, 8 * 16 + 8, 95), [255, 220, 80], "top edge aligned to H-eps, not H");
-        assert_ne!(fb_px(&fb, 8 * 16 + 8, 129), [255, 220, 80], "bottom edge aligned to foot");
-        // 竖矩形宽度 0.6 格（格内 x=3..12）：x=8*16+2 在碰撞体外
-        assert_ne!(fb_px(&fb, 8 * 16 + 2, 116), [255, 220, 80]);
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, 200), [255, 220, 80], "top edge aligned to H-eps, not H");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, 256), [255, 220, 80], "bottom edge aligned to foot");
+        // 竖矩形宽度 0.6 格：格内距中心 0.4*t 处（x=0.1*t）在碰撞体外
+        assert_ne!(fb_px(&fb, 8 * t + t / 10, 230), [255, 220, 80]);
     }
 
     #[test]
     fn draw_outline_hatched_paints_45_degree_lines_only_when_requested() {
         let red = HATCH_COLOR;
-        let mut plain = FrameBuffer::new(64, 32);
+        let t = MIN_TILE_PX as usize;
+        let mut plain = FrameBuffer::with_tile_px(3 * t as u32, 2 * t as u32, MIN_TILE_PX);
         plain.draw_outline(2, 1, red);
-        let mut hatched = FrameBuffer::new(64, 32);
+        let mut hatched = FrameBuffer::with_tile_px(3 * t as u32, 2 * t as u32, MIN_TILE_PX);
         hatched.draw_outline_hatched(2, 1, red, true);
-        let spacing = hatch_spacing(16);
-        let width = hatch_width(16);
+        let spacing = hatch_spacing(MIN_TILE_PX);
+        let width = hatch_width(MIN_TILE_PX);
         let mut hatch_px = 0;
-        for dy in 1..15 {
-            for dx in 1..15 {
-                let p = fb_px(&hatched, 32 + dx, 16 + dy);
-                let q = fb_px(&plain, 32 + dx, 16 + dy);
+        for dy in 1..t - 1 {
+            for dx in 1..t - 1 {
+                let p = fb_px(&hatched, 2 * t + dx, t + dy);
+                let q = fb_px(&plain, 2 * t + dx, t + dy);
                 if (dx + dy) % spacing < width {
                     assert_eq!(p, red, "hatch at ({dx},{dy})");
                     assert_eq!(q, [0, 0, 0], "plain outline has no hatch at ({dx},{dy})");
@@ -1858,8 +1968,8 @@ mod tests {
             }
         }
         assert!(hatch_px > 0);
-        assert_eq!(fb_px(&hatched, 32, 16), red, "border top-left");
-        assert_eq!(fb_px(&hatched, 47, 31), red, "border bottom-right");
+        assert_eq!(fb_px(&hatched, 2 * t, t), red, "border top-left");
+        assert_eq!(fb_px(&hatched, 3 * t - 1, 2 * t - 1), red, "border bottom-right");
     }
 
     #[test]
@@ -1870,12 +1980,12 @@ mod tests {
         let world = VoxelWorld::new();
         for mode in [SliceMode::Horizontal, SliceMode::Vertical] {
             let cam = SliceCamera::new(mode, [0, 6, 0]);
-            let mut fb = FrameBuffer::new(256, 192);
+            let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
             // 基准：不画标记
             fb.draw_slice(&world, &cam, 8, 6, &atlas);
             let baseline = fb.rgb.clone();
             // 缩放后可见半径小于相机中心半径：标记格为负屏幕坐标 → 跳过
-            fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), Some((16, 100, 100)));
+            fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), Some((MIN_TILE_PX, 100, 100)));
             assert_eq!(fb.rgb, baseline, "{mode:?}");
             // 标记格的屏幕坐标落在视口外（负坐标或超出右下边界）→ 跳过
             let markers: &[[i32; 3]] = match mode {
@@ -1899,13 +2009,13 @@ mod tests {
                     6,
                     &atlas,
                     Some([marker[0] as f32, marker[1] as f32, marker[2] as f32]),
-                    Some((16, 8, 6)),
+                    Some((MIN_TILE_PX, 8, 6)),
                 );
                 assert_eq!(fb.rgb, baseline, "{mode:?} marker {marker:?}");
             }
-            // 大缩放档（32px）下在视口内的标记正常绘制
-            let mut big = FrameBuffer::with_tile_px(512, 384, 32);
-            big.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), Some((32, 8, 6)));
+            // 大缩放档（64px）下在视口内的标记正常绘制
+            let mut big = FrameBuffer::with_tile_px(16 * MAX_TILE_PX, 12 * MAX_TILE_PX, MAX_TILE_PX);
+            big.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), Some((MAX_TILE_PX, 8, 6)));
             assert!(big.rgb.iter().any(|&b| b != 0), "{mode:?}");
         }
     }
@@ -1928,8 +2038,9 @@ mod tests {
             }
         }
         world.set_block(0, 6, 0, BlockId::Water);
-        let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
-        let mut fb = FrameBuffer::new(256, 192);
+        let cam = SliceCamera::new(SliceMode::Vertical, [2, 6, 0]);
+        let t = MIN_TILE_PX as usize;
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice(&world, &cam, 8, 6, &atlas);
 
         let [u, v] = cam.world_to_plane(0, 6, 0).unwrap();
@@ -1948,7 +2059,7 @@ mod tests {
             (water_center[2] as f32 * 0.65 + stone_behind[2] as f32 * 0.35).round() as u8,
         ];
         assert_near(
-            fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
+            fb_px(&fb, cell[0] as usize * t + t / 2, cell[1] as usize * t + t / 2),
             expected_water,
             4,
             "d=0 transparent water blends over fogged terrain behind, not black"
@@ -1956,7 +2067,7 @@ mod tests {
         let water_base = atlas_px(&atlas, BlockId::Water.atlas_tile(false), 8, 8);
         // 水材质左缘 0.65 叠加后方雾化石头；倒角受光系数上限 BEVEL_CORNER_HIGHLIGHT，
         // 不得超过「水原色按 0.65 叠加 + 倒角上限」的剖开块亮边阈值。
-        let water_edge = fb_px(&fb, cell[0] as usize * 16, cell[1] as usize * 16 + 8);
+        let water_edge = fb_px(&fb, cell[0] as usize * t, cell[1] as usize * t + t / 2);
         let lit_max = tinted(water_base, BEVEL_CORNER_HIGHLIGHT);
         let expected_water_edge = [
             (lit_max[0] as f32 * 0.65 + stone_behind[0] as f32 * 0.35).round() as u8,
@@ -1969,16 +2080,14 @@ mod tests {
                 && water_edge[2] <= expected_water_edge[2] + 2,
             "d=0 transparent block has no bright cutout edge beyond bevel, got {water_edge:?} max {expected_water_edge:?}"
         );
-        // 相邻实心剖开块朝水的一侧是暴露边：外缘保留材质色并渐暗，不提亮。
+        // 相邻实心剖开块朝水的一侧是暴露边界格 dist=0：整格材质色带倒角，不提亮。
         let [pu, pv] = cam.world_to_plane(-1, 6, 0).unwrap();
         let pcell = cam.plane_to_screen_cell(pu, pv, 8, 6);
-        let plank_edge = expected_cutout_px(
-            &atlas, BlockId::Plank.atlas_tile(false), 15, 8, 16, false, true, true, true,
-        );
+        let plank_edge = atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 15, 8);
         assert_eq!(
-            fb_px(&fb, pcell[0] as usize * 16 + 15, pcell[1] as usize * 16 + 8),
+            fb_px(&fb, pcell[0] as usize * t + t - 1, pcell[1] as usize * t + t / 2),
             plank_edge,
-            "solid cutout neighbor edge facing water fades from atlas color"
+            "solid cutout boundary cell facing water keeps pure atlas color"
         );
     }
 
@@ -1988,24 +2097,25 @@ mod tests {
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
-        // 平面层 z=0 全空；z=-3 是一大片水（d=3，透明命中，须参与雾化/模糊）。
+        // 平面层 z=0 全空；z=-24 是一大片水（d=24，透明命中，须参与雾化/模糊）。
         for x in -6..=6 {
             for y in 2..=10 {
-                world.set_block(x, y, -3, BlockId::Water);
+                world.set_block(x, y, -24, BlockId::Water);
             }
         }
         let cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
-        let mut fb = FrameBuffer::new(256, 192);
+        let t = MIN_TILE_PX as usize;
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(FogParams {
             sigma_max: 0.0,
             ..FogParams::default()
         }));
-        let [u, v] = cam.world_to_plane(0, 6, -3).unwrap();
+        let [u, v] = cam.world_to_plane(0, 6, -24).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
         let water = atlas_px(&atlas, BlockId::Water.atlas_tile(false), 8, 8);
-        let expected = fogged_pixel(water, 3, &FogParams::default(), false);
+        let expected = fogged_pixel(water, 24, &FogParams::default(), false);
         assert_near(
-            fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
+            fb_px(&fb, cell[0] as usize * t + t / 2, cell[1] as usize * t + t / 2),
             expected,
             3,
             "d>0 transparent block is fogged like solid terrain",
@@ -2035,13 +2145,14 @@ mod tests {
             far: [200, 210, 220],
             sigma_max: 0.0,
         };
-        let mut fb = FrameBuffer::new(256, 192);
+        let t = MIN_TILE_PX as usize;
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(params));
         let [u, v] = cam.world_to_plane(0, 6, -6).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8);
         assert_near(
-            fb_px(&fb, cell[0] as usize * 16 + 8, cell[1] as usize * 16 + 8),
+            fb_px(&fb, cell[0] as usize * t + t / 2, cell[1] as usize * t + t / 2),
             fogged_pixel(stone, 6, &params, false),
             3,
             "overridden quad curve/d_max/near/far applied",
@@ -2060,7 +2171,7 @@ mod tests {
             }
         }
         let cam = SliceCamera::new(SliceMode::Horizontal, [0, 5, 0]);
-        for tile_px in [16u32, 32, 48] {
+        for tile_px in TILE_PX_LEVELS {
             let (hw, hh) = viewport_half_extents(512, 384, tile_px);
             let mut fb = FrameBuffer::with_tile_px(512, 384, tile_px);
             fb.draw_slice_with_marker(&world, &cam, hw, hh, &atlas, Some([0.5, 6.0, 0.5]), None);
@@ -2080,35 +2191,32 @@ mod tests {
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
-        // 同一块石头的两个纵深：d=1 (y=4) 与 d=3 (y=2)，仅雾化强度不同，统一 0.55 压暗。
+        // 同一块石头的两个纵深：d=2 (z=-8..2, y=2) 与 d=1 (z=3..8, y=2)，
+        // 均为 depth>0 的雾化地形（平面层 y_plane=3 全空，不产生剖开格），统一 0.55 压暗。
+        // D1：玩家 y=4 → y_plane=3；地面 y=2 命中 depth=1/2。
         for x in -8..=8 {
             for z in -8..=8 {
                 world.set_block(x, 2, z, BlockId::Stone);
             }
         }
-        for x in -8..=8 {
-            for z in 3..=8 {
-                world.set_block(x, 4, z, BlockId::Stone);
-            }
-        }
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]); // y_plane=5
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 4, 0]); // y_plane=3
         let params = FogParams { sigma_max: 0.0, ..FogParams::default() };
-        let mut fb = FrameBuffer::new(256, 192);
+        let t = MIN_TILE_PX as usize;
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice_with_fog(&world, &cam, 8, 6, &atlas, None, None, Some(params));
         let base = atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8);
-        let want_d1 = fogged_pixel(base, 1, &FogParams::default(), true);
-        let want_d3 = fogged_pixel(base, 3, &FogParams::default(), true);
-        let [s1x, s1y] = cam.plane_to_screen_cell(0, 4, 8, 6);
         let [s3x, s3y] = cam.plane_to_screen_cell(0, 2, 8, 6);
-        assert_near(fb_px(&fb, s1x as usize * 16 + 8, s1y as usize * 16 + 8), want_d1, 3, "d=1 off-plane shade 0.55");
-        assert_near(fb_px(&fb, s3x as usize * 16 + 8, s3y as usize * 16 + 8), want_d3, 3, "d=3 off-plane shade 0.55");
-        // 无等高线：d=1 格下边缘来自相邻 d=3 格雾化模糊（而非 CONTOUR_COLOR 亮线）
-        let edge = fb_px(&fb, s1x as usize * 16 + 8, s1y as usize * 16 + 15);
-        assert!(edge[0] < 150, "no light-grey contour line at depth boundary, got {edge:?}");
-        assert!(edge[0] <= want_d1[0] + 3, "no bright contour at depth boundary, got {edge:?}");
+        let want_d2 = fogged_pixel(base, 2, &FogParams::default(), true);
+        assert_near(fb_px(&fb, s3x as usize * t + t / 2, s3y as usize * t + t / 2), want_d2, 3, "d=2 off-plane shade 0.55");
+        let [s3x2, s3y2] = cam.plane_to_screen_cell(0, 4, 8, 6); // z=4 → depth=1
+        let want_d1 = fogged_pixel(base, 1, &FogParams::default(), true);
+        assert_near(fb_px(&fb, s3x2 as usize * t + t / 2, s3y2 as usize * t + t / 2), want_d1, 3, "d=1 off-plane shade 0.55");
+        // 无等高线：d=2 格下边缘来自相邻 d=1 格雾化（而非 CONTOUR_COLOR 亮线）
+        let edge = fb_px(&fb, s3x as usize * t + t / 2, s3y as usize * t + t - 1);
+        assert!(edge[0] <= want_d2[0] + 3, "no bright contour at depth boundary, got {edge:?}");
         // 0.55 的压暗不应被 0.82^i 阶梯叠乘
         assert_eq!(OFF_PLANE_SHADE, 0.55);
-        assert!(want_d1[0] <= (base[0] as f32 * OFF_PLANE_SHADE).round() as u8 + 12);
+        assert!(want_d2[0] <= (base[0] as f32 * OFF_PLANE_SHADE).round() as u8 + 12);
     }
 
     #[test]
@@ -2139,70 +2247,116 @@ mod tests {
                 world.set_block(x, 3, z, BlockId::Stone);
             }
         }
-        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]); // y_plane=7, ground at d=4
+        let cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]); // y_plane=5, ground y=3 at d=2
         let params = FogParams { sigma_max: 0.0, ..FogParams::default() };
-        let mut bright = FrameBuffer::new(256, 192);
-        let mut dark = FrameBuffer::new(256, 192);
+        let t = MIN_TILE_PX as usize;
+        let mut bright = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
+        let mut dark = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         let light = WorldLight { day_night: day_night_factor(900.0), brightness: 0.5 };
         bright.draw_slice_with_visual(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None, Some(params), None, None);
         dark.draw_slice_with_visual(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None, Some(params), Some(light), None);
         let base = atlas_px(&atlas, BlockId::Stone.atlas_tile(true), 8, 8);
-        let plain = fogged_pixel(base, 4, &FogParams::default(), true);
+        let plain = fogged_pixel(base, 2, &FogParams::default(), true);
         let [gx, gy] = cam.plane_to_screen_cell(4, 4, 8, 6); // away from player marker
-        assert_near(fb_px(&bright, gx as usize * 16 + 8, gy as usize * 16 + 8), plain, 3, "default light=1.0");
+        assert_near(fb_px(&bright, gx as usize * t + t / 2, gy as usize * t + t / 2), plain, 3, "default light=1.0");
         let want = [
             (plain[0] as f32 * light.gain()).round().clamp(0.0, 255.0) as u8,
             (plain[1] as f32 * light.gain()).round().clamp(0.0, 255.0) as u8,
             (plain[2] as f32 * light.gain()).round().clamp(0.0, 255.0) as u8,
         ];
-        assert_near(fb_px(&dark, gx as usize * 16 + 8, gy as usize * 16 + 8), want, 3, "terrain scaled by day_night*brightness");
+        assert_near(fb_px(&dark, gx as usize * t + t / 2, gy as usize * t + t / 2), want, 3, "terrain scaled by day_night*brightness");
         // 玩家标记与选中框不受影响
         let [mx, my] = cam.plane_to_screen_cell(0, 0, 8, 6);
-        assert_eq!(fb_px(&dark, mx as usize * 16 + 8, my as usize * 16 + 8), [255, 220, 80]);
+        assert_eq!(fb_px(&dark, mx as usize * t + t / 2, my as usize * t + t / 2), [255, 220, 80]);
         dark.draw_outline_marked(mx, my, [90, 230, 120], false, true);
-        assert_eq!(fb_px(&dark, mx as usize * 16, my as usize * 16), [90, 230, 120]);
+        assert_eq!(fb_px(&dark, mx as usize * t, my as usize * t), [90, 230, 120]);
     }
 
     #[test]
-    fn cutout_fade_darkens_to_black_without_bright_edges() {
+    fn cutout_depth_shade_is_manhattan_and_black_by_fifth_block() {
         use core_slice::{SliceCamera, SliceMode};
         use core_world::{BlockId, VoxelWorld};
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
-        // 垂直平面层 z=0：x=0..=4 为实心石头；其余为空
-        for x in 0..=4 {
-            for y in 4..=9 {
+        // 垂直平面层 z=0：x=-8..=5, y=0..=13 为实心石头；相机中心 x=2、half_w=8，
+        // 视口 x=-6..=9，其中 x=6 的空气是视口内暴露边界（dist=0）。
+        // 从 x=6 向左逐格 dist=0,1,2,3...，第 5 格（dist>=4）全黑。
+        for x in -8..=5 {
+            for y in 0..=13 {
                 world.set_block(x, y, 0, BlockId::Stone);
             }
         }
+        // 16 列视口（cols=16）：dx=0..=11 对应世界 x=-6..=5 实心，dx=12 对应 x=6 空气，
+        // 其余 dx=13..=15 为世界 x=7..=9 空气（视口内非剖开格，均 u32::MAX）。
+        let cutout: Vec<bool> = (0..12 * 16).map(|i| i % 16 < 12).collect();
+        let dist = cutout_manhattan_distance(&cutout, 16, 12);
+        for dy in 0..12 {
+            for dx in 0..16 {
+                let want = if dx < 12 { (11 - dx) as u32 } else { u32::MAX };
+                assert_eq!(dist[dy * 16 + dx], want, "manhattan dist at ({dx},{dy})");
+            }
+        }
         let cam = SliceCamera::new(SliceMode::Vertical, [2, 6, 0]);
-        let mut fb = FrameBuffer::new(256, 192);
+        let t = MIN_TILE_PX as usize;
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice(&world, &cam, 8, 6, &atlas);
         let tile = BlockId::Stone.atlas_tile(false);
-        // 内部格 x=2,y=6 四邻都是剖开块 → 全黑
-        let [ix, iy] = cam.plane_to_screen_cell(2, -6, 8, 6);
-        for dy in 0..16 {
-            for dx in 0..16 {
-                assert_eq!(fb_px(&fb, ix as usize * 16 + dx, iy as usize * 16 + dy), [0, 0, 0]);
+        // x=5→dist=0（暴露边界格）、x=4→dist=1、x=3→dist=2、x=2→dist=3、
+        // x=1 即第 5 列 dist=4 全黑；同一格内所有像素 shade 一致，非像素级渐暗。
+        // 测试用 cutout 与生产 layer_cutout 精确一致：cols=16, dx=0..=11 实心，dx=12..=15 空气。
+        let half_w = 8;
+        let cell_of = |x: i32, y: i32| -> (usize, usize) {
+            let [sx, sy] = cam.plane_to_screen_cell(x, y, half_w, 6);
+            (sx as usize, sy as usize)
+        };
+        // 与生产第 939-948 行 same_cutout 完全一致：视口内 layer_cutout[idx] 且 shade>0 即合并。
+        let same_cutout_at = |csx: i32, csy: i32| -> bool {
+            if csx < 0 || csx >= 16 || csy < 0 || csy >= 12 {
+                return false;
+            }
+            let idx = csy as usize * 16 + csx as usize;
+            cutout[idx] && cutout_depth_shade(dist[idx]) > 0.0
+        };
+        for x in 1..=5 {
+            let (sx, sy) = cell_of(x, -6);
+            let i = dist[sy * 16 + sx];
+            let open = [(0i32, -1i32), (0, 1), (-1, 0), (1, 0)]
+                .map(|(dx, dy)| !same_cutout_at(sx as i32 + dx, sy as i32 + dy));
+            let open = if i == 0 { [false; 4] } else { open };
+            for dy in (0..t).step_by(8) {
+                for dx in (0..t).step_by(8) {
+                    let want = expected_cutout_px(
+                        &atlas, tile, dx, dy, MIN_TILE_PX, i as u32,
+                        open[2], open[3], open[0], open[1],
+                    );
+                    assert_eq!(
+                        fb_px(&fb, sx as usize * t + dx, sy as usize * t + dy),
+                        want,
+                        "x={x} dist={i} want_shade={} px=({dx},{dy})",
+                        cutout_depth_shade(i)
+                    );
+                }
             }
         }
-        // 左边缘格 x=0 仅左暴露：沿 dx 递增逐像素渐暗，外缘不提亮
-        let [lx, ly] = cam.plane_to_screen_cell(0, -6, 8, 6);
-        let fade_px = cutout_fade_px(16);
-        assert_eq!(fade_px, 4.0);
-        for dx in 0..16 {
-            let got = fb_px(&fb, lx as usize * 16 + dx, ly as usize * 16 + 8);
-            let want = expected_cutout_px(&atlas, tile, dx, 8, 16, true, false, true, true);
-            assert_near(got, want, 0, "cutout fade dx={dx}");
-            if dx > 0 {
-                let prev = fb_px(&fb, lx as usize * 16 + dx - 1, ly as usize * 16 + 8);
-                assert!(got[0] <= prev[0] + 1, "fade must decrease inward at dx={dx}");
+        // dist=0/1/2/3/4 的逐格系数与定义精确一致，第 5 格（dist>=4）全黑。
+        assert_eq!(cutout_depth_shade(0), 1.0);
+        assert_eq!(cutout_depth_shade(1), 0.75);
+        assert_eq!(cutout_depth_shade(2), 0.5);
+        assert_eq!(cutout_depth_shade(3), 0.25);
+        assert_eq!(cutout_depth_shade(4), 0.0);
+        let (fx, fy) = cell_of(1, -6);
+        assert_eq!(dist[fy * 16 + fx], 4);
+        // 更深处（x=1，dist=4）全黑；外缘颜色绝不超过图集原色（无 CUTOUT_LINE_GAIN 提亮）
+        for dy in 0..t {
+            for dx in 0..t {
+                assert_eq!(fb_px(&fb, fx as usize * t + dx, fy as usize * t + dy), [0, 0, 0], "dist>=4 black");
             }
         }
-        assert_eq!(fb_px(&fb, lx as usize * 16 + 4, ly as usize * 16 + 8), [0, 0, 0]);
-        // 外缘颜色绝不超过图集原色（无 CUTOUT_LINE_GAIN 提亮）
-        let raw = atlas_px(&atlas, tile, 0, 8);
-        assert_eq!(fb_px(&fb, lx as usize * 16, ly as usize * 16 + 8), raw);
+        let raw = atlas_px(&atlas, tile, 8, 8);
+        let (ex, ey) = cell_of(5, -6);
+        assert_eq!(fb_px(&fb, ex as usize * t + t / 2, ey as usize * t + t / 2), raw);
+        // 视口外不算暴露边界：全实心 2×2 的剖开层没有任何边界源 ⇒ 全黑
+        assert_eq!(cutout_manhattan_distance(&[true; 4], 2, 2), vec![u32::MAX; 4]);
     }
 
     #[test]
@@ -2217,34 +2371,36 @@ mod tests {
                 world.set_block(x, 3, z, BlockId::Stone);
             }
         }
+        // D1：玩家 y=6 → y_plane=5，地面 y=3 命中 depth=2（裂纹键 [3,3,3]）
         let cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
         let params = FogParams { sigma_max: 0.0, ..FogParams::default() };
         let mut cracks = HashMap::new();
         cracks.insert([3, 3, 3], 0.9f32);
-        cracks.insert([0, 3, 0], 0.9f32); // 与玩家重叠：裂纹不得覆盖玩家标记
-        let mut plain = FrameBuffer::new(256, 192);
-        let mut cracked = FrameBuffer::new(256, 192);
+        cracks.insert([0, 3, 0], 0.9f32); // 与玩家投影格重叠：裂纹不得覆盖玩家标记
+        let t = MIN_TILE_PX as usize;
+        let mut plain = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
+        let mut cracked = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         plain.draw_slice_with_visual(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None, Some(params), None, None);
         cracked.draw_slice_with_visual(&world, &cam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None, Some(params), None, Some(&cracks));
         let [cx, cy] = cam.plane_to_screen_cell(3, 3, 8, 6);
         let mut darkened = 0;
-        for dy in 0..16 {
-            for dx in 0..16 {
-                let a = fb_px(&plain, cx as usize * 16 + dx, cy as usize * 16 + dy);
-                let b = fb_px(&cracked, cx as usize * 16 + dx, cy as usize * 16 + dy);
+        for dy in 0..t {
+            for dx in 0..t {
+                let a = fb_px(&plain, cx as usize * t + dx, cy as usize * t + dy);
+                let b = fb_px(&cracked, cx as usize * t + dx, cy as usize * t + dy);
                 assert!(b.iter().zip(a).all(|(x, y)| *x <= y), "cracks only darken");
                 if b != a { darkened += 1; }
             }
         }
-        assert!(darkened > 50, "crack texture must be visible, got {darkened} px");
+        assert!(darkened > 100, "crack texture must be visible, got {darkened} px");
         // 未破坏的屏幕格保持原样
         let [ox, oy] = cam.plane_to_screen_cell(-3, 3, 8, 6);
-        assert_eq!(fb_px(&plain, ox as usize * 16 + 8, oy as usize * 16 + 8), fb_px(&cracked, ox as usize * 16 + 8, oy as usize * 16 + 8));
+        assert_eq!(fb_px(&plain, ox as usize * t + t / 2, oy as usize * t + t / 2), fb_px(&cracked, ox as usize * t + t / 2, oy as usize * t + t / 2));
         // 玩家标记与选中框在裂纹之上
         let [px, py] = cam.plane_to_screen_cell(0, 0, 8, 6);
-        assert_eq!(fb_px(&cracked, px as usize * 16 + 8, py as usize * 16 + 8), [255, 220, 80]);
+        assert_eq!(fb_px(&cracked, px as usize * t + t / 2, py as usize * t + t / 2), [255, 220, 80]);
         cracked.draw_outline_marked(px, py, [90, 230, 120], false, true);
-        assert_eq!(fb_px(&cracked, px as usize * 16, py as usize * 16), [90, 230, 120]);
+        assert_eq!(fb_px(&cracked, px as usize * t, py as usize * t), [90, 230, 120]);
         assert_eq!(crack_stage(0.0), 0);
         assert_eq!(crack_stage(0.01), 1);
         assert_eq!(crack_stage(1.0), 4);
@@ -2258,56 +2414,58 @@ mod tests {
         let world = VoxelWorld::new();
         let mut cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
         cam.center[1] = -6; // 令玩家脚底 v=-6 恰好落在屏幕中心格，便于核对上下边界
-        let mut fb = FrameBuffer::new(256, 192);
+        let t = MIN_TILE_PX as usize;
+        let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         let py = 6.0f32;
         fb.draw_slice_with_marker(&world, &cam, 8, 6, &atlas, Some([0.5, py, 0.5]), None);
-        // 中心格 sy=6 对应平面 v=-6，故脚底 v=-py=-6 → 格 6 上边界 y=96；
-        // 物理上界 v=-(py+H-eps)=-7.45 → 屏幕 y=96 - (1.7-0.25)*16 = 72.8 → 73。
-        let foot_y = ((-py - cam.center[1] as f32 + 6.0) * 16.0).round() as usize;
-        let head_y = ((-(py + PLAYER_HEIGHT - PLAYER_HEIGHT_EPS) - cam.center[1] as f32 + 6.0) * 16.0).round() as usize;
-        assert_eq!(foot_y, 6 * 16);
-        assert_eq!(head_y, 73);
+        // 中心格 sy=6 对应平面 v=-6，故脚底 v=-py=-6 → 格 6 上边界 y=6*t；
+        // 物理上界 v=-(py+H-eps)=-7.45 → 屏幕 y=6*t - (1.7-0.25)*t = 192 - 46.4 = 145.6 → 146。
+        let foot_y = ((-py - cam.center[1] as f32 + 6.0) * t as f32).round() as usize;
+        let head_y = ((-(py + PLAYER_HEIGHT - PLAYER_HEIGHT_EPS) - cam.center[1] as f32 + 6.0) * t as f32).round() as usize;
+        assert_eq!(foot_y, 6 * t);
+        assert_eq!(head_y, 146);
         for y in head_y..foot_y {
-            assert_eq!(fb_px(&fb, 8 * 16 + 8, y), [255, 220, 80], "y={y}");
+            assert_eq!(fb_px(&fb, 8 * t + t / 2, y), [255, 220, 80], "y={y}");
         }
-        assert_ne!(fb_px(&fb, 8 * 16 + 8, foot_y), [255, 220, 80], "no pixel below foot");
-        assert_ne!(fb_px(&fb, 8 * 16 + 8, head_y - 1), [255, 220, 80], "no extra height above H-eps");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, foot_y), [255, 220, 80], "no pixel below foot");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, head_y - 1), [255, 220, 80], "no extra height above H-eps");
         // 水平偏移正确：列中心 (cx+0.5) 对齐屏幕格中心（宽 0.6 格）
-        assert_eq!(fb_px(&fb, 8 * 16 + 8, 84), [255, 220, 80]);
-        assert_ne!(fb_px(&fb, 8 * 16 + 2, 84), [255, 220, 80]);
-        assert_ne!(fb_px(&fb, 8 * 16 + 13, 84), [255, 220, 80]);
+        assert_eq!(fb_px(&fb, 8 * t + t / 2, 168), [255, 220, 80]);
+        assert_ne!(fb_px(&fb, 8 * t + t / 10, 168), [255, 220, 80]);
+        assert_ne!(fb_px(&fb, 8 * t + t - t / 10, 168), [255, 220, 80]);
     }
 
     #[test]
     fn draw_outline_marked_paints_multiple_plus_signs() {
         let green = [90, 230, 120];
         let red = HATCH_COLOR;
-        let mut plain = FrameBuffer::new(64, 32);
-        let mut plus = FrameBuffer::new(64, 32);
-        let mut both = FrameBuffer::new(64, 32);
+        let t = MIN_TILE_PX as usize;
+        let mut plain = FrameBuffer::with_tile_px(3 * t as u32, 2 * t as u32, MIN_TILE_PX);
+        let mut plus = FrameBuffer::with_tile_px(3 * t as u32, 2 * t as u32, MIN_TILE_PX);
+        let mut both = FrameBuffer::with_tile_px(3 * t as u32, 2 * t as u32, MIN_TILE_PX);
         plain.draw_outline_hatched(2, 1, green, false);
         plus.draw_outline_marked(2, 1, green, false, true);
         both.draw_outline_marked(2, 1, red, true, true);
-        let step = plus_mark_spacing(16);
-        assert_eq!(step, 4);
+        let step = plus_mark_spacing(MIN_TILE_PX);
+        assert_eq!(step, 8);
         let mut plus_px = 0;
-        for dy in 1..15 {
-            for dx in 1..15 {
-                let p = fb_px(&plus, 32 + dx, 16 + dy);
-                let q = fb_px(&plain, 32 + dx, 16 + dy);
+        for dy in 1..t - 1 {
+            for dx in 1..t - 1 {
+                let p = fb_px(&plus, 2 * t + dx, t + dy);
+                let q = fb_px(&plain, 2 * t + dx, t + dy);
                 if p == green {
                     assert_eq!(q, [0, 0, 0], "plus-only outline has no hatch at ({dx},{dy})");
                     plus_px += 1;
                 }
                 // plus 与 hatched 叠加：所有 plus 像素也应出现在 both 中
                 if p == green {
-                    assert_eq!(fb_px(&both, 32 + dx, 16 + dy), red, "plus survives hatched overlay");
+                    assert_eq!(fb_px(&both, 2 * t + dx, t + dy), red, "plus survives hatched overlay");
                 }
             }
         }
         assert!(plus_px >= 12, "multiple plus signs must be drawn, got {plus_px} px");
         // 边框不变
-        assert_eq!(fb_px(&plus, 32, 16), green);
-        assert_eq!(fb_px(&plus, 47, 31), green);
+        assert_eq!(fb_px(&plus, 2 * t, t), green);
+        assert_eq!(fb_px(&plus, 3 * t - 1, 2 * t - 1), green);
     }
 }

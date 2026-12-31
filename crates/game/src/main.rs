@@ -7,16 +7,13 @@ use std::time::{Duration, Instant};
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{Event, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop};
-use winit::keyboard::{Key, KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::WindowBuilder;
 
 use game::i18n;
 use game::settings::{BindingId, Settings};
 use game::settings_ui::SettingsUi;
-use render_wgpu::{
-    center_for_zoom_anchor, clamp_tile_px, screen_pixel_to_cell, zoom_step,
-    DEFAULT_TILE_PX,
-};
+use render_wgpu::{center_for_zoom_anchor, clamp_tile_px, screen_pixel_to_cell};
 
 const VIEW_W: u32 = 960;
 const VIEW_H: u32 = 576;
@@ -25,14 +22,16 @@ fn main() {
     let settings_path = std::path::PathBuf::from("D:/DSHWorkSpace/voxel-slice-game/settings.toml");
     let mut settings = Settings::from_file(&settings_path);
     let mut settings_ui = SettingsUi::default();
-    let mut settings_open = false;
+    // 实机截图钩子：设置面板视觉验证（VOXEL_CAPTURE_SETTINGS=1 时首帧即展开设置）
+    let mut settings_open = std::env::var_os("VOXEL_CAPTURE_SETTINGS").is_some();
+    let mut tile_px = clamp_tile_px(settings.zoom_px);
 
     let event_loop = EventLoop::new().expect("event loop");
     let mut shift_down = false;
     let mut mine_held = false;
     let window = Rc::new(
         WindowBuilder::new()
-            .with_title(title(&settings, DEFAULT_TILE_PX))
+            .with_title(title(&settings, tile_px))
             .with_inner_size(LogicalSize::new(VIEW_W, VIEW_H))
             .build(&event_loop)
             .expect("window"),
@@ -48,11 +47,13 @@ fn main() {
     };
     g.auto_step = settings.auto_step;
     g.plane_only = settings.plane_only;
-    g.streamer.radius = game::settings::effective_load_radius(settings.load_radius, VIEW_W as i32 / (2 * DEFAULT_TILE_PX as i32));
+    g.streamer.radius = game::settings::effective_load_radius(
+        settings.load_radius,
+        VIEW_W as i32 / (2 * tile_px as i32),
+    );
     let mut down: Vec<platform::Action> = Vec::new();
     let mut last = Instant::now();
     let mut acc_ns: u64 = 0;
-    let mut tile_px = DEFAULT_TILE_PX;
     let mut buffer = render_wgpu::FrameBuffer::with_tile_px(VIEW_W, VIEW_H, tile_px);
     let atlas = render_wgpu::build_atlas_rgba();
     let mut frame = 0u32;
@@ -87,15 +88,7 @@ fn main() {
                     if !event.state.is_pressed() {
                         // 松开：从持续按下集合中移除对应动作
                         let key = format!("{code:?}");
-                        let mut released = action_for_key(&settings, &key);
-                        if let Key::Character(ch) = event.logical_key.as_ref() {
-                            let name = match ch.as_ref() {
-                                "+" | "=" => "Equal",
-                                "-" | "_" => "Minus",
-                                other => other,
-                            };
-                            released = released.or_else(|| action_for_key(&settings, name));
-                        }
+                        let released = action_for_key(&settings, &key);
                         if let Some(action) = released {
                             down.retain(|&a| a != action);
                             mine_held = false;
@@ -138,6 +131,13 @@ fn main() {
                             g.auto_step = settings.auto_step;
                             g.plane_only = settings.plane_only;
                             sync_load_radius(&mut g, &settings, &buffer);
+                            sync_tile_px(
+                                &mut tile_px,
+                                &settings,
+                                &mut g,
+                                &buffer,
+                                &window,
+                            );
                         }
                         return;
                     }
@@ -153,26 +153,6 @@ fn main() {
                             g.auto_step = settings.auto_step;
                             g.plane_only = settings.plane_only;
                         }
-                        return;
-                    }
-                    if key == settings.key_of(BindingId::ZoomReset) {
-                        if tile_px != DEFAULT_TILE_PX {
-                            apply_zoom_to(&mut tile_px, DEFAULT_TILE_PX, &mut g, &settings, &buffer, mouse_pos, &window);
-                        }
-                        return;
-                    }
-                    if key == settings.key_of(BindingId::ZoomIn) {
-                        apply_zoom(&mut tile_px, 1, &mut g, &settings, &buffer, mouse_pos, &window);
-                        return;
-                    }
-                    if key == settings.key_of(BindingId::ZoomOut) {
-                        apply_zoom(&mut tile_px, -1, &mut g, &settings, &buffer, mouse_pos, &window);
-                        return;
-                    }
-                    // + / = / - / _ 兼容中英文键盘布局（字符由 logical_key 给出）
-                    let logical_key = event.logical_key.clone();
-                    if let Some(dir) = zoom_dir_for_char(&settings, &logical_key) {
-                        apply_zoom(&mut tile_px, dir, &mut g, &settings, &buffer, mouse_pos, &window);
                         return;
                     }
 
@@ -203,18 +183,15 @@ fn main() {
                     if settings_open {
                         return;
                     }
-                    let scroll_name = settings.key_of(BindingId::ScrollZoom);
-                    if scroll_name != "ScrollUp" && scroll_name != "ScrollDown" {
-                        return;
-                    }
                     let y = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y as f64,
                         MouseScrollDelta::PixelDelta(p) => p.y / scale_factor,
                     };
                     let dir = if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 };
                     if dir != 0 {
-                        let steps = if scroll_name == "ScrollUp" { dir } else { -dir };
-                        apply_zoom(&mut tile_px, steps, &mut g, &settings, &buffer, mouse_pos, &window);
+                        // D3：滚轮专用于循环切换快捷栏 9 格（向上上一格、向下下一格）
+                        let step = if dir > 0 { 8 } else { 1 };
+                        g.inventory.select((g.inventory.selected + step) % 9);
                     }
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
@@ -225,6 +202,33 @@ fn main() {
                         return;
                     }
                     if settings_open {
+                        if let Some((px, py)) = mouse_px {
+                            let eff = g.streamer.radius;
+                            let gui_scale = settings.gui_scale;
+                            let (_consumed, changed) = settings_ui.handle_click(
+                                &mut settings,
+                                eff,
+                                buffer.width,
+                                buffer.height,
+                                px,
+                                py,
+                                gui_scale,
+                            );
+                            if changed {
+                                let _ = settings.save_to(&settings_path);
+                                window.set_title(&title(&settings, tile_px));
+                                g.auto_step = settings.auto_step;
+                                g.plane_only = settings.plane_only;
+                                sync_load_radius(&mut g, &settings, &buffer);
+                                sync_tile_px(
+                                    &mut tile_px,
+                                    &settings,
+                                    &mut g,
+                                    &buffer,
+                                    &window,
+                                );
+                            }
+                        }
                         return;
                     }
                     let (vw, vh) = (buffer.width, buffer.height);
@@ -503,17 +507,6 @@ fn action_for_key(settings: &Settings, key: &str) -> Option<platform::Action> {
     None
 }
 
-fn zoom_dir_for_char(settings: &Settings, logical: &Key) -> Option<i32> {
-    let Key::Character(ch) = logical else { return None };
-    let zoom_in = settings.key_of(BindingId::ZoomIn);
-    let zoom_out = settings.key_of(BindingId::ZoomOut);
-    match ch.as_ref() {
-        "+" | "=" if matches!(zoom_in, "Equal" | "Plus" | "NumpadAdd") => Some(1),
-        "-" | "_" if matches!(zoom_out, "Minus" | "Underscore" | "NumpadSubtract") => Some(-1),
-        _ => None,
-    }
-}
-
 fn view_half_extents(buffer: &render_wgpu::FrameBuffer) -> Option<(i32, i32)> {
     if buffer.width == 0 || buffer.height == 0 {
         return None;
@@ -541,44 +534,25 @@ fn pointer_cell(
     )
 }
 
-fn apply_zoom(
+/// 设置中的缩放档位变化时，按屏幕中心锚点重算视野并同步加载半径与窗口标题。
+fn sync_tile_px(
     tile_px: &mut u32,
-    delta: i32,
-    g: &mut game::Game,
     settings: &Settings,
+    g: &mut game::Game,
     buffer: &render_wgpu::FrameBuffer,
-    mouse_pos: Option<(f64, f64)>,
     window: &winit::window::Window,
 ) {
-    let next = zoom_step(*tile_px, delta);
-    apply_zoom_to(tile_px, next, g, settings, buffer, mouse_pos, window);
-}
-
-fn apply_zoom_to(
-    tile_px: &mut u32,
-    next: u32,
-    g: &mut game::Game,
-    settings: &Settings,
-    buffer: &render_wgpu::FrameBuffer,
-    mouse_pos: Option<(f64, f64)>,
-    window: &winit::window::Window,
-) {
+    let next = settings.zoom_px;
     let next = clamp_tile_px(next);
     if next == *tile_px {
         return;
     }
     let (half_w, half_h) = view_half_extents(buffer).unwrap_or((1, 1));
-    let Some(anchor) = mouse_pos else {
-        *tile_px = next;
-        window.set_title(&title(settings, *tile_px));
-        sync_load_radius(g, settings, buffer);
-        return;
-    };
     g.camera.center = center_for_zoom_anchor(
         g.camera.center,
         half_w,
         half_h,
-        anchor,
+        (buffer.width as f64 / 2.0, buffer.height as f64 / 2.0),
         *tile_px,
         next,
     );

@@ -11,7 +11,7 @@ pub const STEP_HEIGHT: f32 = 1.25; // 自动跨 1 格台阶的最大抬升高度
 pub const REACH_RADIUS: f32 = 3.0;
 /// 操作中心相对足底的高度（格）。
 pub const REACH_CENTER_HEIGHT: f32 = 1.5;
-/// 默认 2D 投影视口半宽/半高（格），与 main.rs 的 VIEW_W/H/TILE_PX 一致。
+/// 默认 2D 投影视口半宽/半高（格），与 main.rs 的 960x576 / 默认 32px 档一致。
 pub const VIEW_HALF_W: i32 = 30;
 pub const VIEW_HALF_H: i32 = 18;
 
@@ -516,7 +516,7 @@ impl Game {
     }
 
     /// 根据屏幕格坐标反推该格「实际显示的方块」（与渲染器 SliceCamera::sample 完全同源）。
-    /// 水平面：该列从玩家头部层向下第一命中块；垂面：沿视深从玩家深度层向世界内部第一命中块。
+    /// 水平面：该列从玩家脚下支撑层向下第一命中块；垂面：沿视深从玩家深度层向世界内部第一命中块。
     /// 整条射线都没有命中（纯空气/水/梯子等）时退回 `plane_to_world`：投影平面层上的格
     /// （不可操作，挖/放会被拒绝）。
     pub fn target_from_screen_cell(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> [i32; 3] {
@@ -1238,13 +1238,14 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_view_starts_at_head_layer_and_ignores_slice_keys() {
+    fn horizontal_view_starts_at_foot_support_layer_and_ignores_slice_keys() {
         let mut g = ground_game();
-        // 玩家足底 y=6 → 头部层 y_plane=7。正上方 (0,8,0) 有屋顶（像在山洞里），
-        // 但它在头部层之上 → 不显示、不遮挡；玩家列从 y=7 向下第一命中是脚下地面 y=5。
+        // D1：玩家足底 y=6 → 本层（脚下支撑层）y_plane=5。正上方 (0,8,0) 有屋顶，
+        // 头层/身体层方块不再遮挡俯视；玩家列从 y=5 向下第一命中就是脚下地面 y=5（depth 0）。
         g.world.set_block(0, 8, 0, BlockId::Stone);
-        // 远处 (3,0) 列有高柱：Wood y=6..=11，顶部树叶 y=12。
-        // 从 y_plane=7 向下第一命中是 y=7 的原木（正好在平面层 → 被剖开的方块，depth 0）。
+        // 远处 (3,0) 列同样铺地面 y=5，另有高柱 Wood y=6..=11、顶部树叶 y=12。
+        // 从 y_plane=5 向下第一命中是脚下地面 y=5（depth 0），身体层原木不遮挡。
+        g.world.set_block(3, 5, 0, BlockId::Stone);
         for y in 6..=11 {
             g.world.set_block(3, y, 0, BlockId::Wood);
         }
@@ -1252,27 +1253,29 @@ mod tests {
         g.camera.sync_to_player();
         g.tick();
         assert!(g.camera.cave_mode && g.camera.in_cave(), "roof overhead is only a hint");
-        assert_eq!(g.camera.horizontal_plane_y(), 7);
-        assert_eq!(g.target_from_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), [0, 5, 0], "roof above the head layer is invisible");
+        assert_eq!(g.camera.horizontal_plane_y(), 5);
+        assert_eq!(g.target_from_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), [0, 5, 0], "roof above the foot support layer is invisible");
         assert_eq!(
             g.target_from_screen_cell(VIEW_HALF_W + 3, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H),
-            [3, 7, 0],
-            "column scan starts at the head layer, so the pillar is cut at y=7"
+            [3, 5, 0],
+            "column scan starts at the foot support layer, so the pillar above is invisible"
         );
         let s = g.camera.sample(&g.world, 3, 0).unwrap();
         assert_eq!((s.depth, s.dim), (0, false), "planar-layer hit is depth 0");
         let s_ground = g.camera.sample(&g.world, 0, 0).unwrap();
-        assert_eq!((s_ground.depth, s_ground.dim), (2, true), "ground two layers below the plane");
+        assert_eq!((s_ground.depth, s_ground.dim), (0, false), "foot support layer is depth 0");
 
-        // 玩家跳到足底 y=8 → 头部层 y_plane=9：屋顶 y=8 现在位于平面层之下 → 可见。
+        // 玩家跳到足底 y=8 → 本层 y_plane=7：屋顶 y=8 仍在平面层之上 → 不可见；
+        // 玩家列从 y=7 向下第一命中是 y=5 地面（depth 2）。
         g.pos = [0.5, 8.0, 0.5];
         g.camera.player = [0, 8, 0];
         g.camera.sync_to_player();
-        assert_eq!(g.camera.horizontal_plane_y(), 9);
-        assert_eq!(g.target_from_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), [0, 8, 0]);
+        assert_eq!(g.camera.horizontal_plane_y(), 7);
+        assert_eq!(g.target_from_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), [0, 5, 0]);
         assert_eq!(
             g.target_from_screen_cell(VIEW_HALF_W + 3, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H),
-            [3, 9, 0]
+            [3, 7, 0],
+            "at y_plane=7 the stone pillar starts inside the scan window"
         );
 
         // `[`/`]` 不再移动采样平面：反复按键后画面中心与目标都不变
@@ -1290,11 +1293,11 @@ mod tests {
         }
         assert_eq!(g.camera.mode, SliceMode::Horizontal);
         assert_eq!(g.camera.center, [0, 0]);
-        assert_eq!(g.camera.horizontal_plane_y(), 9);
-        assert_eq!(g.target_from_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), [0, 8, 0]);
+        assert_eq!(g.camera.horizontal_plane_y(), 7);
+        assert_eq!(g.target_from_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), [0, 5, 0]);
         assert_eq!(
             g.target_from_screen_cell(VIEW_HALF_W + 3, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H),
-            [3, 9, 0]
+            [3, 7, 0]
         );
     }
 
@@ -1549,24 +1552,24 @@ mod tests {
         let mut g = ground_game();
         g.world.set_block(4, 9, 4, BlockId::Plank); // 悬空木板 y=9
         g.world.set_block(4, 5, 4, BlockId::Cobble);
-        g.world.set_block(4, 7, 4, BlockId::Stone); // 正好在玩家头部层 y_plane=7
+        g.world.set_block(4, 7, 4, BlockId::Stone); // 身体层，D1 后不再遮挡俯视
         g.camera.sync_to_player();
         let base = g.target_from_screen_cell(HW + 4, HH + 4, HW, HH);
-        assert_eq!(base, [4, 7, 4], "top-down target starts at the head layer y=7, ignoring blocks above it");
-        assert_eq!(g.world.get_block(base[0], base[1], base[2]), BlockId::Stone);
-        // 玩家沉到地下或升到高空：头部层变化，同一屏幕格的命中随起点下移/上移
+        assert_eq!(base, [4, 5, 4], "D1: top-down target starts at the foot support layer y=5");
+        assert_eq!(g.world.get_block(base[0], base[1], base[2]), BlockId::Cobble);
+        // 玩家沉到地下或升到高空：脚下支撑层变化，同一屏幕格的命中随起点下移/上移
         for y in 0..=3 {
             g.world.set_block(4, y, 4, BlockId::Air); // 清掉 Game::new 生成的地形残留
         }
-        g.camera.player = [0, 1, 0]; // y_plane = 2 → 该列 y<=2 无块，只有 y=5 的 Cobble 在平面之上 → 无命中
+        g.camera.player = [0, 1, 0]; // y_plane = 0 → 该列 y<=0 无块，只有 y=5 的 Cobble 在平面之上 → 无命中
         g.camera.sync_to_player();
-        assert_eq!(g.target_from_screen_cell(HW + 4, HH + 4, HW, HH), [4, 2, 4], "no hit below y_plane=2 → plane reference cell");
+        assert_eq!(g.target_from_screen_cell(HW + 4, HH + 4, HW, HH), [4, 0, 4], "no hit below y_plane=0 → plane reference cell");
         assert_eq!(g.camera.sample(&g.world, 4, 4), None);
-        g.camera.player = [0, 20, 0]; // y_plane = 21 → 命中 y=9 的悬空木板
+        g.camera.player = [0, 20, 0]; // y_plane = 19 → 命中 y=9 的悬空木板
         g.camera.sync_to_player();
         assert_eq!(g.target_from_screen_cell(HW + 4, HH + 4, HW, HH), [4, 9, 4], "player y=20");
         let s = g.camera.sample(&g.world, 4, 4).unwrap();
-        assert_eq!(s.depth, 12);
+        assert_eq!(s.depth, 10);
         assert!(s.dim);
 
         // 垂面：从玩家深度层向世界内部扫描，取该射线第一命中块；相机一侧的实体不可见
@@ -1623,15 +1626,22 @@ mod tests {
             let mut g = ground_game();
             g.camera.set_mode(mode);
             g.camera.sync_to_player();
-            // 半径内：脚下地面 [0,5,0]（距离 1.5）、边界 [3,7,0]（距离 2.5）→ 绿色
+            // 半径内：脚下地面 [0,5,0]（距离 1.5）、水平边界 [3,5,0] / 垂直 [3,7,0]（距离 2.5）→ 绿色
             assert!(g.in_reach([0, 5, 0]));
             assert_eq!(g.selection_color([0, 5, 0]), SELECTION_IN_REACH, "{mode:?}");
-            assert!(g.in_reach([3, 7, 0]));
-            assert_eq!(g.selection_color([3, 7, 0]), SELECTION_IN_REACH, "{mode:?}");
-            assert_eq!(SELECTION_IN_REACH, [90, 230, 120]);
-            // 半径外：[4,7,0]（距离 3.5）→ 红色
-            assert!(!g.in_reach([4, 7, 0]));
-            assert_eq!(g.selection_color([4, 7, 0]), SELECTION_OUT_OF_REACH, "{mode:?}");
+            let near_edge = if mode == SliceMode::Horizontal { [3, 5, 0] } else { [3, 7, 0] };
+            let far_edge = if mode == SliceMode::Horizontal { [4, 5, 0] } else { [4, 7, 0] };
+            // D1：水平俯视 y_plane=5 时，地面 (1,5,0)/(2,5,0) 位于视线中间；清掉后近处边界格无阻挡
+            if mode == SliceMode::Horizontal {
+                g.world.set_block(1, 5, 0, BlockId::Air);
+                g.world.set_block(2, 5, 0, BlockId::Air);
+            }
+        assert!(g.in_reach(near_edge));
+        assert_eq!(g.selection_color(near_edge), SELECTION_IN_REACH, "{mode:?}");
+        assert_eq!(SELECTION_IN_REACH, [90, 230, 120]);
+            // 半径外（距离 3.5）→ 红色
+            assert!(!g.in_reach(far_edge));
+            assert_eq!(g.selection_color(far_edge), SELECTION_OUT_OF_REACH, "{mode:?}");
             assert_eq!(SELECTION_OUT_OF_REACH, [240, 70, 70]);
         }
     }
@@ -1642,21 +1652,25 @@ mod tests {
         const HH: i32 = 18;
         let mut g = ground_game();
         // 在玩家列 (0,0) 旁放一根石柱，并让近处有可放置的命中块
-        g.world.set_block(4, 7, 0, BlockId::Stone);
+        // D1：水平俯视从脚下支撑层 y=5 起扫，石柱放 y=5 才成为水平命中块
+        g.world.set_block(4, 5, 0, BlockId::Stone);
         g.camera.sync_to_player();
         // 水平：屏幕格偏移 dx 对应世界列 x=dx。x=0 地面在半径内（绿），x=4 石柱在半径外（红）
         let near = g.target_from_screen_cell(HW, HH, HW, HH);
         let far = g.target_from_screen_cell(HW + 4, HH, HW, HH);
         assert_eq!(near, [0, 5, 0]);
-        assert_eq!(far, [4, 7, 0]);
+        assert_eq!(far, [4, 5, 0]);
         assert_eq!(g.selection_color(near), SELECTION_IN_REACH);
         assert_eq!(g.selection_color(far), SELECTION_OUT_OF_REACH);
         // 把鼠标往右移到 x=4 与 x=3 之间，验证颜色跟着屏幕格的目标走
         let boundary = g.target_from_screen_cell(HW + 3, HH, HW, HH);
         assert_eq!(boundary, [3, 5, 0]);
+        // 清理视线中间格，使 (3,5,0) 在水平俯视无阻挡
+        g.world.set_block(1, 5, 0, BlockId::Air);
+        g.world.set_block(2, 5, 0, BlockId::Air);
         assert!(g.in_reach(boundary));
         assert_eq!(g.selection_color(boundary), SELECTION_IN_REACH);
-        // 垂直（朝南）：屏幕格 (HW+4, HH) 对应 x=4, y=8 → 石柱在半径外 → 红
+        // 垂直（朝南）：屏幕格 (HW+4, HH) 对应 x=4, y=8 → 放石头使其在半径外 → 红
         g.camera.set_mode(SliceMode::Vertical);
         g.camera.facing = Facing::South;
         g.camera.sync_to_player();
@@ -1736,6 +1750,8 @@ mod tests {
                 assert_eq!(g.mine_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Stone);
                 assert!(!g.last_action_rejected);
             } else {
+                // D1：水平俯视 y_plane=5；先清掉玩家与近处目标之间的平面阻挡
+                g.world.set_block(1, 5, 0, BlockId::Air);
                 g.world.set_block(near_pos[0], near_pos[1], near_pos[2], BlockId::Stone);
                 assert!(g.in_reach(near_pos), "{mode:?} near hit {near_pos:?} should be in reach");
                 assert_eq!(g.mine_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Stone);
@@ -1765,6 +1781,8 @@ mod tests {
         let mut g = ground_game();
         let sx = VIEW_HALF_W + 2;
         let sy = VIEW_HALF_H;
+        // D1：水平俯视 y_plane=5；清掉玩家与目标之间的平面阻挡
+        g.world.set_block(1, 5, 0, BlockId::Air);
         let pos = g.target_from_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H);
         g.world.set_block(pos[0], pos[1], pos[2], BlockId::Stone); // hardness 2.0
         // dt 上限 0.1s，5 次推进累计 0.5s → 0.5/2.0 = 0.25
@@ -1830,13 +1848,13 @@ mod tests {
     fn plane_line_blocking_rejects_unreachable_targets_in_both_modes() {
         let hw = VIEW_HALF_W;
         let hh = VIEW_HALF_H;
-        // 水平：玩家在 (0,6,0)，头部层 y_plane=7。在平面层 (1,7,0) 放一块石头，
+        // 水平：玩家在 (0,6,0)，脚下支撑层 y_plane=5（D1）。在平面层 (1,5,0) 放一块石头，
         // 挡住经过它看向 (2,7,0) 的直线；但 (1,7,0) 本身可操作。
         let mut g = ground_game();
-        g.world.set_block(1, 7, 0, BlockId::Stone);
-        g.world.set_block(2, 7, 0, BlockId::Stone);
-        let near = [1, 7, 0];
-        let far = [2, 7, 0];
+        g.world.set_block(1, 5, 0, BlockId::Stone);
+        g.world.set_block(2, 5, 0, BlockId::Stone);
+        let near = [1, 5, 0];
+        let far = [2, 5, 0];
         assert!(g.in_reach(far));
         assert_eq!(g.selection_color(near), SELECTION_IN_REACH);
         assert_eq!(g.selection_color(far), SELECTION_OUT_OF_REACH);
@@ -1881,11 +1899,11 @@ mod tests {
         assert_eq!(g.world.get_block(far[0], far[1], far[2]), BlockId::Stone);
         assert_eq!(g.last_reject_reason, Some(ActionRejectReason::Blocked));
 
-        // 平面层是水/梯子/空气时不阻挡：把阻挡块换成水，(2,7,0) 恢复可操作。
+        // 平面层是水/梯子/空气时不阻挡：把阻挡块换成水，(2,5,0) 恢复可操作。
         let mut g = ground_game();
-        g.world.set_block(1, 7, 0, BlockId::Water);
-        g.world.set_block(2, 7, 0, BlockId::Stone);
-        assert_eq!(g.selection_color([2, 7, 0]), SELECTION_IN_REACH);
+        g.world.set_block(1, 5, 0, BlockId::Water);
+        g.world.set_block(2, 5, 0, BlockId::Stone);
+        assert_eq!(g.selection_color([2, 5, 0]), SELECTION_IN_REACH);
         assert_eq!(g.mine_screen_cell(hw + 2, hh, hw, hh, false), BlockId::Stone);
         assert!(!g.last_action_rejected);
     }
