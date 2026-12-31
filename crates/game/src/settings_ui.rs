@@ -85,9 +85,9 @@ impl SettingsUi {
     }
 }
 
-/// 总行数：9 个参数行 + 22 个绑定行。
-pub const ROW_COUNT: usize = 9 + BindingId::ALL.len();
-pub const PARAM_ROWS: usize = 9;
+/// 总行数：11 个参数行 + 22 个绑定行。
+pub const ROW_COUNT: usize = 11 + BindingId::ALL.len();
+pub const PARAM_ROWS: usize = 11;
 const VISIBLE_ROWS: usize = 14;
 
 fn glyph(ch: u8) -> Option<[u8; 7]> {
@@ -200,7 +200,10 @@ impl SettingsUi {
                 4 => (i18n::param_label(lang, row), format!("{}", settings.fog_sigma_max)),
                 5 => (
                     i18n::param_label(lang, row),
-                    format!("{} (EFF {})", settings.load_radius, eff_radius),
+                    match lang {
+                        Language::Zh => format!("{} 个方块", eff_radius),
+                        Language::En => format!("{} BLOCKS", eff_radius),
+                    },
                 ),
                 6 => (i18n::param_label(lang, row), format!("{:.2}X", settings.gui_scale.factor())),
                 7 => (
@@ -211,6 +214,11 @@ impl SettingsUi {
                     },
                 ),
                 8 => (i18n::param_label(lang, row), i18n::on_off(lang, settings.auto_step).to_string()),
+                9 => (i18n::param_label(lang, row), i18n::on_off(lang, settings.plane_only).to_string()),
+                10 => (
+                    i18n::param_label(lang, row),
+                    format!("{}%", (settings.world_brightness * 100.0).round() as i32),
+                ),
                 _ => unreachable!(),
             };
             // 中文 12px 比英文 5px 宽，标签列按视觉宽度补空格对齐
@@ -273,6 +281,16 @@ impl SettingsUi {
                 }
                 8 => {
                     settings.auto_step = !settings.auto_step;
+                    true
+                }
+                9 => {
+                    settings.plane_only = !settings.plane_only;
+                    true
+                }
+                10 => {
+                    settings.world_brightness = Settings::clamp_world_brightness(
+                        ((settings.world_brightness * 100.0).round() + dir as f32 * 10.0) / 100.0,
+                    );
                     true
                 }
                 _ => false,
@@ -408,14 +426,21 @@ mod tests {
 
     #[test]
     fn row_count_and_labels_cover_all_settings() {
-        assert_eq!(ROW_COUNT, 31);
+        assert_eq!(PARAM_ROWS, 11);
+        assert_eq!(ROW_COUNT, 11 + BindingId::ALL.len());
+        assert_eq!(ROW_COUNT, 33);
         let s = Settings { language: Language::En, ..Settings::default() };
         let ui = SettingsUi::default();
         assert_eq!(ui.row_text(&s, 2, 0), "FOG CURVE     : Linear");
-        assert_eq!(ui.row_text(&s, 2, 5), "LOAD RADIUS   : 2 (EFF 2)");
+        assert_eq!(ui.row_text(&s, 5, 5), "LOAD RADIUS   : 5 BLOCKS");
         assert_eq!(ui.row_text(&s, 2, 7), "LANGUAGE      : EN");
         assert_eq!(ui.row_text(&s, 2, 8), "AUTO STEP     : ON");
-        assert!(ui.row_text(&s, 2, 9).starts_with("MOVE_UP"));
+        assert_eq!(ui.row_text(&s, 2, 9), "PLANE ONLY    : ON");
+        assert_eq!(ui.row_text(&s, 2, 10), "WORLD BRIGHT  : 100%");
+        assert!(ui.row_text(&s, 2, 11).starts_with("MOVE_UP"));
+        for row in 0..PARAM_ROWS {
+            assert!(!ui.row_text(&s, 3, row).contains("EFF"), "row {row} must not show EFF");
+        }
     }
 
     #[test]
@@ -426,6 +451,16 @@ mod tests {
         let row = ui.row_text(&s, 2, 7);
         assert!(row.contains("语言") && row.contains("中文"), "{row}");
         assert!(row.contains("自动跳格") || ui.row_text(&s, 2, 8).contains("自动跳格"));
+        assert_eq!(ui.row_text(&s, 5, 5), "加载半径      : 5 个方块");
+        assert_eq!(ui.row_text(&s, 2, 9), "仅限本平面    : 开启");
+        assert_eq!(ui.row_text(&s, 2, 10), "世界亮度      : 100%");
+        for row in 0..PARAM_ROWS {
+            let text = ui.row_text(&s, 3, row);
+            assert!(!text.contains("EFF"), "row {row} must not show EFF");
+            for ch in text.chars().filter(|c| !c.is_ascii()) {
+                assert!(cjk_glyph(ch).is_some(), "missing glyph for '{ch}' in row {row}");
+            }
+        }
         // 中文渲染必须真的画出像素
         let mut buf = vec![0u8; 320 * 200 * 3];
         ui.draw(&mut buf, 320, 200, &s, 2);
@@ -455,6 +490,24 @@ mod tests {
         assert!(!s.auto_step);
         assert!(ui.adjust(&mut s, -1));
         assert!(s.auto_step);
+        ui.selected = 9;
+        assert!(ui.adjust(&mut s, 1));
+        assert!(!s.plane_only);
+        assert!(ui.adjust(&mut s, -1));
+        assert!(s.plane_only);
+        ui.selected = 10;
+        assert!(ui.adjust(&mut s, 1));
+        assert_eq!(s.world_brightness, 1.1);
+        assert!(ui.adjust(&mut s, -1));
+        assert_eq!(s.world_brightness, 1.0);
+        for _ in 0..20 {
+            ui.adjust(&mut s, -1);
+        }
+        assert_eq!(s.world_brightness, 0.5, "clamp lower bound");
+        for _ in 0..30 {
+            ui.adjust(&mut s, 1);
+        }
+        assert_eq!(s.world_brightness, 2.0, "clamp upper bound");
     }
 
     #[test]

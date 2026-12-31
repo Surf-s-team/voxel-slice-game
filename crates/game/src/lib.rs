@@ -85,6 +85,11 @@ pub struct Game {
     pub elapsed: f32,
     /// 水平俯视模式下是否启用自动跳上一格高方块（设置面板可关闭，默认开启）
     pub auto_step: bool,
+    /// 仅本平面操作开关：true 时限挖/放命中块必须位于玩家操作平面（默认开启）
+    pub plane_only: bool,
+    /// 当前按住左键挖掘的进度：世界坐标 -> (累计秒数, 距离上次推进的秒数)。
+    /// 达到方块 hardness() 后破坏并清理；松开/切换目标后保留 3 秒再超时归零。
+    pub mining_progress: std::collections::HashMap<[i32; 3], (f32, f32)>,
 }
 
 impl Game {
@@ -116,6 +121,8 @@ impl Game {
             last_stream_chunk: (cell[0].div_euclid(16), cell[2].div_euclid(16)),
             elapsed: 0.0,
             auto_step: true,
+            plane_only: true,
+            mining_progress: std::collections::HashMap::new(),
         }
     }
 
@@ -420,15 +427,6 @@ impl Game {
         self.camera.sync_to_player();
         // 每帧根据头顶遮挡刷新洞穴模式，避免移动/挖掘/切换后状态滞留
         self.camera.update_cave_mode(&self.world);
-        // F/G 键挖放与鼠标点击走同一条 reach 检查路径
-        if self.input.is_down(Action::Mine) {
-            let (sx, sy) = self.mouse_cell.unwrap_or((VIEW_HALF_W, VIEW_HALF_H));
-            self.mine_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H);
-        }
-        if self.input.is_down(Action::Place) {
-            let (sx, sy) = self.mouse_cell.unwrap_or((VIEW_HALF_W, VIEW_HALF_H));
-            self.place_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H);
-        }
         // 掉落物物理与 2 格内自动拾取
         self.update_drops(dt);
         // just_pressed 在本 tick 已被消费，清掉上升沿
@@ -595,6 +593,159 @@ impl Game {
         self.in_reach(target) && !self.line_blocked(target)
     }
 
+    /// 放置目标是否合法：空气/水、在交互半径内、六向至少邻接一个实体方块、
+    /// 且不与玩家身体占据的格重叠。
+    pub fn can_place_at(&self, pos: [i32; 3], block: BlockId) -> bool {
+        if block == BlockId::Air || block == BlockId::Bedrock || !self.in_reach(pos) {
+            return false;
+        }
+        let existing = self.world.get_block(pos[0], pos[1], pos[2]);
+        if existing != BlockId::Air && existing != BlockId::Water {
+            return false;
+        }
+        let (cx, cz, y0, y1) = self.body_cells();
+        if block.is_solid() && pos[0] == cx && pos[2] == cz && pos[1] >= y0 && pos[1] <= y1 {
+            return false;
+        }
+        const NEIGHBORS: [[i32; 3]; 6] = [
+            [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+        ];
+        NEIGHBORS.iter().any(|[dx, dy, dz]| {
+            self.world
+                .get_block(pos[0] + dx, pos[1] + dy, pos[2] + dz)
+                .is_solid()
+        })
+    }
+
+    /// 屏幕格对应的「本平面格」：水平 `[u, operation_plane_y, v]`（脚下支撑层），
+    /// 垂直 `[u, -v]` 在玩家深度层上；供跨平面模式按住 Shift 建造使用。
+    #[inline]
+    pub fn plane_cell_at_screen(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> [i32; 3] {
+        let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
+        self.camera.plane_cell_from_plane_coord(u, v)
+    }
+
+    /// 目标是否处于「仅本平面」规则允许的操作平面内。
+    #[inline]
+    pub fn in_operation_plane(&self, target: [i32; 3]) -> bool {
+        self.camera.is_in_operation_plane(target)
+    }
+
+    /// 屏幕格选中状态：返回 `(可操作, 是否跨平面)`。
+    /// * 可操作且本平面 → 绿色实线
+    /// * 可操作且跨平面 → 绿色实线 + `+` 号
+    /// * 不可操作 → 红色框 + 斜线，跨平面时再叠 `+`
+    pub fn screen_selection_state(
+        &self,
+        sx: i32,
+        sy: i32,
+        half_w: i32,
+        half_h: i32,
+        shift: bool,
+    ) -> (bool, bool) {
+        let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
+        let cross = !self.plane_only;
+        let hit = self.camera.sample(&self.world, u, v);
+        if shift && cross {
+            let target = self.camera.plane_cell_from_plane_coord(u, v);
+            let block = self.inventory.selected_block();
+            return (self.can_place_at(target, block), true);
+        }
+        let Some(sample) = hit else {
+            return (false, cross);
+        };
+        let target = sample.world_pos;
+        let in_plane = self.in_operation_plane(target);
+        if self.plane_only && !in_plane {
+            return (false, false);
+        }
+        (self.can_operate(target), cross && !in_plane)
+    }
+
+    /// 挖掘进度时长（秒），用于渲染裂纹叠加。
+    pub fn mining_cracks(&self) -> std::collections::HashMap<[i32; 3], f32> {
+        self.mining_progress
+            .iter()
+            .filter_map(|(&pos, &(t, _))| {
+                let hardness = self.world.get_block(pos[0], pos[1], pos[2]).hardness();
+                (hardness > 0.0).then_some((pos, (t / hardness).clamp(0.0, 1.0)))
+            })
+            .collect()
+    }
+
+    /// 推进/衰减挖掘进度：`holding=true` 时按 `dt` 推进当前屏幕格目标，进度达到
+    /// `BlockId::hardness()` 后调用 `mine_at` 破坏并清除该格；其余进度 3 秒无推进即超时归零。
+    /// 区块被卸载时同步清除该进度。返回本次是否完成了破坏。
+    pub fn tick_mining_progress(
+        &mut self,
+        sx: i32,
+        sy: i32,
+        half_w: i32,
+        half_h: i32,
+        dt: f32,
+        holding: bool,
+        plane_only: bool,
+        _shift: bool,
+    ) -> bool {
+        const PROGRESS_TTL: f32 = 3.0;
+        let dt = dt.clamp(0.0, 0.1);
+        let mut active = None;
+        if holding {
+            let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
+            if let Some(hit) = self.camera.sample(&self.world, u, v).map(|s| s.world_pos) {
+                let in_plane = self.camera.is_in_operation_plane(hit);
+                if (!plane_only || in_plane) && self.can_operate(hit) {
+                    let id = self.world.get_block(hit[0], hit[1], hit[2]);
+                    if id.is_breakable() {
+                        active = Some((hit, id.hardness()));
+                    }
+                }
+            }
+        }
+        let mut broke = false;
+        let mut retain = std::collections::HashMap::new();
+        let old = std::mem::take(&mut self.mining_progress);
+        for (pos, (t, idle)) in old {
+            let [x, y, z] = pos;
+            let chunk = core_world::ChunkPos::from_world(x, y, z);
+            if !self.world.contains_chunk(chunk) {
+                continue;
+            }
+            let id = self.world.get_block(x, y, z);
+            if !id.is_breakable() {
+                continue;
+            }
+            let is_active = active.is_some_and(|(p, _)| p == pos);
+            let (t, idle) = if is_active {
+                (t, 0.0)
+            } else {
+                (t, idle + dt)
+            };
+            if idle >= PROGRESS_TTL {
+                continue;
+            }
+            if is_active && t >= active.expect("checked").1 {
+                self.mine_at(pos);
+                broke = true;
+                continue;
+            }
+            retain.insert(pos, (t, idle));
+        }
+        if let Some((pos, hardness)) = active {
+            let entry = retain.entry(pos).or_insert((0.0, 0.0));
+            entry.1 = 0.0;
+            if entry.0 + dt >= hardness {
+                self.mine_at(pos);
+                retain.remove(&pos);
+                broke = true;
+            } else {
+                entry.0 += dt;
+            }
+        }
+        self.mining_progress = retain;
+        broke
+    }
+
     /// 屏幕格对应的可操作目标：投影命中块存在、在交互半径内、且平面直线未被实体方块阻挡。
     /// 不可操作（无命中 / 超距 / 被阻挡）时返回 None。
     pub fn operable(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> Option<[i32; 3]> {
@@ -617,6 +768,7 @@ impl Game {
             return id;
         }
         self.world.set_block(pos[0], pos[1], pos[2], BlockId::Air);
+        self.mining_progress.remove(&pos);
         self.refresh_ground_after_edit(platform::SIM_DT_NS as f32 / 1_000_000_000.0);
         // 挖掉的方块以掉落物形式留在地上，玩家靠近 2 格内才自动拾取
         if id != BlockId::Water {
@@ -650,6 +802,18 @@ impl Game {
             self.reject_action(ActionRejectReason::PlayerOverlap);
             return false;
         }
+        // D2：任何模式下放置必须至少六向邻接一个实体方块
+        const NEIGHBORS: [[i32; 3]; 6] = [
+            [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+        ];
+        if !NEIGHBORS.iter().any(|[dx, dy, dz]| {
+            self.world
+                .get_block(pos[0] + dx, pos[1] + dy, pos[2] + dz)
+                .is_solid()
+        }) {
+            self.reject_action(ActionRejectReason::Blocked);
+            return false;
+        }
         if !self.inventory.consume_selected(block, 1) {
             self.reject_action(ActionRejectReason::NoItem);
             return false;
@@ -660,15 +824,27 @@ impl Game {
         true
     }
 
-    /// 挖掘屏幕格子：只有可操作（有命中、在交互半径内、平面直线未被实体方块阻挡）时才挖。
-    /// 拒绝原因：无命中或被阻挡 → `Blocked`；超距 → `OutOfReach`。世界与背包均不变。
-    pub fn mine_screen_cell(&mut self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> BlockId {
+    /// 挖掘屏幕格子：按 `plane_only` 过滤命中块所在操作平面，再检查 reach 与视线阻挡。
+    /// 拒绝原因：无命中 / 非本平面 / 被阻挡 → `Blocked`；超距 → `OutOfReach`。
+    pub fn mine_screen_cell(
+        &mut self,
+        sx: i32,
+        sy: i32,
+        half_w: i32,
+        half_h: i32,
+        plane_only: bool,
+    ) -> BlockId {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
         let Some(hit) = self.camera.sample(&self.world, u, v).map(|s| s.world_pos) else {
             self.begin_action();
             self.reject_action(ActionRejectReason::Blocked);
             return BlockId::Air;
         };
+        if plane_only && !self.in_operation_plane(hit) {
+            self.begin_action();
+            self.reject_action(ActionRejectReason::Blocked);
+            return BlockId::Air;
+        }
         if !self.in_reach(hit) {
             self.begin_action();
             self.reject_action(ActionRejectReason::OutOfReach);
@@ -707,17 +883,37 @@ impl Game {
         }
     }
 
-    /// 在屏幕高亮格放置方块：只有可操作（命中块在半径内、平面直线未被阻挡）时才放，
-    /// 放到 `place_target_from_screen_cell` 给出的格子（直接占据高亮格）。
-    /// 拒绝原因：无命中或被阻挡 → `Blocked`；超距 → `OutOfReach`。
-    /// 是否允许还取决于 `place_at` 的占用（高亮格必须为空）/ 玩家重叠检查。
-    pub fn place_screen_cell(&mut self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> bool {
+    /// 在屏幕高亮格放置方块：
+    /// * `plane_only=true`：命中块必须位于操作平面，目标 = 命中块 + 朝相机方向一步；
+    /// * `plane_only=false, shift=true`：目标强制为屏幕格本平面格（快速本平面建造）；
+    /// * `plane_only=false, shift=false`：命中块可为任意深度，目标 = 命中块 + 朝相机方向一步。
+    /// 放置仍需 reach / 视线 / 六向邻接实体 / 不重叠玩家 / 空格等检查。
+    pub fn place_screen_cell(
+        &mut self,
+        sx: i32,
+        sy: i32,
+        half_w: i32,
+        half_h: i32,
+        plane_only: bool,
+        shift: bool,
+    ) -> bool {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
+        if !plane_only && shift {
+            let target = self.camera.plane_cell_from_plane_coord(u, v);
+            self.inventory.refill_selected_from_backpack();
+            let block = self.inventory.selected_block();
+            return self.place_at(target, block);
+        }
         let Some(hit) = self.camera.sample(&self.world, u, v).map(|s| s.world_pos) else {
             self.begin_action();
             self.reject_action(ActionRejectReason::Blocked);
             return false;
         };
+        if plane_only && !self.in_operation_plane(hit) {
+            self.begin_action();
+            self.reject_action(ActionRejectReason::Blocked);
+            return false;
+        }
         if !self.in_reach(hit) {
             self.begin_action();
             self.reject_action(ActionRejectReason::OutOfReach);
@@ -740,6 +936,12 @@ impl Game {
 pub const SELECTION_IN_REACH: [u8; 3] = [90, 230, 120];
 /// 选中框（半径外）：红色。
 pub const SELECTION_OUT_OF_REACH: [u8; 3] = [240, 70, 70];
+
+/// 选中框颜色：可操作绿，否则红。
+#[inline]
+pub fn selection_color_for_state(operable: bool) -> [u8; 3] {
+    if operable { SELECTION_IN_REACH } else { SELECTION_OUT_OF_REACH }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1229,8 +1431,8 @@ mod tests {
         assert!(!g.place_at([0, 7, 0], BlockId::Stone));
         assert_eq!(g.last_reject_reason, Some(ActionRejectReason::PlayerOverlap));
         assert_eq!(g.world.get_block(0, 6, 0), BlockId::Air);
-        // 相邻列 (1,6,0) 不在玩家身体列内，不再被 0.6 宽 AABB 误判重叠
-        assert!(g.place_at([1, 6, 0], BlockId::Dirt)); // 相邻列不在玩家身体列内，旧 AABB 会误判 PlayerOverlap
+        // 相邻列 (1,6,0) 不在玩家身体列内，且下邻 (1,5,0) 是实体满足六向邻接
+        assert!(g.place_at([1, 6, 0], BlockId::Dirt));
         assert!(!g.last_action_rejected);
     }
 
@@ -1295,7 +1497,7 @@ mod tests {
                 assert_eq!(g.target_from_screen_cell(sx, sy, HW, HH), target, "{mode:?} {facing:?}");
                 assert_eq!(target[1], expect_y, "{mode:?} {facing:?}: target at expected height");
                 g.world.set_block(target[0], target[1], target[2], BlockId::Stone);
-                let mined = g.mine_screen_cell(sx, sy, HW, HH);
+                let mined = g.mine_screen_cell(sx, sy, HW, HH, false);
                 assert_eq!(mined, BlockId::Stone);
                 assert_eq!(g.last_target, Some(target));
                 assert_eq!(g.world.get_block(target[0], target[1], target[2]), BlockId::Air);
@@ -1309,7 +1511,7 @@ mod tests {
                 // 放到高亮格后，该屏幕格的投影第一命中就是新放的块本身
                 g.world.set_block(expected_place[0], expected_place[1], expected_place[2], BlockId::Air);
                 g.inventory.hotbar[g.inventory.selected] = ItemStack::new(BlockId::Stone, 1);
-                let placed = g.place_screen_cell(sx, sy, HW, HH);
+                let placed = g.place_screen_cell(sx, sy, HW, HH, false, false);
                 assert!(placed, "{mode:?} {facing:?}: target={target:?} expected_place={expected_place:?} after_target={:?} hotbar={:?}",
                     g.target_from_screen_cell(sx, sy, HW, HH), g.inventory.hotbar[g.inventory.selected]);
                 assert_eq!(
@@ -1499,6 +1701,7 @@ mod tests {
     fn place_at_rejects_out_of_reach_without_mutating_world_or_inventory() {
         let mut g = ground_game();
         let near = [3, 7, 0]; // 距离 2.5，在范围内
+        g.world.set_block(2, 7, 0, BlockId::Stone); // 提供六向邻接实体
         assert!(g.place_at(near, BlockId::Dirt));
         assert_eq!(g.world.get_block(near[0], near[1], near[2]), BlockId::Dirt);
         assert!(!g.last_action_rejected);
@@ -1530,12 +1733,12 @@ mod tests {
                 g.world.set_block(side[0], side[1], side[2], BlockId::Stone);
                 let near_pos = g.target_from_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
                 assert!(g.in_reach(near_pos), "{mode:?} near hit {near_pos:?} should be in reach");
-                assert_eq!(g.mine_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), BlockId::Stone);
+                assert_eq!(g.mine_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Stone);
                 assert!(!g.last_action_rejected);
             } else {
                 g.world.set_block(near_pos[0], near_pos[1], near_pos[2], BlockId::Stone);
                 assert!(g.in_reach(near_pos), "{mode:?} near hit {near_pos:?} should be in reach");
-                assert_eq!(g.mine_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), BlockId::Stone);
+                assert_eq!(g.mine_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Stone);
                 assert!(!g.last_action_rejected);
             }
 
@@ -1545,12 +1748,12 @@ mod tests {
             assert!(!g.in_reach(far_pos), "{mode:?} far cell should be out of reach");
             g.world.set_block(far_pos[0], far_pos[1], far_pos[2], BlockId::Stone);
             let inv = hotbar_snapshot(&g);
-            assert_eq!(g.mine_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H), BlockId::Air);
+            assert_eq!(g.mine_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Air);
             assert_eq!(g.world.get_block(far_pos[0], far_pos[1], far_pos[2]), BlockId::Stone);
             assert_eq!(hotbar_snapshot(&g), inv);
             assert!(g.last_action_rejected);
             assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
-            assert!(!g.place_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H));
+            assert!(!g.place_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H, false, false));
             assert_eq!(hotbar_snapshot(&g), inv);
             assert!(g.last_action_rejected);
             assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
@@ -1558,54 +1761,69 @@ mod tests {
     }
 
     #[test]
-    fn tick_mine_and_place_keys_obey_reach_radius() {
+    fn mining_progress_uses_hardness_and_ttl() {
         let mut g = ground_game();
-        g.mouse_cell = Some((VIEW_HALF_W + 6, VIEW_HALF_H)); // 超范围格
-        let far_pos = g.target_from_screen_cell(VIEW_HALF_W + 6, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
-        g.world.set_block(far_pos[0], far_pos[1], far_pos[2], BlockId::Stone);
-        let inv = hotbar_snapshot(&g);
-        g.apply_input(&[Action::Mine]);
-        g.tick();
-        assert_eq!(g.world.get_block(far_pos[0], far_pos[1], far_pos[2]), BlockId::Stone);
-        assert_eq!(hotbar_snapshot(&g), inv);
-        assert!(g.last_action_rejected);
-        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
-        g.apply_input(&[Action::Place]);
-        g.tick();
-        assert_eq!(hotbar_snapshot(&g), inv);
-        assert!(g.last_action_rejected);
-        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
-
-        // 切到近距离格，F 键可正常挖掘
-        g.mouse_cell = Some((VIEW_HALF_W, VIEW_HALF_H));
-        let near_pos = g.target_from_screen_cell(VIEW_HALF_W, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
-        g.world.set_block(near_pos[0], near_pos[1], near_pos[2], BlockId::Stone);
-        g.apply_input(&[Action::Mine]);
-        g.tick();
-        assert_eq!(g.world.get_block(near_pos[0], near_pos[1], near_pos[2]), BlockId::Air);
-        assert!(!g.last_action_rejected);
+        let sx = VIEW_HALF_W + 2;
+        let sy = VIEW_HALF_H;
+        let pos = g.target_from_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H);
+        g.world.set_block(pos[0], pos[1], pos[2], BlockId::Stone); // hardness 2.0
+        // dt 上限 0.1s，5 次推进累计 0.5s → 0.5/2.0 = 0.25
+        for _ in 0..5 {
+            assert!(!g.tick_mining_progress(sx, sy, VIEW_HALF_W, VIEW_HALF_H, 0.1, true, false, false));
+        }
+        assert_eq!(g.mining_cracks().get(&pos).copied(), Some(0.25));
+        // 松手后 3 秒内保留，超过 3 秒归零
+        for _ in 0..20 {
+            g.tick_mining_progress(sx, sy, VIEW_HALF_W, VIEW_HALF_H, 0.1, false, false, false);
+        }
+        assert!(g.mining_cracks().contains_key(&pos));
+        for _ in 0..11 {
+            g.tick_mining_progress(sx, sy, VIEW_HALF_W, VIEW_HALF_H, 0.1, false, false, false);
+        }
+        assert!(!g.mining_cracks().contains_key(&pos));
+        assert_eq!(g.world.get_block(pos[0], pos[1], pos[2]), BlockId::Stone);
+        // 累计到硬度后自动破坏
+        for _ in 0..20 {
+            if g.tick_mining_progress(sx, sy, VIEW_HALF_W, VIEW_HALF_H, 0.1, true, false, false) {
+                break;
+            }
+        }
+        assert_eq!(g.world.get_block(pos[0], pos[1], pos[2]), BlockId::Air);
+        assert!(!g.mining_cracks().contains_key(&pos));
     }
 
     #[test]
-    fn tick_keys_obey_reach_radius_in_vertical_mode() {
+    fn plane_only_limits_mining_and_shift_places_on_operation_plane() {
+        let mut g = ground_game();
+        let sx = VIEW_HALF_W;
+        let sy = VIEW_HALF_H;
+        g.plane_only = true;
+        // 本平面是脚下支撑层 y=5；地面 (0,5,0) 被头顶 (0,5,1) 之类遮挡前先确认命中块
+        let surface = g.target_from_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H);
+        assert_eq!(g.mine_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H, true), BlockId::Stone);
+        assert_eq!(g.world.get_block(surface[0], surface[1], surface[2]), BlockId::Air);
+        assert_eq!(g.last_reject_reason, None);
+        // 跨平面模式：Shift 目标 = 脚下支撑层 y=5，紧邻地面 (1,5,0) 后可放
+        g.plane_only = false;
+        g.world.set_block(1, 5, 0, BlockId::Stone);
+        g.inventory.hotbar[g.inventory.selected] = ItemStack::new(BlockId::Plank, 4);
+        assert!(g.place_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H, false, true));
+        assert_eq!(g.world.get_block(0, 5, 0), BlockId::Plank);
+    }
+
+    #[test]
+    fn place_requires_adjacent_solid_neighbor() {
         let mut g = ground_game();
         g.camera.set_mode(SliceMode::Vertical);
         g.camera.sync_to_player();
-        g.mouse_cell = Some((VIEW_HALF_W + 6, VIEW_HALF_H));
-        let far_pos = g.target_from_screen_cell(VIEW_HALF_W + 6, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
-        g.world.set_block(far_pos[0], far_pos[1], far_pos[2], BlockId::Stone);
-        let inv = hotbar_snapshot(&g);
-        g.apply_input(&[Action::Mine]);
-        g.tick();
-        assert_eq!(g.world.get_block(far_pos[0], far_pos[1], far_pos[2]), BlockId::Stone);
-        assert_eq!(hotbar_snapshot(&g), inv);
-        assert!(g.last_action_rejected);
-        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
-        g.apply_input(&[Action::Place]);
-        g.tick();
-        assert_eq!(hotbar_snapshot(&g), inv);
-        assert!(g.last_action_rejected);
-        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
+        let sx = VIEW_HALF_W;
+        let sy = VIEW_HALF_H - 2;
+        // 悬空单元没有任何六向实体邻居
+        let target = g.plane_cell_at_screen(sx, sy, VIEW_HALF_W, VIEW_HALF_H);
+        g.inventory.hotbar[g.inventory.selected] = ItemStack::new(BlockId::Stone, 4);
+        assert!(!g.place_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H, false, true));
+        assert_eq!(g.world.get_block(target[0], target[1], target[2]), BlockId::Air);
+        assert_eq!(g.last_reject_reason, Some(ActionRejectReason::Blocked));
     }
 
     #[test]
@@ -1627,9 +1845,9 @@ mod tests {
         assert_eq!(g.operable(near_cell[0], near_cell[1], hw, hh), Some(near));
         assert_eq!(g.operable(far_cell[0], far_cell[1], hw, hh), None);
         let inv = hotbar_snapshot(&g);
-        assert_eq!(g.mine_screen_cell(far_cell[0], far_cell[1], hw, hh), BlockId::Air);
+        assert_eq!(g.mine_screen_cell(far_cell[0], far_cell[1], hw, hh, false), BlockId::Air);
         assert_eq!(g.world.get_block(far[0], far[1], far[2]), BlockId::Stone);
-        assert!(!g.place_screen_cell(far_cell[0], far_cell[1], hw, hh));
+        assert!(!g.place_screen_cell(far_cell[0], far_cell[1], hw, hh, false, false));
         assert_eq!(hotbar_snapshot(&g), inv);
         assert!(g.last_action_rejected);
         assert_eq!(g.last_reject_reason, Some(ActionRejectReason::Blocked));
@@ -1638,7 +1856,7 @@ mod tests {
         g.tick();
         assert_eq!(g.world.get_block(far[0], far[1], far[2]), BlockId::Stone);
         assert_eq!(g.last_reject_reason, Some(ActionRejectReason::Blocked));
-        assert_eq!(g.mine_screen_cell(near_cell[0], near_cell[1], hw, hh), BlockId::Stone);
+        assert_eq!(g.mine_screen_cell(near_cell[0], near_cell[1], hw, hh, false), BlockId::Stone);
         assert!(!g.last_action_rejected);
 
         // 垂直：玩家 (0,6,0) 朝南，平面层 z=0。在 (x=1,y=8,z=0) 放石头，
@@ -1659,7 +1877,7 @@ mod tests {
         let far_cell = g.camera.plane_to_screen_cell(fu, fv, hw, hh);
         assert_eq!(g.operable(near_cell[0], near_cell[1], hw, hh), Some(near));
         assert_eq!(g.operable(far_cell[0], far_cell[1], hw, hh), None);
-        assert_eq!(g.mine_screen_cell(far_cell[0], far_cell[1], hw, hh), BlockId::Air);
+        assert_eq!(g.mine_screen_cell(far_cell[0], far_cell[1], hw, hh, false), BlockId::Air);
         assert_eq!(g.world.get_block(far[0], far[1], far[2]), BlockId::Stone);
         assert_eq!(g.last_reject_reason, Some(ActionRejectReason::Blocked));
 
@@ -1668,7 +1886,7 @@ mod tests {
         g.world.set_block(1, 7, 0, BlockId::Water);
         g.world.set_block(2, 7, 0, BlockId::Stone);
         assert_eq!(g.selection_color([2, 7, 0]), SELECTION_IN_REACH);
-        assert_eq!(g.mine_screen_cell(hw + 2, hh, hw, hh), BlockId::Stone);
+        assert_eq!(g.mine_screen_cell(hw + 2, hh, hw, hh, false), BlockId::Stone);
         assert!(!g.last_action_rejected);
     }
 }

@@ -99,6 +99,25 @@ impl BlockId {
         matches!(self, Self::Ladder)
     }
 
+    /// 破坏所需时间（秒）；`0.0` 表示不可破坏（空气、基岩）。
+    #[inline]
+    pub const fn hardness(self) -> f32 {
+        match self {
+            Self::Air | Self::Bedrock => 0.0,
+            Self::Dirt | Self::Sand => 0.5,
+            Self::Grass | Self::Wood | Self::Plank => 1.0,
+            Self::Stone | Self::Cobble | Self::OreCoal => 2.0,
+            Self::OreIron | Self::OreCopper => 2.5,
+            Self::Water | Self::Ladder | Self::Sapling | Self::Leaves | Self::BerryBush => 0.2,
+        }
+    }
+
+    /// 是否可被玩家破坏（硬度 > 0）。
+    #[inline]
+    pub const fn is_breakable(self) -> bool {
+        self.hardness() > 0.0
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Air => "空气",
@@ -386,6 +405,61 @@ mod tests {
     fn atlas_tile_separates_top_and_side() {
         assert_eq!(BlockId::Grass.atlas_tile(true), 2);
         assert_eq!(BlockId::Grass.atlas_tile(false), 34);
+    }
+
+    #[test]
+    fn hardness_covers_every_block_id() {
+        let all = [
+            (BlockId::Air, 0.0),
+            (BlockId::Dirt, 0.5),
+            (BlockId::Grass, 1.0),
+            (BlockId::Stone, 2.0),
+            (BlockId::Wood, 1.0),
+            (BlockId::Plank, 1.0),
+            (BlockId::Cobble, 2.0),
+            (BlockId::Sand, 0.5),
+            (BlockId::Water, 0.2),
+            (BlockId::OreIron, 2.5),
+            (BlockId::OreCopper, 2.5),
+            (BlockId::OreCoal, 2.0),
+            (BlockId::Bedrock, 0.0),
+            (BlockId::Ladder, 0.2),
+            (BlockId::Sapling, 0.2),
+            (BlockId::Leaves, 0.2),
+            (BlockId::BerryBush, 0.2),
+        ];
+        assert_eq!(all.len(), 17, "新增方块时请同步本表");
+        for (id, expected) in all {
+            assert_eq!(id.hardness(), expected, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn is_breakable_matches_hardness_for_every_block_id() {
+        let all = [
+            (BlockId::Air, false),
+            (BlockId::Dirt, true),
+            (BlockId::Grass, true),
+            (BlockId::Stone, true),
+            (BlockId::Wood, true),
+            (BlockId::Plank, true),
+            (BlockId::Cobble, true),
+            (BlockId::Sand, true),
+            (BlockId::Water, true),
+            (BlockId::OreIron, true),
+            (BlockId::OreCopper, true),
+            (BlockId::OreCoal, true),
+            (BlockId::Bedrock, false),
+            (BlockId::Ladder, true),
+            (BlockId::Sapling, true),
+            (BlockId::Leaves, true),
+            (BlockId::BerryBush, true),
+        ];
+        assert_eq!(all.len(), 17, "新增方块时请同步本表");
+        for (id, expected) in all {
+            assert_eq!(id.is_breakable(), expected, "{id:?}");
+            assert_eq!(id.is_breakable(), id.hardness() > 0.0, "{id:?}");
+        }
     }
 
     #[test]

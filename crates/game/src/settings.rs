@@ -1,4 +1,4 @@
-//! 设置模块：雾化参数、GUI 缩放、加载半径、语言、自动跳格与按键绑定的持久化（settings.toml）。
+//! 设置模块：雾化参数、GUI 缩放、加载半径、语言、自动跳格、平面操作、昼夜与亮度调节及按键绑定的持久化（settings.toml）。
 //! 零新依赖：手写极简 TOML 解析/序列化。
 
 use std::path::Path;
@@ -6,6 +6,9 @@ use std::path::Path;
 const DEFAULT_FOG_D_MAX: f32 = 24.0;
 const DEFAULT_FOG_SIGMA_MAX: f32 = 2.5;
 const DEFAULT_LOAD_RADIUS: i32 = 2;
+pub const DEFAULT_WORLD_BRIGHTNESS: f32 = 1.0;
+pub const WORLD_BRIGHTNESS_MIN: f32 = 0.5;
+pub const WORLD_BRIGHTNESS_MAX: f32 = 2.0;
 
 /// 雾化深度曲线：线性 / 对数 / 二次。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +385,9 @@ pub struct Settings {
     pub gui_scale: GuiScale,
     pub language: Language,
     pub auto_step: bool,
+    pub plane_only: bool,
+    pub day_night_enabled: bool,
+    pub world_brightness: f32,
     pub bindings: Bindings,
 }
 
@@ -397,12 +403,23 @@ impl Default for Settings {
             gui_scale: GuiScale::default(),
             language: Language::default(),
             auto_step: true,
+            plane_only: true,
+            day_night_enabled: true,
+            world_brightness: DEFAULT_WORLD_BRIGHTNESS,
             bindings: Bindings::default(),
         }
     }
 }
 
 impl Settings {
+    /// 将世界亮度夹到可调区间 `[0.5, 2.0]`；非有限值回落默认值。
+    pub fn clamp_world_brightness(v: f32) -> f32 {
+        if !v.is_finite() {
+            return DEFAULT_WORLD_BRIGHTNESS;
+        }
+        v.clamp(WORLD_BRIGHTNESS_MIN, WORLD_BRIGHTNESS_MAX)
+    }
+
     /// 查询某动作的当前键位。
     pub fn key_of(&self, id: BindingId) -> &str {
         self.bindings.key_of(id)
@@ -534,11 +551,29 @@ impl Settings {
                     }
                     _ => {}
                 },
-                "gameplay" if key == "auto_step" => {
-                    if let Some(b) = parse_bool(val) {
-                        out.auto_step = b;
+                "gameplay" => match key {
+                    "auto_step" => {
+                        if let Some(b) = parse_bool(val) {
+                            out.auto_step = b;
+                        }
                     }
-                }
+                    "plane_only" => {
+                        if let Some(b) = parse_bool(val) {
+                            out.plane_only = b;
+                        }
+                    }
+                    "day_night_enabled" => {
+                        if let Some(b) = parse_bool(val) {
+                            out.day_night_enabled = b;
+                        }
+                    }
+                    "world_brightness" => {
+                        if let Some(v) = parse_f32(val) {
+                            out.world_brightness = Self::clamp_world_brightness(v);
+                        }
+                    }
+                    _ => {}
+                },
                 "load" if key == "radius" => {
                     if let Some(v) = parse_i32(val) {
                         out.load_radius = v.clamp(1, 8);
@@ -575,6 +610,10 @@ impl Settings {
         s.push_str(&format!("language = \"{}\"\n\n", self.language.name()));
         s.push_str("[gameplay]\n");
         s.push_str(&format!("auto_step = {}\n\n", self.auto_step));
+        s.push_str("# 平面操作与昼夜/亮度调节\n");
+        s.push_str(&format!("plane_only = {}\n", self.plane_only));
+        s.push_str(&format!("day_night_enabled = {}\n", self.day_night_enabled));
+        s.push_str(&format!("world_brightness = {}\n\n", fmt_f32(Self::clamp_world_brightness(self.world_brightness))));
         s.push_str("[load]\n");
         s.push_str(&format!("radius = {}\n\n", self.load_radius));
         s.push_str("# 按键绑定（winit KeyCode 命名；Escape 固定为设置菜单开关，不可绑定）\n");
@@ -764,6 +803,11 @@ mod tests {
         assert_eq!(s.gui_scale, GuiScale::S100);
         assert_eq!(s.language, Language::Zh);
         assert!(s.auto_step);
+        assert!(s.plane_only, "默认仅本平面操作");
+        assert!(s.day_night_enabled, "默认开启 30 分钟昼夜周期");
+        assert_eq!(s.world_brightness, 1.0, "默认世界亮度 1.0");
+        assert_eq!(WORLD_BRIGHTNESS_MIN, 0.5);
+        assert_eq!(WORLD_BRIGHTNESS_MAX, 2.0);
         assert_eq!(s.gui_scale.factor(), 1.0);
         assert_eq!(GuiScale::S075.factor(), 0.75);
         assert_eq!(GuiScale::S125.factor(), 1.25);
@@ -783,6 +827,9 @@ mod tests {
         s.gui_scale = GuiScale::S150;
         s.language = Language::En;
         s.auto_step = false;
+        s.plane_only = false;
+        s.day_night_enabled = false;
+        s.world_brightness = 1.7;
         assert!(s.bind(BindingId::Jump, "KeyJ"));
         let p = temp_path("roundtrip");
         s.save_to(&p).unwrap();
@@ -790,6 +837,9 @@ mod tests {
         for section in ["[fog]", "[ui]", "[gameplay]", "[load]", "[bindings]"] {
             assert!(text.contains(section), "missing section {section}");
         }
+        assert!(text.contains("plane_only = false"), "missing plane_only key");
+        assert!(text.contains("day_night_enabled = false"), "missing day_night_enabled key");
+        assert!(text.contains("world_brightness = 1.7"), "missing world_brightness key");
         assert!(text.contains('#'), "saved TOML should be human readable with comments");
         let loaded = Settings::from_file(&p);
         assert_eq!(loaded.fog_curve, s.fog_curve);
@@ -801,6 +851,9 @@ mod tests {
         assert_eq!(loaded.gui_scale, s.gui_scale);
         assert_eq!(loaded.language, s.language);
         assert_eq!(loaded.auto_step, s.auto_step);
+        assert_eq!(loaded.plane_only, s.plane_only);
+        assert_eq!(loaded.day_night_enabled, s.day_night_enabled);
+        assert_eq!(loaded.world_brightness, s.world_brightness);
         assert_eq!(loaded.bindings, s.bindings);
         let _ = std::fs::remove_file(&p);
     }
@@ -847,8 +900,42 @@ mod tests {
         assert_eq!(s.gui_scale, GuiScale::S200, "valid gui scale kept");
         assert_eq!(s.language, Language::Zh, "unknown language falls back");
         assert!(s.auto_step, "invalid auto_step falls back");
+        assert!(s.plane_only, "旧配置缺 plane_only 回退默认");
+        assert!(s.day_night_enabled, "旧配置缺 day_night_enabled 回退默认");
+        assert_eq!(s.world_brightness, 1.0, "旧配置缺 world_brightness 回退默认");
         assert_eq!(s.bindings, Bindings::default(), "missing bindings fall back");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn legacy_toml_without_new_keys_and_invalid_new_values() {
+        let legacy = concat!(
+            "[gameplay]\n",
+            "auto_step = false\n",
+            "[load]\n",
+            "radius = 4\n",
+        );
+        let s = Settings::from_toml(legacy);
+        assert!(!s.auto_step);
+        assert_eq!(s.load_radius, 4);
+        assert!(s.plane_only);
+        assert!(s.day_night_enabled);
+        assert_eq!(s.world_brightness, 1.0);
+
+        let invalid = concat!(
+            "[gameplay]\n",
+            "plane_only = \"maybe\"\n",
+            "day_night_enabled = 2\n",
+            "world_brightness = -3.0\n",
+        );
+        let s = Settings::from_toml(invalid);
+        assert!(s.plane_only, "非法 plane_only 单项回退");
+        assert!(s.day_night_enabled, "非法 day_night_enabled 单项回退");
+        assert_eq!(s.world_brightness, 0.5, "非法 world_brightness 夹到下限");
+
+        let high = Settings::from_toml("[gameplay]\nworld_brightness = 9.0\n");
+        assert_eq!(high.world_brightness, 2.0, "超上限夹到 2.0");
+        assert_eq!(Settings::clamp_world_brightness(f32::NAN), 1.0, "NaN 回退默认");
     }
 
     #[test]

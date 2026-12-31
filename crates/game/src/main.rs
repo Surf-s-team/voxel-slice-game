@@ -28,6 +28,8 @@ fn main() {
     let mut settings_open = false;
 
     let event_loop = EventLoop::new().expect("event loop");
+    let mut shift_down = false;
+    let mut mine_held = false;
     let window = Rc::new(
         WindowBuilder::new()
             .with_title(title(&settings, DEFAULT_TILE_PX))
@@ -45,6 +47,7 @@ fn main() {
         None => game::Game::load_from(&save_path).unwrap_or_else(|| game::Game::new(0x2026_1229)),
     };
     g.auto_step = settings.auto_step;
+    g.plane_only = settings.plane_only;
     g.streamer.radius = game::settings::effective_load_radius(settings.load_radius, VIEW_W as i32 / (2 * DEFAULT_TILE_PX as i32));
     let mut down: Vec<platform::Action> = Vec::new();
     let mut last = Instant::now();
@@ -77,21 +80,25 @@ fn main() {
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     let PhysicalKey::Code(code) = event.physical_key else { return };
+                    if code == KeyCode::ShiftLeft || code == KeyCode::ShiftRight {
+                        shift_down = event.state.is_pressed();
+                        return;
+                    }
                     if !event.state.is_pressed() {
                         // 松开：从持续按下集合中移除对应动作
                         let key = format!("{code:?}");
-                        if let Some(action) = action_for_key(&settings, &key) {
-                            down.retain(|&a| a != action);
-                        }
+                        let mut released = action_for_key(&settings, &key);
                         if let Key::Character(ch) = event.logical_key.as_ref() {
                             let name = match ch.as_ref() {
                                 "+" | "=" => "Equal",
                                 "-" | "_" => "Minus",
                                 other => other,
                             };
-                            if let Some(action) = action_for_key(&settings, name) {
-                                down.retain(|&a| a != action);
-                            }
+                            released = released.or_else(|| action_for_key(&settings, name));
+                        }
+                        if let Some(action) = released {
+                            down.retain(|&a| a != action);
+                            mine_held = false;
                         }
                         return;
                     }
@@ -129,6 +136,7 @@ fn main() {
                             let _ = settings.save_to(&settings_path);
                             window.set_title(&title(&settings, tile_px));
                             g.auto_step = settings.auto_step;
+                            g.plane_only = settings.plane_only;
                             sync_load_radius(&mut g, &settings, &buffer);
                         }
                         return;
@@ -143,6 +151,7 @@ fn main() {
                         if let Some(loaded) = game::Game::load_from(&save_path) {
                             g = loaded;
                             g.auto_step = settings.auto_step;
+                            g.plane_only = settings.plane_only;
                         }
                         return;
                     }
@@ -179,6 +188,9 @@ fn main() {
                             g.apply_input(&[]);
                             g.toggle_inventory();
                         }
+                        if action == platform::Action::Mine {
+                            mine_held = true;
+                        }
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
@@ -206,7 +218,13 @@ fn main() {
                     }
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
-                    if !state.is_pressed() || settings_open {
+                    if !state.is_pressed() {
+                        if button == winit::event::MouseButton::Left {
+                            mine_held = false;
+                        }
+                        return;
+                    }
+                    if settings_open {
                         return;
                     }
                     let (vw, vh) = (buffer.width, buffer.height);
@@ -244,14 +262,18 @@ fn main() {
                         let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
                         match button {
                             winit::event::MouseButton::Left => {
-                                g.mine_screen_cell(sx, sy, half_w, half_h);
+                                mine_held = true;
                             }
                             winit::event::MouseButton::Right => {
-                                g.place_screen_cell(sx, sy, half_w, half_h);
+                                g.place_screen_cell(sx, sy, half_w, half_h, settings.plane_only, shift_down);
                             }
                             _ => {}
                         }
                     }
+                }
+                WindowEvent::Focused(false) => {
+                    shift_down = false;
+                    mine_held = false;
                 }
                 WindowEvent::RedrawRequested => {
                     if let (Some(w), Some(h)) = (
@@ -264,7 +286,16 @@ fn main() {
                     buffer.clear();
                     let (half_w, half_h) = view_half_extents(&buffer).unwrap_or((1, 1));
                     sync_load_radius(&mut g, &settings, &buffer);
-                    buffer.draw_slice_with_fog(
+                    let light = render_wgpu::WorldLight {
+                        day_night: if settings.day_night_enabled {
+                            render_wgpu::day_night_factor(g.elapsed)
+                        } else {
+                            1.0
+                        },
+                        brightness: settings.world_brightness,
+                    }.clamped();
+                    let cracks = g.mining_cracks();
+                    buffer.draw_slice_with_visual(
                         &g.world,
                         &g.camera,
                         half_w,
@@ -273,6 +304,8 @@ fn main() {
                         Some(g.pos),
                         Some((tile_px, half_w, half_h)),
                         Some(fog_params(&settings)),
+                        Some(light),
+                        Some(&cracks),
                     );
                     // 掉落物以缩小像素图标叠加在两种切片视图中
                     let horizontal = g.camera.mode == core_slice::SliceMode::Horizontal;
@@ -309,16 +342,18 @@ fn main() {
                     }
                     if mouse_pos.is_some() && !settings_open {
                         let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
-                        // 选中框：可操作（半径内且平面直线无实体阻挡）为绿色；
-                        // 超距 / 被阻挡 / 无命中为红色 + 45° 斜线填充。
-                        let target = g.target_from_screen_cell(sx, sy, half_w, half_h);
-                        let operable = g.operable(sx, sy, half_w, half_h);
+                        // 选中框：本平面可操作绿实线；跨平面可操作绿实线 + `+`；
+                        // 不可操作红框 + 45° 斜线，跨平面时再叠 `+`。
+                        let (operable, cross) = g.screen_selection_state(sx, sy, half_w, half_h, shift_down);
                         buffer.draw_outline_hatched(
                             sx,
                             sy,
-                            g.selection_color(target),
-                            operable.is_none(),
+                            game::selection_color_for_state(operable),
+                            !operable,
                         );
+                        if cross {
+                            buffer.draw_outline_marked(sx, sy, game::selection_color_for_state(operable), !operable, true);
+                        }
                     }
                     game::hud::draw_inventory_with_scale(
                         &mut buffer.rgb,
@@ -389,6 +424,19 @@ fn main() {
                         g.apply_input(&[]);
                     }
                     g.mouse_cell = Some(pointer_cell(mouse_pos, tile_px, &buffer));
+                    if !settings_open {
+                        let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
+                        let holding_mine = mine_held
+                            || g.input.is_down(platform::Action::Mine);
+                        let (hw, hh) = view_half_extents(&buffer).unwrap_or((1, 1));
+                        g.tick_mining_progress(
+                            sx, sy, hw, hh,
+                            platform::SIM_DT_NS as f32 / 1_000_000_000.0,
+                            holding_mine,
+                            settings.plane_only,
+                            shift_down,
+                        );
+                    }
                     g.tick();
                     acc_ns -= platform::SIM_DT_NS;
                     steps += 1;

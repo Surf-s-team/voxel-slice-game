@@ -130,12 +130,51 @@ impl SliceCamera {
         self.player[1] + 1
     }
 
+    /// 平面操作（D2）所在的水平支撑层：玩家脚下 `player[1] - 1`。
+    /// 与投影平面层 `horizontal_plane_y()` 不同；垂面模式不使用此值，返回 `player[1]`。
+    #[inline]
+    pub fn operation_plane_y(&self) -> i32 {
+        match self.mode {
+            SliceMode::Horizontal => self.player[1] - 1,
+            SliceMode::Vertical => self.player[1],
+        }
+    }
+
     /// 垂直侧视的投影平面层：玩家所在深度（South 为 z，West 为 x）。
     #[inline]
     pub fn vertical_plane_t(&self) -> i32 {
         match self.facing {
             Facing::South => self.player[2],
             Facing::West => self.player[0],
+        }
+    }
+
+    /// 目标世界格是否位于「本平面」（D2）：
+    /// 水平为脚下支撑层 `y == operation_plane_y()`；
+    /// 垂直为玩家所在深度层（South `z == player[2]`、West `x == player[0]`），不限 y。
+    #[inline]
+    pub fn is_in_operation_plane(&self, pos: [i32; 3]) -> bool {
+        match self.mode {
+            SliceMode::Horizontal => pos[1] == self.operation_plane_y(),
+            SliceMode::Vertical => match self.facing {
+                Facing::South => pos[2] == self.player[2],
+                Facing::West => pos[0] == self.player[0],
+            },
+        }
+    }
+
+    /// 屏幕平面格 (u, v) 对应的「本平面」世界格（D2 Shift 放置目标）：
+    /// 水平 `[u, operation_plane_y(), v]`；
+    /// 垂直 South `[u, -v, player[2]]`、West `[player[0], -v, u]`。
+    /// 与 `plane_to_world` 的区别仅在水平模式（支撑层 vs 投影头部层）。
+    #[inline]
+    pub fn plane_cell_from_plane_coord(&self, u: i32, v: i32) -> [i32; 3] {
+        match self.mode {
+            SliceMode::Horizontal => [u, self.operation_plane_y(), v],
+            SliceMode::Vertical => match self.facing {
+                Facing::South => [u, -v, self.player[2]],
+                Facing::West => [self.player[0], -v, u],
+            },
         }
     }
 
@@ -946,5 +985,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn operation_plane_y_is_foot_support_layer_in_horizontal_mode() {
+        let player = [10, 5, -3];
+        let cam = SliceCamera::new(SliceMode::Horizontal, player);
+        assert_eq!(cam.horizontal_plane_y(), 6, "投影层保持不变");
+        assert_eq!(cam.operation_plane_y(), 4, "水平操作平面 = player[1] - 1");
+        assert_eq!(cam.plane_to_world(7, -2), [7, 6, -2], "plane_to_world 语义不变");
+
+        for facing in [Facing::South, Facing::West] {
+            let mut vcam = SliceCamera::new(SliceMode::Vertical, player);
+            vcam.facing = facing;
+            vcam.sync_to_player();
+            assert_eq!(vcam.operation_plane_y(), 5, "{facing:?} 垂面返回 player[1]");
+        }
+    }
+
+    #[test]
+    fn is_in_operation_plane_matches_horizontal_and_both_vertical_facings() {
+        let player = [10, 5, -3];
+        let cam = SliceCamera::new(SliceMode::Horizontal, player);
+        assert!(cam.is_in_operation_plane([7, 4, -2]));
+        assert!(cam.is_in_operation_plane([10, 4, -3]));
+        assert!(!cam.is_in_operation_plane([10, 5, -3]), "玩家所在层不是脚下支撑层");
+        assert!(!cam.is_in_operation_plane([10, 6, -3]), "投影头部层不是操作平面");
+        assert!(!cam.is_in_operation_plane([10, 3, -3]));
+
+        // South：玩家深度层 z = player[2]，任意 y 均在平面内。
+        let mut vcam = SliceCamera::new(SliceMode::Vertical, player);
+        assert_eq!(vcam.facing, Facing::South);
+        assert!(vcam.is_in_operation_plane([7, 0, -3]));
+        assert!(vcam.is_in_operation_plane([7, 12, -3]));
+        assert!(!vcam.is_in_operation_plane([7, 5, -2]));
+        assert!(!vcam.is_in_operation_plane([7, 5, -4]));
+
+        // West：玩家深度层 x = player[0]，任意 y 均在平面内。
+        vcam.facing = Facing::West;
+        vcam.sync_to_player();
+        assert!(vcam.is_in_operation_plane([10, 0, -7]));
+        assert!(vcam.is_in_operation_plane([10, 12, -7]));
+        assert!(!vcam.is_in_operation_plane([9, 5, -7]));
+        assert!(!vcam.is_in_operation_plane([11, 5, -7]));
+    }
+
+    #[test]
+    fn plane_cell_from_plane_coord_returns_operation_plane_cell() {
+        let player = [10, 5, -3];
+        let cam = SliceCamera::new(SliceMode::Horizontal, player);
+        assert_eq!(cam.plane_cell_from_plane_coord(7, -2), [7, 4, -2]);
+        assert_eq!(cam.plane_cell_from_plane_coord(10, -3), [10, 4, -3]);
+        assert!(cam.is_in_operation_plane(cam.plane_cell_from_plane_coord(7, -2)));
+        assert_eq!(cam.plane_to_world(7, -2), [7, 6, -2], "plane_to_world 不受影响");
+
+        let mut vcam = SliceCamera::new(SliceMode::Vertical, player);
+        assert_eq!(vcam.plane_cell_from_plane_coord(7, -5), [7, 5, -3], "South");
+        assert_eq!(vcam.plane_to_world(7, -5), [7, 5, -3]);
+        assert!(vcam.is_in_operation_plane(vcam.plane_cell_from_plane_coord(7, -5)));
+
+        vcam.facing = Facing::West;
+        vcam.sync_to_player();
+        assert_eq!(vcam.plane_cell_from_plane_coord(7, -5), [10, 5, 7], "West");
+        assert_eq!(vcam.plane_to_world(7, -5), [10, 5, 7]);
+        assert!(vcam.is_in_operation_plane(vcam.plane_cell_from_plane_coord(7, -5)));
     }
 }

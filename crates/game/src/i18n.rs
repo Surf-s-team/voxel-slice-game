@@ -70,6 +70,8 @@ pub fn param_label(lang: Language, row: usize) -> &'static str {
             6 => "界面缩放",
             7 => "界面语言",
             8 => "自动跳格",
+            9 => "仅限本平面",
+            10 => "世界亮度",
             _ => "",
         },
         Language::En => match row {
@@ -82,6 +84,8 @@ pub fn param_label(lang: Language, row: usize) -> &'static str {
             6 => "GUI SCALE",
             7 => "LANGUAGE",
             8 => "AUTO STEP",
+            9 => "PLANE ONLY",
+            10 => "WORLD BRIGHT",
             _ => "",
         },
     }
