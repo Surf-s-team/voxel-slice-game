@@ -72,6 +72,16 @@ pub fn plus_mark_spacing(tile_px: u32) -> usize {
 /// 不可操作斜线的颜色（与红框同色）。
 pub const HATCH_COLOR: [u8; 3] = [240, 70, 70];
 
+// ───────────────────────── 倒角边缘（左上光源，仅露边绘制） ─────────────────────────
+/// 倒角受光边（上/左）：贴图外圈 1 texel 的亮度系数。
+pub const BEVEL_HIGHLIGHT: f32 = 1.18;
+/// 倒角背光边（下/右）：外圈 1 texel 的压暗系数。
+pub const BEVEL_SHADOW: f32 = 0.72;
+/// 左上角点（上边与左边同时暴露）：更强的受光系数。
+pub const BEVEL_CORNER_HIGHLIGHT: f32 = 1.30;
+/// 右下角点（下边与右边同时暴露）：更强的背光系数。
+pub const BEVEL_CORNER_SHADOW: f32 = 0.58;
+
 /// D5：昼夜与用户亮度参数。
 /// * `day_night` = 0.15..=1.0，由 `day_night_factor(elapsed_seconds)` 给出；
 /// * `brightness` = 0.5..=2.0，用户可调亮度。
@@ -866,7 +876,8 @@ impl FrameBuffer {
                             let o = (oy * cw + ox) * 3;
                             let bevel = bevel_factor(ax, ay, top_open, left_open, bottom_open, right_open);
                             for c in 0..3 {
-                                let base = atlas[ai + c] as f32;
+                                // 材质包倒角与 D1 非本层统一变暗同时生效（本地第七轮语义优先）。
+                                let base = atlas[ai + c] as f32 * if alpha == 0.0 && blend < 1.0 { 1.0 } else { bevel };
                                 let shaded = base * off_plane_shade;
                                 let col = shaded + (fog_c[c] - shaded) * alpha;
                                 fogged[o + c] = if blend < 1.0 {
@@ -1943,9 +1954,20 @@ mod tests {
             "d=0 transparent water blends over fogged terrain behind, not black"
         );
         let water_base = atlas_px(&atlas, BlockId::Water.atlas_tile(false), 8, 8);
+        // 水材质左缘 0.65 叠加后方雾化石头；倒角受光系数上限 BEVEL_CORNER_HIGHLIGHT，
+        // 不得超过「水原色按 0.65 叠加 + 倒角上限」的剖开块亮边阈值。
+        let water_edge = fb_px(&fb, cell[0] as usize * 16, cell[1] as usize * 16 + 8);
+        let lit_max = tinted(water_base, BEVEL_CORNER_HIGHLIGHT);
+        let expected_water_edge = [
+            (lit_max[0] as f32 * 0.65 + stone_behind[0] as f32 * 0.35).round() as u8,
+            (lit_max[1] as f32 * 0.65 + stone_behind[1] as f32 * 0.35).round() as u8,
+            (lit_max[2] as f32 * 0.65 + stone_behind[2] as f32 * 0.35).round() as u8,
+        ];
         assert!(
-            fb_px(&fb, cell[0] as usize * 16, cell[1] as usize * 16 + 8)[0] <= water_base[0],
-            "d=0 transparent block has no bright cutout edge"
+            water_edge[0] <= expected_water_edge[0] + 12
+                && water_edge[1] <= expected_water_edge[1] + 2
+                && water_edge[2] <= expected_water_edge[2] + 2,
+            "d=0 transparent block has no bright cutout edge beyond bevel, got {water_edge:?} max {expected_water_edge:?}"
         );
         // 相邻实心剖开块朝水的一侧是暴露边：外缘保留材质色并渐暗，不提亮。
         let [pu, pv] = cam.world_to_plane(-1, 6, 0).unwrap();

@@ -40,9 +40,9 @@
 
 ### 当前验证基线
 
-- `cargo test --workspace`：**141 passed / 0 failed**（`core_gen` 13、`core_slice` 23、`core_world` 7、`game` 68、`platform` 2、`render_wgpu` 26、`ui` 2）。
+- `cargo test --workspace`：**145 passed / 0 failed**（`core_gen` 13、`core_slice` 23、`core_world` 7、`game` 68、`platform` 2、`render_wgpu` 30、`ui` 2）。
 - `cargo build -p game` 成功；`VOXEL_M0_DEMO=1` 水平/垂直实机冒烟截图通过。
-- 最近提交：`5e3bbb3`；第七轮改动仅本地实现，按用户要求暂不推送。
+- 最近提交：本地合并 `feat/anima-texture-bevel-merge`（`5831de2`，本地第七轮语义优先）；第七轮与合并改动仅本地实现，按用户要求暂不推送。
 
 ## 1. 当前已实现功能
 
@@ -50,14 +50,14 @@
 |---|---|
 | 世界数据 | 16×16×16 区块、`VoxelWorld`、确定性整数噪声地形（高度图 / 生物群系 / 洞穴 / 矿脉 / 树木与浆果丛） |
 | 流式加载 | `Streamer` 按玩家水平半径 2 加载/卸载区块；已修改区块保留待存档 |
-| 投影视图 | `core_slice::SliceCamera`：水平面从玩家头所在层 `y_plane = player[1] + 1` 向下（至 y=0）扫描首个可见块；垂面仅「从下往上」（`South`，视线 `-Z`）与「从左往右」（`West`，视线 `+X`），从玩家深度层向世界内最多 64 层扫描首个可见块；离玩家平面越远越雾化（默认线性）、越模糊 |
+| 投影视图 | `core_slice::SliceCamera`：水平面从玩家头所在层 `y_plane = player[1] + 1` 向下（至 y=0）扫描首个可见块；垂面仅「从下往上」（`South`，视线 `-Z`）与「从左往右」（`West`，视线 `+X`），从玩家深度层向世界内最多 64 层扫描首个可见块；离玩家平面越远越雾化（默认线性）、越模糊；Anima 材质包默认启用，左上光源 1px 倒角露边、同 `BlockId` 同 `depth` 相邻格合并去接缝 |
 | 玩家物理 | 碰撞体宽 `0.6`、高 `1.7`，单列占格（只与足底所在列 `(floor(x), floor(z))` 交互，不再被相邻列「吸住」）、60Hz 固定步长、重力 `-Y`、跳跃高度 1.5 格、跨 1 格台阶自动跳格可在设置面板开关（默认开）、梯子攀爬、移除脚下支撑当 tick 立即下落、落地吸附 |
 | 挖放与交互 | 鼠标左键按住按 `BlockId::hardness()` 累计破坏（裂纹叠加、松手或换目标停止、进度保留 3 秒后归零），右键放置；`F` / `G` 对鼠标指向格操作；操作中心 `pos + [0, 1.5, 0]`，到方块 AABB 最近点距离 ≤ 3.0 格；放置须六向邻接实体、不重叠玩家；超距、无命中或平面内有实体阻挡时全部拒绝并记录 `ActionRejectReason`（`OutOfReach` / `Blocked` / `PlayerOverlap`） |
 | 选中框 | 鼠标指向的可见方块：`Game::screen_selection_state` 返回 `(可操作, 跨平面)`；本平面可操作绿实线 `[90,230,120]`，跨平面可操作绿实线 + 多个 `+`，不可操作红框 `[240,70,70]` + 45° 斜线，跨平面不可操作再叠 `+`；与挖放按键同源 |
 | 玩家体积显示 | 渲染层把碰撞体按正交投影画在玩家位置：俯视是列中心 `0.6×0.6` 格的小方块，侧视是宽 `0.6`、高 `PLAYER_HEIGHT - 0.25 = 1.45` 格的竖矩形（与物理占格严格对齐）；恒为亮黄实心 `[255,220,80]`，不再画遮挡态 |
 | 掉落物 | 挖掉的方块变成掉落物（受重力、碰撞、地面静止），玩家 2 格内自动拾取进背包，满则留地；随存档持久化 |
 | 背包 | 快捷栏 9 格 + 背包 27 格，单格堆叠上限 999；`I` / `Esc` 打开面板，左键拾取/放置/交换，右键拆半或放 1 个 |
-| 游戏设置（`Esc`） | 独立 `settings.toml`：雾化曲线（线性/对数/二次）、`D_MAX`、近/远雾色、模糊强度 `σ_max`；加载半径 1–8 区块（随视野联动，面板显示实际生效「N 个方块 / N BLOCKS」）；GUI 独立缩放 `0.75x–2.0x`；界面语言中文/英文（全局设置页与窗口标题即时切换）；自动跳格开关「自动跳格」、仅限本平面开关「仅限本平面」、世界亮度 50%–200%、30 分钟昼夜开关；22 项按键绑定（含 `F5`/`F9`/`F10`/`+`/`-`/滚轮，冲突时拒绝；`Esc` 固定不可改） |
+| 游戏设置（`Esc`） | 独立 `settings.toml`：雾化曲线（线性/对数/二次）、`D_MAX`、近/远雾色、模糊强度 `σ_max`；加载半径 1–8 区块（随视野联动，面板显示实际生效「N 个方块 / N BLOCKS」）；GUI 独立缩放 `0.75x–2.0x`；界面语言中文/英文（全局设置页与窗口标题即时切换）；自动跳格开关「自动跳格」、仅限本平面开关「仅限本平面」、世界亮度 50%–200%、30 分钟昼夜开关；22 项按键绑定（含 `F5`/`F9`/`F10`/`+`/`-`/滚轮，冲突时拒绝；`Esc` 固定不可改）；材质图集可通过 `VOXEL_ATLAS_RGBA` 环境变量覆盖 |
 | 缩放 | 每格 ≥ 16×16 像素，`tile_px` 范围 16–48（1.0x–3.0x，只放大）；`+` / `-` / 小键盘加减 / 滚轮缩放（滚轮方向可设），`F10` 重置；以鼠标所在格为锚点，对应像素（线宽/斜线/图标/雾 σ/HUD）同步缩放，窗口标题实时显示倍率 |
 | 存档 | 二进制 `VXSL0003`（魔数 + 种子 + 玩家状态 + 背包 + 掉落物 + 改动区块 diff），兼容读取 `VXSL0001` / `VXSL0002` 旧档 |
 
@@ -153,7 +153,7 @@ voxel-slice-game/
 - **core_world**：`BlockId`（Air/Dirt/Grass/Stone/Wood/Plank/Cobble/Sand/Water/矿/基岩/梯子/树苗/树叶/浆果丛）、`hardness` / `is_breakable`（破坏时间秒数）、`Chunk`（16³ 稠密数组，`local_index = y*256 + z*16 + x`，含 `modified` 标记）、`VoxelWorld`（`HashMap<ChunkPos, Chunk>`，未加载区块返回 Air）。
 - **core_slice**：`SliceCamera { mode, facing, player, center, cave_mode }`、`horizontal_plane_y` / `operation_plane_y` / `is_in_operation_plane` / `plane_cell_from_plane_coord` / `vertical_plane_t` / `plane_to_world` / `world_to_plane` / `plane_to_screen_cell` / `sample` / `visible_block_in_column` / `ray_depth` / `toward_camera_step` / `is_projection_hit`。射线命中条件 `is_projection_hit = id != Air`（水、梯子、树苗、浆果丛可见可挖、带雾化；Bresenham 阻挡与剖开层仍只认 `is_solid()`）；水平从 `y_plane = player[1] + 1` 向下到 y=0，垂面从 `t_plane`（玩家深度层）向世界内扫 `VERTICAL_SCAN_DEPTH = 64` 层；`Facing` 仅 `South`/`West`。`Sample.depth` 为距玩家平面的层数，驱动雾化与变暗；`TOP_DOWN_SEARCH_TOP = 48` 与 `cave_mode` 仅作提示，不改变采样与着色。
 - **core_gen**：`GenConfig { seed, sea_level, base_height }`、`generate_chunk`、`surface_height`、`biome_at`；`save.rs` 提供 `encode_save_with_drops` / `decode_save_with_drops` / `save_to_file_with_drops` / `load_from_file_with_drops`；`inventory.rs` 提供 `InventorySave` / `ItemStack` / 堆叠上限。
-- **render_wgpu**：`FrameBuffer`（CPU 像素缓冲 + `softbuffer` 呈现）与 `TileInstance`（32 字节实例，面向后续 wgpu instanced 绘制）；`build_atlas_rgba` 生成 128×64 图集；`clamp_tile_px`（16–48）/ `zoom_step` / `viewport_half_extents` / `screen_pixel_to_cell` / `center_for_zoom_anchor` 等缩放换算；`draw_slice_with_visual`（`draw_slice_with_fog` / `draw_slice_with_marker` 委托之并传 `None`）按 `FogParams`、`WorldLight`（30 分钟余弦昼夜 `day_night_factor` × 世界亮度，只作用地形与雾色）与裂纹 `cracks` 画地形线性/对数/二次雾化 + 可分离高斯模糊 + 非本层统一 `OFF_PLANE_SHADE = 0.55` 变暗 + 平面层剖开外缘 3–4px 材质色向黑渐暗 + 挖掘裂纹 + 玩家碰撞体恒黄实心（`player: Option<[f32; 3]>` 为足底中心世界坐标），`draw_outline_hatched` / `draw_outline_marked` 画选中框斜线与跨平面 `+`，`draw_drop_icon_px` 画掉落物。参数与决策见 `docs/decisions-render-fog.md`、`docs/decisions-settings-zoom.md`、`docs/decisions-round6.md` 与 `docs/decisions-round7.md`。
+- **render_wgpu**：`FrameBuffer`（CPU 像素缓冲 + `softbuffer` 呈现）与 `TileInstance`（32 字节实例，面向后续 wgpu instanced 绘制）；默认加载内嵌 Anima AI 材质图集 `assets/atlas_anima_128x128.rgba`（8×8×16px，`VOXEL_ATLAS_RGBA` 可覆盖；旧程序化图集保留为 `build_atlas_rgba_procedural()`）；`clamp_tile_px`（16–48）/ `zoom_step` / `viewport_half_extents` / `screen_pixel_to_cell` / `center_for_zoom_anchor` 等缩放换算；`draw_slice_with_visual`（`draw_slice_with_fog` / `draw_slice_with_marker` 委托之并传 `None`）按 `FogParams`、`WorldLight`（30 分钟余弦昼夜 `day_night_factor` × 世界亮度，只作用地形与雾色）与裂纹 `cracks` 画地形线性/对数/二次雾化 + 可分离高斯模糊 + 非本层统一 `OFF_PLANE_SHADE = 0.55` 变暗 + 左上光源 1px 倒角（`BEVEL_*`，同 `BlockId` 同 `depth` 相邻格合并去接缝）+ 平面层剖开外缘 3–4px 材质色向黑渐暗 + 挖掘裂纹 + 玩家碰撞体恒黄实心（`player: Option<[f32; 3]>` 为足底中心世界坐标），`draw_outline_hatched` / `draw_outline_marked` 画选中框斜线与跨平面 `+`，`draw_drop_icon_px` 画掉落物。参数与决策见 `docs/decisions-render-fog.md`、`docs/decisions-settings-zoom.md`、`docs/decisions-round6.md`、`docs/decisions-round7.md` 与 `UPDATE.md`。
 - **platform**：`Action` 枚举（移动/跳跃/挖放/切模式/旋转/缩放选格/背包/暂停）、`merge_input`（上升沿检测）、`FrameClock`（60Hz 累加，最多追 5 步）。
 - **ui**：`compute_hud(w, h, touch)` 给出快捷栏、模式指示与触控区的布局矩形。
 - **game**：`Game` 持有世界、相机、物理、背包、掉落物、流式管理器；`tick_dt` 为固定步进主循环；`drop.rs` 掉落物物理与拾取；`hud.rs` 快捷栏/背包像素绘制与命中检测（含 `*_with_scale` 独立 GUI 缩放）；`settings.rs` / `settings_ui.rs` 设置持久化与菜单；`i18n.rs` / `cjk_font.rs` 中英双语与内置 12×12 中文点阵字库；`inventory.rs` 槽位操作；`main.rs` 是 winit 事件循环、输入映射与 softbuffer 呈现（Windows 下 `windows_subsystem = "windows"` 无控制台）。
