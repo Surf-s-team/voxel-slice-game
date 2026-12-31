@@ -10,7 +10,9 @@
 //!    距离从暴露边界格（`dist = 0`）逐格向内变黑（`cutout_depth_shade`，第 5 格 `dist >= 4`
 //!    起 RGB = 0，完全不可见），不再使用像素级 `cutout_fade_px` 外缘渐暗；
 //!    水平俯视的 `depth == 0` 实心块（第九轮 D3 后是玩家当前格层）按材质原色 + 倒角绘制，
-//!    不参与向内变黑；平面层透明块（水/梯/树苗/浆果丛）按图集绘制（水为半透明蓝，叠加于后方地形）；
+//!    不参与向内变黑；剖开层实心块**一律按邻接关系画倒角**（第十轮修正：取消
+//!    `dist == 0` 暴露边界格不画倒角的旧规则，贴空气的地表顶面/地形断口同样有受光/背光倒角）；
+//!    平面层透明块（水/梯/树苗/浆果丛）按图集绘制（水为半透明蓝，叠加于后方地形）；
 //! 2. 凡 `ray_depth != 0` 的采样面统一乘 `OFF_PLANE_SHADE = 0.55`（第七轮 D1，取消分层阶梯与
 //!    深度等高线），再按纵深 d 做雾化（D7 默认二次缓起 `Quad`，颜色向浅灰淡出，
 //!    可选 `FogCurve::{Linear, Log, Quad}` 与 `FogParams` 覆盖），透明块同样参与；
@@ -77,8 +79,9 @@ pub fn cutout_fade_px(tile_px: u32) -> f32 {
 }
 
 /// D2/D4：剖开层实心块按平面内曼哈顿距离向内逐格变黑的系数。
-/// `dist = 0` 为暴露边界格（保留原材质色 1.0），向内 `dist = 1..=3` 按
-/// `[0.75, 0.5, 0.25]` 递减，`dist >= 4`（第 5 格及更深）为 0.0（RGB = 0，完全不可见）。
+/// `dist = 0` 为暴露边界格（保留原材质色 1.0，并叠加 1px 倒角——第十轮起不再豁免倒角），
+/// 向内 `dist = 1..=3` 按 `[0.75, 0.5, 0.25]` 递减，`dist >= 4`（第 5 格及更深）为 0.0
+/// （RGB = 0，完全不可见）。
 #[inline]
 pub fn cutout_depth_shade(dist: u32) -> f32 {
     const CUTOUT_DEPTH_COEFFS: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
@@ -814,6 +817,8 @@ impl FrameBuffer {
     /// 1. 每格取 `camera.sample` 的命中块。仅**垂直侧视** `depth == 0` 且 `is_solid()` 的实心块被剖开：
     ///    从暴露边界格（平面内四邻非实心剖开块，曼哈顿距离 `dist = 0`）起按
     ///    `cutout_depth_shade(dist)` 逐格向内变黑，第 5 格（`dist >= 4`）起完全黑不可见；
+    ///    剖开层实心块无论 `dist` 是否为 0 都按邻接关系画倒角（第十轮修正：邻格第一命中
+    ///    `is_solid()` 则合并，否则露边画倒角）；
     ///    **水平俯视**的 `d=0` 本层即玩家脚下支撑层，其 `+Y` 为空气（本身就是顶面），
     ///    故不参与向内变黑，按图集原色 + 倒角绘制（修复记录 `docs/decisions-round8-fix.md` D1）；
     ///    `d=0` 的透明块（水/梯/树苗/浆果丛）按图集绘制（水以半透明蓝叠加于后方地形）；
@@ -973,26 +978,26 @@ impl FrameBuffer {
                         let t = s.tile as u32 % (ATLAS_COLS * ATLAS_ROWS);
                         let px = (t % ATLAS_COLS) as usize * TILE_PX as usize;
                         let py = (t / ATLAS_COLS) as usize * TILE_PX as usize;
-                        // 剖开层暴露边界格（dist=0）保留纯材质色，不画倒角（既有规则保留）；
-                        // 向内 dist>=1 的格按第九轮 D2 合并语义：某侧邻居屏幕格的第一命中方块
-                        // `is_solid()` 为真 → 该侧合并；否则（空气/无命中/非 solid/视口外）露边画倒角。
-                        let (top_open, bottom_open, left_open, right_open) =
-                            if cutout_dist[idx] == 0 {
-                                (false, false, false, false)
-                            } else {
-                                let same_cutout = |dx: i32, dy: i32| -> bool {
-                                    let nx = sx as i32 + dx;
-                                    let ny = sy as i32 + dy;
-                                    if nx < 0 || nx >= cols as i32 || ny < 0 || ny >= rows as i32 {
-                                        return false;
-                                    }
-                                    hits[ny as usize * cols + nx as usize]
-                                        .as_ref()
-                                        .is_some_and(|h| h.block.is_solid())
-                                };
-                                (!same_cutout(0, -1), !same_cutout(0, 1),
-                                 !same_cutout(-1, 0), !same_cutout(1, 0))
-                            };
+                        // 剖开层实心块一律按邻接关系画倒角（第十轮修正：取消「暴露边界格不画倒角」的旧规则）：
+                        // 某侧邻居屏幕格的第一命中方块 `is_solid()` 为真 → 该侧合并；
+                        // 否则（空气/无命中/非 solid/视口外）该侧露边画倒角。
+                        // 这样剖开地面贴着空气（地表顶面、地形断口）的一侧也会显示受光/背光倒角。
+                        let same_cutout = |dx: i32, dy: i32| -> bool {
+                            let nx = sx as i32 + dx;
+                            let ny = sy as i32 + dy;
+                            if nx < 0 || nx >= cols as i32 || ny < 0 || ny >= rows as i32 {
+                                return false;
+                            }
+                            hits[ny as usize * cols + nx as usize]
+                                .as_ref()
+                                .is_some_and(|h| h.block.is_solid())
+                        };
+                        let (top_open, bottom_open, left_open, right_open) = (
+                            !same_cutout(0, -1),
+                            !same_cutout(0, 1),
+                            !same_cutout(-1, 0),
+                            !same_cutout(1, 0),
+                        );
                         for dy in 0..tile {
                             let ay = dy * TILE_PX as usize / tile;
                             for dx in 0..tile {
@@ -2188,14 +2193,15 @@ mod tests {
                 && water_edge[2] <= expected_water_edge[2] + 2,
             "d=0 transparent block has no bright cutout edge beyond bevel, got {water_edge:?} max {expected_water_edge:?}"
         );
-        // 相邻实心剖开块朝水的一侧是暴露边界格 dist=0：整格材质色带倒角，不提亮。
+        // 相邻实心剖开块朝水的一侧：水不是实心 → 露边画倒角（第十轮修正：取消 dist==0 不画倒角的旧规则），
+        // 右缘整列（ay=8 处不受上下角影响）取背光系数 BEVEL_SHADOW。
         let [pu, pv] = cam.world_to_plane(-1, 6, 0).unwrap();
         let pcell = cam.plane_to_screen_cell(pu, pv, 8, 6);
         let plank_edge = atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 15, 8);
         assert_eq!(
             fb_px(&fb, pcell[0] as usize * t + t - 1, pcell[1] as usize * t + t / 2),
-            plank_edge,
-            "solid cutout boundary cell facing water keeps pure atlas color"
+            tinted(plank_edge, BEVEL_SHADOW),
+            "solid cutout boundary cell facing water shows shadowed bevel"
         );
     }
 
@@ -2430,7 +2436,7 @@ mod tests {
             let i = dist[sy * 16 + sx];
             let open = [(0i32, -1i32), (0, 1), (-1, 0), (1, 0)]
                 .map(|(dx, dy)| !same_cutout_at(sx as i32 + dx, sy as i32 + dy));
-            let open = if i == 0 { [false; 4] } else { open };
+            // 第十轮修正：剖开层不再对 dist==0 的暴露边界格整体取消倒角——露边侧一律画倒角。
             for dy in (0..t).step_by(8) {
                 for dx in (0..t).step_by(8) {
                     let want = expected_cutout_px(
@@ -2445,6 +2451,23 @@ mod tests {
                     );
                 }
             }
+        }
+        // 暴露边界格 x=5 右邻空气：最右一列像素应带背光倒角（BEVEL_SHADOW），不再是纯材质色。
+        {
+            let (sx, sy) = cell_of(5, -6);
+            let right = expected_cutout_px(&atlas, tile, t - 1, t / 2, MIN_TILE_PX, 0, false, true, false, false);
+            assert_eq!(
+                fb_px(&fb, sx as usize * t + t - 1, sy as usize * t + t / 2),
+                right,
+                "cutout boundary cell facing air keeps its right shadow bevel"
+            );
+            // 同一格最左列（邻格 x=4 仍为实心剖开块）合并，无左倒角，回到纯材质色。
+            let left = expected_cutout_px(&atlas, tile, 0, t / 2, MIN_TILE_PX, 0, false, false, false, false);
+            assert_eq!(
+                fb_px(&fb, sx as usize * t, sy as usize * t + t / 2),
+                left,
+                "cutout boundary cell merged with inner solid neighbor has no left bevel"
+            );
         }
         // dist=0/1/2/3/4 的逐格系数与定义精确一致，第 5 格（dist>=4）全黑。
         assert_eq!(cutout_depth_shade(0), 1.0);

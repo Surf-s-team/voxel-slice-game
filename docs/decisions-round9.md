@@ -32,7 +32,7 @@
 - 倒角（bevel：`BEVEL_HIGHLIGHT=1.18` / `BEVEL_SHADOW=0.72` / `BEVEL_CORNER_HIGHLIGHT=1.30` / `BEVEL_CORNER_SHADOW=0.58`）就是「边缘材质」。
 - 新规则：绘制某屏幕格时，某一侧邻居屏幕格当前显示的方块（`hits[ni]` 的第一命中 `sample.block`）`is_solid()` 为真 → 该侧不画倒角（视为连成一体）；否则（空气/无命中/水/梯/树苗/浆果丛/视口外）→ 该侧露边，画倒角。
 - 不再要求「同 BlockId 且同 depth」；同种/异种、同深度/异深度均按 `is_solid()` 合并。
-- 适用于所有绘制路径：垂直剖开层（`layer_cutout` 路径的 `same_cutout` 改为 `hits[ni]` 为 solid；仍保留 `cutout_dist==0` 暴露边界格不画倒角的既有规则）、水平本层实心、`d>0` 雾化实心、以及透明块（邻居 solid 时同样合并）。
+- 适用于所有绘制路径：垂直剖开层（`layer_cutout` 路径的 `same_cutout` 改为 `hits[ni]` 为 solid）、水平本层实心、`d>0` 雾化实心、以及透明块（邻居 solid 时同样合并）。~~仍保留 `cutout_dist==0` 暴露边界格不画倒角的既有规则~~ → **第十轮已取消该豁免**（见 `docs/decisions-round10.md`）：剖开层一律按邻接关系画倒角。
 - 注意：`is_solid()` = 非 Air/Water/Ladder/Sapling/BerryBush；树苗/浆果丛/树叶中的非 solid 项按 `core_world::BlockId::is_solid` 定义。
 
 ### D3 玩家一格高 + 操作/投影起点 = 玩家当前平面（用户选「画满 1.0 格」「y=player[1]」「plane_only 严格」）
@@ -64,7 +64,7 @@
 | 玩家自己所在列 | 水平本层格 `[0,6,0]` 与玩家重叠 → 右半红（`PlayerOverlap`）；邻列 `[1,6,0]` 右半绿（放置成功） |
 | 双半图标（单测） | 32/48/64 px 三档 × `(mine_ok, place_ok)` 四种组合：左半非透明像素 = `[90,230,120]`（绿）/ `[240,70,70]`（红），右半同规则；左右掩码形状不同（锤子 vs 小方块）；四角透明、无外框；越界 `sx/sy` 裁剪不 panic |
 | 双半图标（实机） | `VOXEL_M0_DEMO=1` + `VOXEL_NO_LOAD=1` + `VOXEL_CAPTURE_CURSOR=600,360`（tile 48 px）：水平帧红锤子 `x∈[578,593], y∈[342,377]`（225 px）+ 绿方块 `x∈[605,619], y∈[345,374]`（450 px），位于光标格左/右两半；光标落在玩家列（480,288）时两半全红且被黄色玩家块遮住一部分；垂直帧光标落在 `(528,288)` 命中空气/不可放 → 两半全红 `x∈[578,619], y∈[342,377]`（675 px） |
-| 相邻合并 | `hits[ni]` 第一命中 `is_solid()` 即该侧不画倒角：`[Stone][Stone][Plank]` 同种/异种实心相邻合并；石头 `y=1 depth=2` 与木板 `y=2 depth=1` 跨深度仍合并；`[Stone][Ladder]` 非实心邻居不合并（梯子右侧空气仍 `BEVEL_SHADOW`）；垂直剖开层 `same_cutout` 同判据，`cutout_dist == 0` 暴露边界格仍不画倒角 |
+| 相邻合并 | `hits[ni]` 第一命中 `is_solid()` 即该侧不画倒角：`[Stone][Stone][Plank]` 同种/异种实心相邻合并；石头 `y=1 depth=2` 与木板 `y=2 depth=1` 跨深度仍合并；`[Stone][Ladder]` 非实心邻居不合并（梯子右侧空气仍 `BEVEL_SHADOW`）；垂直剖开层 `same_cutout` 同判据（~~`cutout_dist == 0` 暴露边界格仍不画倒角~~ → 第十轮已取消豁免，见 `docs/decisions-round10.md`） |
 | 垂直玩家矩形 | `PLAYER_HEIGHT = 1.0` 不减 eps：玩家 `py = 6`、`tile_px = 32`、`center v = -8` 时矩形 `y∈[224, 255]`（顶 `-(6+1) → 7`，脚底 `-6 → 8`，`y=223` 非黄）；实机垂直帧黄色矩形 `x∈[490,517]`（28 px ≈ 0.6×48）、`y∈[336,383]`（48 px = 1.0×48） |
 | 实机截图 | `shots/tmp-run9/`（水平帧 3/8、垂直帧 41，960×576）；设置面板 `shots/tmp-run9-settings/m1-horizontal-3.png` 排版正常；均被 `.gitignore` 忽略，未入库 |
 | 新增测试 | `render_wgpu`：`selection_glyphs_paint_hammer_left_and_cube_right_in_four_state_combinations`、`selection_glyphs_are_different_shapes_and_clip_at_edges`（+2，共 33）；`game` 72 项全部通过（含 `screen_selection_state` 与 `mine_screen_cell`/`place_screen_cell` 同源校准） |
