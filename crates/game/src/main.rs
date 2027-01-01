@@ -351,6 +351,10 @@ fn main() {
                     }
                     if mouse_pos.is_some() && !settings_open {
                         let (sx, sy) = pointer_cell(mouse_pos, tile_px, &buffer);
+                        // 当前层轮廓（2027-01-02 用户反馈）：连续外边缘 + 鼠标方格框，
+                        // 与 draw_slice_with_visual 第 1 步采样格网同源（buffer.last_hits）。
+                        let hits = buffer.last_hits.clone();
+                        buffer.draw_layer_outline(&hits, buffer.last_cols, buffer.last_rows, sx, sy, |s| s.block.is_solid());
                         // 选中光标（第九轮 D1）：左半格小锤子（绿=可破坏/红=不可破坏），
                         // 右半格小方块（绿=可放置/红=不可放置）；与左键挖掘/右键放置完全同源。
                         let (mine_ok, place_ok) = g.screen_selection_state(sx, sy, half_w, half_h, shift_down);

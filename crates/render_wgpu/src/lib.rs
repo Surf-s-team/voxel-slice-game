@@ -94,6 +94,8 @@ pub fn sky_light_shade(level: u8) -> f32 {
 /// （`game` 侧只返回 `(mine_ok, place_ok)` 状态布尔值，颜色只在渲染层定义一份。）
 pub const GLYPH_GREEN: [u8; 3] = [90, 230, 120];
 pub const GLYPH_RED: [u8; 3] = [240, 70, 70];
+/// 当前层轮廓单色（2027-01-02 用户反馈：连续外边缘 + 鼠标方格框统一亮白，屏幕叠层不受光照影响）。
+pub const OUTLINE_COLOR: [u8; 3] = [235, 240, 245];
 /// 左半格小锤子的 16×16 归一化掩码（bit i = 第 i 列，行 0 在上）。
 /// 锤头横放于左上（列 4..=11、行 2..=5），柄从锤头中部向右下斜伸到右下（行 6..=13）。
 const HAMMER_MASK: [u16; 16] = [
@@ -624,6 +626,11 @@ pub struct FrameBuffer {
     pub height: u32,
     pub tile_px: u32,
     pub rgb: Vec<u8>,
+    /// 最近一次 `draw_slice_with_visual` 第 1 步采出的格网（行优先 cols×rows），
+    /// 供 `draw_layer_outline` 直接复用，保证轮廓与地形采样完全同源。
+    pub last_hits: Vec<Option<core_slice::Sample>>,
+    pub last_cols: i32,
+    pub last_rows: i32,
 }
 
 impl FrameBuffer {
@@ -638,6 +645,9 @@ impl FrameBuffer {
             height,
             tile_px,
             rgb: vec![0; width as usize * height as usize * 3],
+            last_hits: Vec::new(),
+            last_cols: 0,
+            last_rows: 0,
         }
     }
 
@@ -770,6 +780,10 @@ impl FrameBuffer {
                 hits.push(camera.sample(world, u, v));
             }
         }
+        // 留存第 1 步格网供 `draw_layer_outline` 复用（与地形采样同源，见结构体字段注释）。
+        self.last_hits = hits.clone();
+        self.last_cols = cols as i32;
+        self.last_rows = rows as i32;
 
         // 第 1.5 步：平面层透明水下面的第一命中（d≥1）作为水的底色，提前收集，
         // 既供第 2 步叠色，也供倒角判邻（水下的地形同样要按自己的邻居决定是否合并）。
@@ -1151,6 +1165,125 @@ impl FrameBuffer {
                 };
                 let o = (y * w + x) * 3;
                 self.rgb[o..o + 3].copy_from_slice(&color);
+            }
+        }
+    }
+
+    /// 当前层轮廓（2027-01-02 用户反馈三点后新增）：
+    /// 1) 沿当前操作层的实心格画**连续外边缘**——只描实心区域与空气的边界（含四角对角缝），
+    ///    实心邻格一律合并、绝不描内部缝；
+    /// 2) 在鼠标所在屏幕格画一个**鼠标方格框**（空心 1px 矩形，无填充）。
+    /// 两者统一单色 `OUTLINE_COLOR`（亮白 [235,240,245]），覆盖写入像素（语义：屏幕叠层，不受世界光照影响）。
+    ///
+    /// `hits` 是 `draw_slice_with_visual` 第 1 步采出的格网（行优先 cols×rows）；
+    /// `(sx, sy)` 是 `draw_selection_glyphs` 同款屏幕格坐标（pointer_cell 结果）。
+    /// `hit_solid` 是与 `hits` 等长的判定闭包（返回该格是否画进实心区域）。
+    pub fn draw_layer_outline(
+        &mut self,
+        hits: &[Option<core_slice::Sample>],
+        cols: i32,
+        rows: i32,
+        sx: i32,
+        sy: i32,
+        hit_solid: impl Fn(&core_slice::Sample) -> bool,
+    ) {
+        let cols = cols.max(0) as usize;
+        let rows = rows.max(0) as usize;
+        if cols == 0 || rows == 0 || hits.len() < cols * rows {
+            return;
+        }
+        let tile = self.tile_px as usize;
+        if tile == 0 {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let solid_at = |cx: usize, cy: usize| -> bool {
+            hits[cy * cols + cx].as_ref().map(&hit_solid).unwrap_or(false)
+        };
+        // 边缘宽度：1px 已足够清晰；zoom 64 时可到 2px（与倒角宽度量级一致）。
+        let edge = (tile / 32).clamp(1, 2) as usize;
+        // 鼠标方格框：空心 1px 矩形。
+        if sx >= 0 && sy >= 0 {
+            let x0 = sx as usize * tile;
+            let y0 = sy as usize * tile;
+            for d in 0..tile {
+                for (px, py) in [(x0 + d, y0), (x0 + d, y0 + tile - 1), (x0, y0 + d), (x0 + tile - 1, y0 + d)] {
+                    if px < w && py < h {
+                        let o = (py * w + px) * 3;
+                        self.rgb[o..o + 3].copy_from_slice(&OUTLINE_COLOR);
+                    }
+                }
+            }
+        }
+        // 连续外边缘：对每个实心格，检查 4 邻 + 4 对角；邻/对角为空气（或界外）→ 在对应边缘条画 OUTLINE_COLOR。
+        // 对角缝特例：正邻都是实心但对角是空气 → 在该角 1~edge px 方块补笔（八连通外轮廓不断线）。
+        for cy in 0..rows {
+            for cx in 0..cols {
+                if !solid_at(cx, cy) {
+                    continue;
+                }
+                let x0 = cx * tile;
+                let y0 = cy * tile;
+                let up = cy > 0 && solid_at(cx, cy - 1);
+                let down = cy + 1 < rows && solid_at(cx, cy + 1);
+                let left = cx > 0 && solid_at(cx - 1, cy);
+                let right = cx + 1 < cols && solid_at(cx + 1, cy);
+                let up_left = up && left && cy > 0 && cx > 0 && solid_at(cx - 1, cy - 1);
+                let up_right = up && right && cy > 0 && cx + 1 < cols && solid_at(cx + 1, cy - 1);
+                let down_left = down && left && cy + 1 < rows && cx > 0 && solid_at(cx - 1, cy + 1);
+                let down_right = down && right && cy + 1 < rows && cx + 1 < cols && solid_at(cx + 1, cy + 1);
+                let paint = |fb: &mut Self, px: usize, py: usize| {
+                    if px < fb.width as usize && py < fb.height as usize {
+                        let o = (py * fb.width as usize + px) * 3;
+                        fb.rgb[o..o + 3].copy_from_slice(&OUTLINE_COLOR);
+                    }
+                };
+                if !up {
+                    for i in 0..edge {
+                        for x in 0..tile {
+                            paint(self, x0 + x, y0 + i);
+                        }
+                    }
+                }
+                if !down {
+                    for i in 0..edge {
+                        for x in 0..tile {
+                            paint(self, x0 + x, y0 + tile - 1 - i);
+                        }
+                    }
+                }
+                if !left {
+                    for i in 0..edge {
+                        for y in 0..tile {
+                            paint(self, x0 + i, y0 + y);
+                        }
+                    }
+                }
+                if !right {
+                    for i in 0..edge {
+                        for y in 0..tile {
+                            paint(self, x0 + tile - 1 - i, y0 + y);
+                        }
+                    }
+                }
+                // 对角缝补笔：正邻全实心但对角是空气（八连通缺口）。
+                for (dx, dy, seam) in [
+                    (0usize, 0usize, !up_left && up && left),
+                    (tile - 1, 0, !up_right && up && right),
+                    (0, tile - 1, !down_left && down && left),
+                    (tile - 1, tile - 1, !down_right && down && right),
+                ] {
+                    if seam {
+                        for a in 0..edge {
+                            for b in 0..edge {
+                                let px = if dx == 0 { x0 + a } else { x0 + tile - 1 - a };
+                                let py = if dy == 0 { y0 + b } else { y0 + tile - 1 - b };
+                                paint(self, px, py);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

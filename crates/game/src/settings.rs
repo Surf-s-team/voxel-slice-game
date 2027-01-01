@@ -327,6 +327,7 @@ pub struct Settings {
     pub zoom_px: u32,
     pub auto_step: bool,
     pub plane_only: bool,
+    pub layer_outline: bool,
     pub day_night_enabled: bool,
     pub world_brightness: f32,
     pub bindings: Bindings,
@@ -346,6 +347,7 @@ impl Default for Settings {
             zoom_px: DEFAULT_ZOOM_PX,
             auto_step: true,
             plane_only: true,
+            layer_outline: false,
             day_night_enabled: true,
             world_brightness: DEFAULT_WORLD_BRIGHTNESS,
             bindings: Bindings::default(),
@@ -520,6 +522,11 @@ impl Settings {
                             out.plane_only = b;
                         }
                     }
+                    "layer_outline" => {
+                        if let Some(b) = parse_bool(val) {
+                            out.layer_outline = b;
+                        }
+                    }
                     "day_night_enabled" => {
                         if let Some(b) = parse_bool(val) {
                             out.day_night_enabled = b;
@@ -571,6 +578,8 @@ impl Settings {
         s.push_str(&format!("auto_step = {}\n\n", self.auto_step));
         s.push_str("# 平面操作与昼夜/亮度调节\n");
         s.push_str(&format!("plane_only = {}\n", self.plane_only));
+        s.push_str("# 当前层轮廓显示（描当前操作层方块的连续外边缘 + 鼠标方格框）\n");
+        s.push_str(&format!("layer_outline = {}\n", self.layer_outline));
         s.push_str(&format!("day_night_enabled = {}\n", self.day_night_enabled));
         s.push_str(&format!("world_brightness = {}\n\n", fmt_f32(Self::clamp_world_brightness(self.world_brightness))));
         s.push_str("[load]\n");
@@ -770,6 +779,7 @@ mod tests {
         assert_eq!(s.language, Language::Zh);
         assert!(s.auto_step);
         assert!(s.plane_only, "默认仅本平面操作");
+        assert!(!s.layer_outline, "默认关闭当前层轮廓");
         assert!(s.day_night_enabled, "默认开启 30 分钟昼夜周期");
         assert_eq!(s.world_brightness, 1.0, "默认世界亮度 1.0");
         assert_eq!(WORLD_BRIGHTNESS_MIN, 0.5);
@@ -817,6 +827,7 @@ mod tests {
         s.zoom_px = 64;
         s.auto_step = false;
         s.plane_only = false;
+        s.layer_outline = true;
         s.day_night_enabled = false;
         s.world_brightness = 1.7;
         assert!(s.bind(BindingId::Jump, "KeyJ"));
@@ -827,6 +838,7 @@ mod tests {
             assert!(text.contains(section), "missing section {section}");
         }
         assert!(text.contains("plane_only = false"), "missing plane_only key");
+        assert!(text.contains("layer_outline = true"), "missing layer_outline key");
         assert!(text.contains("day_night_enabled = false"), "missing day_night_enabled key");
         assert!(text.contains("world_brightness = 1.7"), "missing world_brightness key");
         assert!(text.contains("zoom_px = 64"), "missing zoom_px key");
@@ -843,6 +855,7 @@ mod tests {
         assert_eq!(loaded.zoom_px, s.zoom_px);
         assert_eq!(loaded.auto_step, s.auto_step);
         assert_eq!(loaded.plane_only, s.plane_only);
+        assert_eq!(loaded.layer_outline, s.layer_outline);
         assert_eq!(loaded.day_night_enabled, s.day_night_enabled);
         assert_eq!(loaded.world_brightness, s.world_brightness);
         assert_eq!(loaded.bindings, s.bindings);
@@ -893,6 +906,7 @@ mod tests {
         assert_eq!(s.zoom_px, 48, "missing zoom_px falls back to default 48");
         assert!(s.auto_step, "invalid auto_step falls back");
         assert!(s.plane_only, "旧配置缺 plane_only 回退默认");
+        assert!(!s.layer_outline, "旧配置缺 layer_outline 回退默认关闭");
         assert!(s.day_night_enabled, "旧配置缺 day_night_enabled 回退默认");
         assert_eq!(s.world_brightness, 1.0, "旧配置缺 world_brightness 回退默认");
         assert_eq!(s.bindings, Bindings::default(), "missing bindings fall back");
@@ -917,11 +931,13 @@ mod tests {
         let invalid = concat!(
             "[gameplay]\n",
             "plane_only = \"maybe\"\n",
+            "layer_outline = \"maybe\"\n",
             "day_night_enabled = 2\n",
             "world_brightness = -3.0\n",
         );
         let s = Settings::from_toml(invalid);
         assert!(s.plane_only, "非法 plane_only 单项回退");
+        assert!(!s.layer_outline, "非法 layer_outline 单项回退");
         assert!(s.day_night_enabled, "非法 day_night_enabled 单项回退");
         assert_eq!(s.world_brightness, 0.5, "非法 world_brightness 夹到下限");
 
