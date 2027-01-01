@@ -322,30 +322,27 @@ fn main() {
                     // 掉落物以缩小像素图标叠加在两种切片视图中
                     let horizontal = g.camera.mode == core_slice::SliceMode::Horizontal;
                     for d in &g.drops {
-                        let [x, y, z] = [
-                            d.pos[0].floor() as i32,
-                            d.pos[1].floor() as i32,
-                            d.pos[2].floor() as i32,
-                        ];
-                        let plane = match g.camera.mode {
-                            core_slice::SliceMode::Horizontal => {
-                                let cell = g.camera.world_to_plane(x, y, z);
-                                cell.map(|[u, v]| [u, v - 1])
-                            }
+                        // 连续坐标投影：掉落物随物理位置平滑移动，不再按整格吸附。
+                        // 水平：v 在垂直平面坐标上取 -world_y，掉落物略高于地面一格（v-1）；
+                        // 垂直：加上下浮动 bob。所有投影均为线性映射，可对 f32 直接取值。
+                        let (u, v) = match g.camera.mode {
+                            core_slice::SliceMode::Horizontal => (d.pos[0], d.pos[2] - 1.0),
                             core_slice::SliceMode::Vertical => {
                                 let bob = (d.age * 3.0).sin() * 0.18 + 0.18;
-                                g.camera.world_to_plane(x, (d.pos[1] + bob).floor() as i32, z)
-                                    .or_else(|| g.camera.world_to_plane(x, y, z))
+                                match g.camera.facing {
+                                    core_slice::Facing::South => (d.pos[0], -(d.pos[1] + bob)),
+                                    core_slice::Facing::West => (d.pos[2], -(d.pos[1] + bob)),
+                                }
                             }
                         };
-                        let Some([u, v]) = plane else { continue };
-                        let [sx, sy] = g.camera.plane_to_screen_cell(u, v, half_w, half_h);
-                        if sx < 0 || sy < 0 || sx >= half_w * 2 || sy >= half_h * 2 {
+                        let [sf, vf] = g.camera.plane_to_screen_cell_f(u, v, half_w, half_h);
+                        let (sx_f, sy_f) = (sf - 0.5, vf - 0.5); // 图标以格中心为锚
+                        if sx_f < -1.0 || sy_f < -1.0 || sx_f >= half_w as f32 * 2.0 || sy_f >= half_h as f32 * 2.0 {
                             continue;
                         }
-                        buffer.draw_drop_icon_px(
-                            sx,
-                            sy,
+                        buffer.draw_drop_icon_at(
+                            sx_f,
+                            sy_f,
                             d.block.atlas_tile(horizontal),
                             &atlas,
                             horizontal,
@@ -545,14 +542,16 @@ fn sync_tile_px(
         return;
     }
     let (half_w, half_h) = view_half_extents(buffer).unwrap_or((1, 1));
-    g.camera.center = center_for_zoom_anchor(
-        g.camera.center,
+    let cf = center_for_zoom_anchor(
+        g.camera.center_f,
         half_w,
         half_h,
         (buffer.width as f64 / 2.0, buffer.height as f64 / 2.0),
         *tile_px,
         next,
     );
+    g.camera.center_f = cf;
+    g.camera.center = [cf[0].round() as i32, cf[1].round() as i32];
     *tile_px = next;
     window.set_title(&title(settings, *tile_px));
     sync_load_radius(g, settings, buffer);

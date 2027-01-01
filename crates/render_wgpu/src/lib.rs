@@ -586,17 +586,17 @@ pub fn cell_to_screen_pixel(sx: i32, sy: i32, tile_px: u32) -> (u32, u32) {
     (sx.saturating_mul(t).max(0) as u32, sy.saturating_mul(t).max(0) as u32)
 }
 
-/// 缩放时锚定某个像素点（通常是鼠标光标）：先换算到世界平面格，再用新缩放
-/// 让该格仍落在同一像素位置，从而保证视野/指向格不漂移。
-/// 返回新的相机中心平面格坐标。
+/// 缩放时锚定某个像素点：先换算到世界平面连续坐标，再用新缩放让该点仍落在
+/// 同一像素位置，从而保证视野/指向不漂移。返回新的相机中心连续坐标 `[f32;2]`；
+/// 调用方负责据此回写 `SliceCamera::center_f` 与四舍五入的 `center`。
 pub fn center_for_zoom_anchor(
-    center: [i32; 2],
+    center_f: [f32; 2],
     half_w: i32,
     half_h: i32,
     anchor_px: (f64, f64),
     old_tile_px: u32,
     new_tile_px: u32,
-) -> [i32; 2] {
+) -> [f32; 2] {
     let old_t = clamp_tile_px(old_tile_px) as f64;
     let new_tile_px = clamp_tile_px(new_tile_px);
     let new_t = new_tile_px as f64;
@@ -607,13 +607,13 @@ pub fn center_for_zoom_anchor(
         new_tile_px,
     );
     let (ax, ay) = anchor_px;
-    // 锚点像素所属的平面格 = center + floor(ax/old_t) - half_w
-    let u = center[0] as f64 + (ax / old_t).floor() - half_w as f64;
-    let v = center[1] as f64 + (ay / old_t).floor() - half_h as f64;
-    // 新中心让该格在新缩放下仍处于同一格像素位置
-    let cx = u + new_half_w as f64 - (ax / new_t).floor();
-    let cy = v + new_half_h as f64 - (ay / new_t).floor();
-    [cx.round() as i32, cy.round() as i32]
+    // 锚点像素对应的平面连续坐标 = center_f + ax/old_t - half_w（保留小数，不取整格）
+    let u = center_f[0] as f64 + ax / old_t - half_w as f64;
+    let v = center_f[1] as f64 + ay / old_t - half_h as f64;
+    // 新中心让该连续点在新缩放下仍处于同一像素位置
+    let cx = u + new_half_w as f64 - ax / new_t;
+    let cy = v + new_half_h as f64 - ay / new_t;
+    [cx as f32, cy as f32]
 }
 
 /// CPU 侧 2D 切片帧缓冲：与 GPU 管线使用同一套 atlas 与投影规则。
@@ -762,7 +762,10 @@ impl FrameBuffer {
         let mut hits: Vec<Option<core_slice::Sample>> = Vec::with_capacity(cols * rows);
         for sy in 0..rows {
             for sx in 0..cols {
-                let [u, v] = camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
+                // 相机中心取连续坐标 `center_f`：玩家在格内移动时画面平滑跟随，
+                // 采样仍在四舍五入后的整数平面格上进行（世界格本身离散）。
+                let [uf, vf] = camera.screen_cell_to_plane_f(sx as i32, sy as i32, half_w, half_h);
+                let (u, v) = (uf.round() as i32, vf.round() as i32);
                 hits.push(camera.sample(world, u, v));
             }
         }
@@ -778,8 +781,9 @@ impl FrameBuffer {
                         && !s.block.is_solid()
                         && s.block == core_world::BlockId::Water
                     {
-                        let [u, v] =
-                            camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
+                        let [uf, vf] =
+                            camera.screen_cell_to_plane_f(sx as i32, sy as i32, half_w, half_h);
+                        let (u, v) = (uf.round() as i32, vf.round() as i32);
                         bg_hits[idx] = deeper_hit(world, camera, u, v, 1);
                     }
                 }
@@ -1044,8 +1048,8 @@ impl FrameBuffer {
             let half = PLAYER_WIDTH * 0.5;
             let tile = tile_px as f32;
             // 平面坐标 u → 屏幕像素 x：u 所在格 k 的屏幕格为 k - center + view_half。
-            let u_to_px = |u: f32| -> f32 { (u - camera.center[0] as f32 + view_half_w as f32) * tile };
-            let v_to_px = |v: f32| -> f32 { (v - camera.center[1] as f32 + view_half_h as f32) * tile };
+            let u_to_px = |u: f32| -> f32 { (u - camera.center_f[0] + view_half_w as f32) * tile };
+            let v_to_px = |v: f32| -> f32 { (v - camera.center_f[1] + view_half_h as f32) * tile };
             let py = p[1];
             // 玩家在平面上的中心：水平取连续坐标 (p[0], p[2])；垂直水平轴取 p[0]（South）或 p[2]（West）。
             let (u_mid, v_mid, v_top, v_bot) = match camera.mode {
@@ -1198,6 +1202,25 @@ impl FrameBuffer {
                 }
             }
         }
+    }
+
+    /// 连续坐标版本：在屏幕连续位置 (px,py)（格单位，可为小数）中心叠加缩小图标。
+    /// 供掉落物随连续坐标平滑移动；绘制与 `draw_drop_icon_px` 相同，仅锚点改为
+    /// `floor(px*tile)` 的像素原点。
+    pub fn draw_drop_icon_at(
+        &mut self,
+        px: f32,
+        py: f32,
+        tile: u16,
+        atlas: &[u8],
+        horizontal: bool,
+        tile_px: i32,
+    ) {
+        let tile_px = tile_px.max(4) as usize;
+        let pad = ((tile_px - tile_px * 10 / 16) / 2) as i32;
+        let sx = (px * tile_px as f32).floor() as i32 - pad;
+        let sy = (py * tile_px as f32).floor() as i32 - pad;
+        self.draw_drop_icon_px(sx, sy, tile, atlas, horizontal, tile_px as i32);
     }
 
     pub fn to_ppm(&self) -> Vec<u8> {
@@ -1606,18 +1629,24 @@ mod tests {
     #[test]
     fn zoom_anchor_keeps_pointed_cell_stable() {
         let (half_w, half_h) = viewport_half_extents(960, 576, 32);
-        let center0 = [100, -40];
+        let center0 = [100.0f32, -40.0];
         let anchor = (320.0, 180.0);
-        let (ax, ay) = screen_pixel_to_cell(anchor.0, anchor.1, 32);
-        let plane0 = [center0[0] + ax - half_w, center0[1] + ay - half_h];
+        // 连续锚定：锚点像素对应的平面连续坐标在缩放前后保持不变。
+        let plane0 = [
+            center0[0] + anchor.0 as f32 / 32.0 - half_w as f32,
+            center0[1] + anchor.1 as f32 / 32.0 - half_h as f32,
+        ];
         let center1 = center_for_zoom_anchor(center0, half_w, half_h, anchor, 32, 48);
         let (half_w1, half_h1) = viewport_half_extents(960, 576, 48);
-        let (ax1, ay1) = screen_pixel_to_cell(anchor.0, anchor.1, 48);
-        let plane1 = [center1[0] + ax1 - half_w1, center1[1] + ay1 - half_h1];
-        assert_eq!(plane0, plane1);
+        let plane1 = [
+            center1[0] + anchor.0 as f32 / 48.0 - half_w1 as f32,
+            center1[1] + anchor.1 as f32 / 48.0 - half_h1 as f32,
+        ];
+        assert!((plane0[0] - plane1[0]).abs() < 1e-4, "u point drifted: {plane0:?} vs {plane1:?}");
+        assert!((plane0[1] - plane1[1]).abs() < 1e-4, "v point drifted: {plane0:?} vs {plane1:?}");
         // 再缩回默认档，中心回到原处
         let center2 = center_for_zoom_anchor(center1, half_w1, half_h1, anchor, 48, 32);
-        assert_eq!(center2, center0);
+        assert!((center2[0] - center0[0]).abs() < 1e-4 && (center2[1] - center0[1]).abs() < 1e-4);
     }
 
     #[test]
@@ -2451,6 +2480,7 @@ mod tests {
         let mut world = VoxelWorld::new();
         let mut cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
         cam.center[1] = -6; // 令玩家足底格 y=6 恰好落在屏幕中心格，便于核对上下边界
+        cam.center_f[1] = -6.0;
         let t = MIN_TILE_PX as usize;
         let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         let py = 6.0f32;

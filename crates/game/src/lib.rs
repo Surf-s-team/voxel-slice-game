@@ -697,7 +697,11 @@ impl Game {
     fn player_plane_cell(&self) -> [i32; 2] {
         match self.camera.mode {
             SliceMode::Horizontal => [self.camera.player[0], self.camera.player[2]],
-            SliceMode::Vertical => [self.camera.center[0], -(self.camera.player[1] + 1)],
+            // 垂直 u 取玩家水平轴坐标（与 center_f 的整数部分一致），避免依赖离散 center。
+            SliceMode::Vertical => match self.camera.facing {
+                Facing::South => [self.camera.player[0], -(self.camera.player[1] + 1)],
+                Facing::West => [self.camera.player[2], -(self.camera.player[1] + 1)],
+            },
         }
     }
 

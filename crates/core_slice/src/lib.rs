@@ -81,6 +81,9 @@ pub struct SliceCamera {
     pub player: [i32; 3],
     /// 屏幕中心对应的平面格坐标：水平 = [px, pz]；垂直 = [u_p, -(py+2)]（玩家头部的投影）
     pub center: [i32; 2],
+    /// 屏幕中心的连续平面坐标（浮点）：跟随玩家连续位置，渲染/拾取换算用它避免
+    /// 玩家在格内移动时的整格步进抖动。`center` 恒为其四舍五入（兼容旧 i32 消费方）。
+    pub center_f: [f32; 2],
     /// 玩家头顶是否被不透明方块覆盖（地下 / 山洞 / 建筑内），仅作提示信息。
     /// 仅在水平模式结合世界数据更新；垂面模式恒为 false。不改变任何采样结果。
     pub cave_mode: bool,
@@ -93,6 +96,7 @@ impl SliceCamera {
             facing: Facing::South,
             player,
             center: [player[0], player[2]],
+            center_f: [player[0] as f32, player[2] as f32],
             cave_mode: false,
         };
         cam.sync_to_player();
@@ -113,16 +117,18 @@ impl SliceCamera {
     pub fn sync_to_player(&mut self) {
         match self.mode {
             SliceMode::Horizontal => {
-                self.center = [self.player[0], self.player[2]];
+                self.center_f = [self.player[0] as f32, self.player[2] as f32];
             }
             SliceMode::Vertical => {
                 // 垂面屏幕坐标 v = -world_y，统一由 world_to_plane 求相机中心，
                 // 保证玩家头部始终落在屏幕正中且朝向翻转后不镜像错位。
-                self.center = self
+                let c = self
                     .world_to_plane(self.player[0], self.player[1] + 2, self.player[2])
                     .unwrap_or([self.player[0], -(self.player[1] + 2)]);
+                self.center_f = [c[0] as f32, c[1] as f32];
             }
         }
+        self.center = [self.center_f[0].round() as i32, self.center_f[1].round() as i32];
         self.cave_mode = false;
     }
 
@@ -326,8 +332,19 @@ impl SliceCamera {
         [self.center[0] + sx - half_w, self.center[1] + sy - half_h]
     }
 
+    /// 连续版本：屏幕格坐标 -> 平面格连续坐标（相机中心取 `center_f`）。
+    /// 玩家在格内移动时相机平滑跟随；渲染层与玩家标记用这套换算避免整格步进。
+    pub fn screen_cell_to_plane_f(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> [f32; 2] {
+        [self.center_f[0] + (sx - half_w) as f32, self.center_f[1] + (sy - half_h) as f32]
+    }
+
     pub fn plane_to_screen_cell(&self, u: i32, v: i32, half_w: i32, half_h: i32) -> [i32; 2] {
         [u - self.center[0] + half_w, v - self.center[1] + half_h]
+    }
+
+    /// 连续版本：平面连续坐标 -> 屏幕格坐标（浮点格位置；0..view 宽内，可为负）。
+    pub fn plane_to_screen_cell_f(&self, u: f32, v: f32, half_w: i32, half_h: i32) -> [f32; 2] {
+        [u - self.center_f[0] + half_w as f32, v - self.center_f[1] + half_h as f32]
     }
 
     /// 物理像素（相对视口左上角）-> 屏幕格坐标。
