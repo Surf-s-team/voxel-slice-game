@@ -1,5 +1,7 @@
 # 第九轮：双半选中图标 · 相邻实体去边缘 · 一格高玩家与当前平面
 
+> **历史决策（第十一轮已取代部分内容）**：本文件记录当时结论；与第十一轮（`docs/decisions-round11.md`）冲突之处以第十一轮为准——垂直剖开层向内变黑（`cutout_manhattan_distance` / `cutout_depth_shade`）已废弃、改由 MC 式天光 + 台阶侧壁带/接触 AO 承担；倒角合并只看邻格 `is_solid()`；旧 `draw_outline*`、`selection_color*`、程序化图集等 API 已删除。
+
 状态：**已定稿并落地**（用户 m09081 提出，m09284 弹选项确认）
 
 ## 背景

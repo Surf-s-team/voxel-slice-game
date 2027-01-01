@@ -13,14 +13,10 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 bytemuck = { version = "1", features = ["derive"] }
-wgpu = "24"
 winit = "0.29"
-rayon = "1"
-rkyv = "0.8"
 softbuffer = "0.4"
 
 [profile.dev]

@@ -308,7 +308,7 @@ fn main() {
                     }.clamped();
                     let cracks = g.mining_cracks();
                     buffer.draw_slice_with_visual(
-                        &g.world,
+                        &mut g.world,
                         &g.camera,
                         half_w,
                         half_h,
@@ -462,11 +462,8 @@ fn title(settings: &Settings, tile_px: u32) -> String {
 
 fn fog_params(settings: &Settings) -> render_wgpu::FogParams {
     render_wgpu::FogParams {
-        curve: match settings.fog_curve {
-            game::settings::FogCurve::Linear => render_wgpu::FogCurve::Linear,
-            game::settings::FogCurve::Log => render_wgpu::FogCurve::Log,
-            game::settings::FogCurve::Quad => render_wgpu::FogCurve::Quad,
-        },
+        // 第十一轮批 4：FogCurve 唯一定义在 render_wgpu，settings 直接复用，不再手工映射。
+        curve: settings.fog_curve,
         d_max: settings.fog_d_max,
         near: settings.fog_near,
         far: settings.fog_far,

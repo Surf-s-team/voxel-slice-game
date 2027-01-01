@@ -2,11 +2,21 @@
 //! 纯 CPU、无平台依赖、可编译到 wasm32-unknown-unknown。
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
 
 pub const CHUNK_SIZE: i32 = 16;
 pub const CHUNK_AREA: usize = (CHUNK_SIZE as usize) * (CHUNK_SIZE as usize);
 pub const CHUNK_VOLUME: usize = CHUNK_AREA * (CHUNK_SIZE as usize);
+
+/// MC 式天光最高亮度级（`render_wgpu::SKY_LIGHT_LEVELS`、`SKY_LIGHT_MAX` 一致）。
+pub const SKY_LIGHT_MAX: u8 = 15;
+/// 开放天空起始高度：地形只生成到 `y <= 31`，该高度及以上为天空。
+pub const SKY_OPEN_Y: i32 = 32;
+/// 进入 Water 格时的额外天光衰减级（每步 1 级基础衰减之外再扣 2 级）。
+pub const WATER_LIGHT_PENALTY: u8 = 2;
+/// 天光计算的高度上界（含）：`SKY_OPEN_Y` 之上留少量余量供天空列起始。
+const SKY_LIGHT_TOP: i32 = SKY_OPEN_Y + 16;
 
 /// 区块本地坐标 -> 稠密数组下标。顺序 y -> z -> x，使同一水平层连续。
 #[inline]
@@ -103,12 +113,12 @@ impl BlockId {
     #[inline]
     pub const fn hardness(self) -> f32 {
         match self {
-            Self::Air | Self::Bedrock => 0.0,
+            Self::Air | Self::Water | Self::Bedrock => 0.0,
             Self::Dirt | Self::Sand => 0.5,
             Self::Grass | Self::Wood | Self::Plank => 1.0,
             Self::Stone | Self::Cobble | Self::OreCoal => 2.0,
             Self::OreIron | Self::OreCopper => 2.5,
-            Self::Water | Self::Ladder | Self::Sapling | Self::Leaves | Self::BerryBush => 0.2,
+            Self::Ladder | Self::Sapling | Self::Leaves | Self::BerryBush => 0.2,
         }
     }
 
@@ -296,6 +306,10 @@ impl BuildHasher for FxBuild {
 #[derive(Default)]
 pub struct VoxelWorld {
     chunks: HashMap<ChunkPos, Chunk, FxBuild>,
+    /// 天光缓存：键为世界坐标，值为 0..=15；只存已加载区块内的非实心格。
+    sky_light_cache: HashMap<(i32, i32, i32), u8, FxBuild>,
+    /// 缓存是否已与当前区块内容同步；任何写入/插入/卸载都会置脏。
+    sky_light_dirty: bool,
 }
 
 impl VoxelWorld {
@@ -305,17 +319,23 @@ impl VoxelWorld {
 
     /// 取区块，不存在则创建空区块。
     pub fn ensure_chunk(&mut self, pos: ChunkPos) -> &mut Chunk {
+        self.sky_light_dirty = true;
         self.chunks.entry(pos).or_insert_with(|| Chunk::new(pos))
     }
 
     /// 插入一个区块（生成或读档），同位置覆盖。
     pub fn insert_chunk(&mut self, chunk: Chunk) {
         self.chunks.insert(chunk.pos, chunk);
+        self.sky_light_dirty = true;
     }
 
     /// 卸载区块，返回被移除的区块。
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<Chunk> {
-        self.chunks.remove(&pos)
+        let removed = self.chunks.remove(&pos);
+        if removed.is_some() {
+            self.sky_light_dirty = true;
+        }
+        removed
     }
 
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
@@ -350,12 +370,229 @@ impl VoxelWorld {
 
     #[inline]
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: BlockId) {
-        self.ensure_chunk(ChunkPos::from_world(x, y, z))
-            .set_local(local_coord(x), local_coord(y), local_coord(z), id);
+        let pos = ChunkPos::from_world(x, y, z);
+        let lx = local_coord(x);
+        let ly = local_coord(y);
+        let lz = local_coord(z);
+        let changed = match self.chunks.get_mut(&pos) {
+            Some(c) => {
+                let i = local_index(lx, ly, lz);
+                let old = c.blocks[i];
+                if old != id as u16 {
+                    c.blocks[i] = id as u16;
+                    c.dirty = true;
+                    c.modified = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                let mut c = Chunk::new(pos);
+                c.set_local(lx, ly, lz, id);
+                self.chunks.insert(pos, c);
+                true
+            }
+        };
+        if changed {
+            self.sky_light_dirty = true;
+        }
     }
 
     pub fn loaded_chunk_count(&self) -> usize {
         self.chunks.len()
+    }
+
+    /// 查询世界坐标的天光亮度 `0..=SKY_LIGHT_MAX`；缓存脏时懒刷新。
+    /// 未加载格按开放天空 15 处理；已加载非实心格返回六邻 BFS 天光，
+    /// 实心块取其六面暴露空气的最大受光（可见块顶恒为露天 15，剖开块在洞穴内变暗）。
+    #[inline]
+    pub fn sky_light(&mut self, x: i32, y: i32, z: i32) -> u8 {
+        if self.sky_light_dirty {
+            self.refresh_sky_light();
+        }
+        // 未加载格按开放天空 15 处理；不参与缓存，也不影响封闭洞穴内部。
+        if !self.contains_chunk(ChunkPos::from_world(x, y, z)) {
+            return SKY_LIGHT_MAX;
+        }
+        if !self.get_block(x, y, z).is_solid() {
+            return self
+                .sky_light_cache
+                .get(&(x, y, z))
+                .copied()
+                .unwrap_or(0);
+        }
+        let mut best = 0u8;
+        for (dx, dy, dz) in Self::NEIGHBORS {
+            let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+            if ny < 0 || ny > SKY_LIGHT_TOP {
+                continue;
+            }
+            if !self.contains_chunk(ChunkPos::from_world(nx, ny, nz)) {
+                continue;
+            }
+            if self.get_block(nx, ny, nz).is_solid() {
+                continue;
+            }
+            best = best.max(
+                self.sky_light_cache
+                    .get(&(nx, ny, nz))
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+        best
+    }
+
+    /// 重算天光 BFS 缓存；缓存干净时近零成本，可在每帧安全调用。
+    pub fn refresh_sky_light(&mut self) {
+        if !self.sky_light_dirty {
+            return;
+        }
+        self.recompute_sky_light();
+        self.sky_light_dirty = false;
+    }
+
+    /// 单步天光传播：进入目标格时先衰减 1，Water 再额外扣 `WATER_LIGHT_PENALTY`。
+    #[inline]
+    fn step_light(level: u8, target: BlockId) -> u8 {
+        let mut next = level.saturating_sub(1);
+        if target == BlockId::Water {
+            next = next.saturating_sub(WATER_LIGHT_PENALTY);
+        }
+        next
+    }
+
+    const NEIGHBORS: [(i32, i32, i32); 6] = [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ];
+
+    /// MC 式六邻天光 BFS：
+    /// 1. 从 `SKY_LIGHT_TOP` 向下扫描每个已加载水平列，
+     ///    首个 `is_solid()` 方块之前的非实心格置 15（露天天空段恒 15）；
+     ///    被实心顶盖封住的水平列不直接灌 15，仅靠洞口侧向/下方 BFS 衰减照明；
+     /// 2. 以亮度降序队列向六邻传播，每步衰减 1，进入 Water 再扣 2，实心块不接收不传播；
+     /// 3. 每格取六面传入最大值；未加载格在 `sky_light` 中按开放天空 15 处理，但不入缓存。
+    fn recompute_sky_light(&mut self) {
+        let mut levels: HashMap<(i32, i32, i32), u8, FxBuild> = HashMap::default();
+        let mut queue: VecDeque<(i32, i32, i32, u8)> = VecDeque::new();
+
+        // 收集所有已加载水平列，建立天空列初值。
+        let mut columns: Vec<(i32, i32)> = Vec::new();
+        for pos in self.chunks.keys() {
+            for dx in 0..CHUNK_SIZE {
+                for dz in 0..CHUNK_SIZE {
+                    columns.push((pos.x * CHUNK_SIZE + dx, pos.z * CHUNK_SIZE + dz));
+                }
+            }
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        // 未加载外圈只作 15 级传播源，不写缓存；外扩 16 格保证覆盖已加载域任意位置。
+        let mut seed_columns: Vec<(i32, i32)> = Vec::new();
+        let (min_x, max_x) = (columns.first().unwrap().0, columns.last().unwrap().0);
+        let (min_z, max_z) = (
+            columns.iter().map(|&(_, z)| z).min().unwrap(),
+            columns.iter().map(|&(_, z)| z).max().unwrap(),
+        );
+        for x in min_x - 16..=max_x + 16 {
+            for z in min_z - 16..=max_z + 16 {
+                seed_columns.push((x, z));
+            }
+        }
+        seed_columns.sort_unstable();
+        seed_columns.dedup();
+        for &(x, z) in &columns {
+            // 所有已加载非实心格预填 0：保证完全封闭洞穴的亮度严格为 0。
+            for y in 0..=SKY_LIGHT_TOP {
+                if !self.get_block(x, y, z).is_solid() {
+                    levels.insert((x, y, z), 0);
+                }
+            }
+        }
+        // 记录每个水平列最高实心块的高度 `surface`：
+        // `y > surface` 的露天天空段恒为 15，被顶盖封住的遮蔽区只靠洞口侧向 BFS 衰减照明。
+        let mut surface: HashMap<(i32, i32), i32, FxBuild> = HashMap::default();
+        for &(x, z) in &seed_columns {
+            let mut highest_solid = -1;
+            for y in (0..=SKY_LIGHT_TOP).rev() {
+                let id = self.get_block(x, y, z);
+                if id.is_solid() {
+                    if highest_solid < 0 {
+                        highest_solid = y;
+                    }
+                    break;
+                }
+                if columns.binary_search(&(x, z)).is_ok() {
+                    let level = SKY_LIGHT_MAX;
+                    let key = (x, y, z);
+                    if levels.get(&key).copied().unwrap_or(0) < level {
+                        levels.insert(key, level);
+                        queue.push_back((x, y, z, level));
+                    }
+                }
+            }
+            surface.insert((x, z), highest_solid);
+        }
+
+        // 标准 MC 降序 BFS：按亮度从高到低分层松弛，每格取六面传入最大值。
+        let mut buckets: Vec<Vec<(i32, i32, i32)>> = vec![Vec::new(); (SKY_LIGHT_MAX + 1) as usize];
+        for (x, y, z, level) in queue.drain(..) {
+            if level > 0 {
+                buckets[level as usize].push((x, y, z));
+            }
+        }
+        for level in (1..=SKY_LIGHT_MAX).rev() {
+            let mut i = 0;
+            while i < buckets[level as usize].len() {
+                let (x, y, z) = buckets[level as usize][i];
+                i += 1;
+                let in_open_column = level == SKY_LIGHT_MAX
+                    && y > surface.get(&(x, z)).copied().unwrap_or(-1);
+                let mut relax = |nx: i32, ny: i32, nz: i32| {
+                    if ny < 0 || ny > SKY_LIGHT_TOP {
+                        return;
+                    }
+                    let id = self.get_block(nx, ny, nz);
+                    if id.is_solid() {
+                        return;
+                    }
+                    // 露天 15 级天空段不向相邻露天天空段回灌衰减值；
+                    // 但可向下/侧向灌入被屋顶遮蔽的区域，由洞口建立正确衰减。
+                    if in_open_column
+                        && ny > surface.get(&(nx, nz)).copied().unwrap_or(-1)
+                    {
+                        return;
+                    }
+                    let next = Self::step_light(level, id);
+                    if next == 0 {
+                        return;
+                    }
+                    let key = (nx, ny, nz);
+                    if columns.binary_search(&(nx, nz)).is_err() {
+                        return;
+                    }
+                    if levels.get(&key).copied().unwrap_or(0) < next {
+                        levels.insert(key, next);
+                        buckets[next as usize].push((nx, ny, nz));
+                    }
+                };
+                relax(x + 1, y, z);
+                relax(x - 1, y, z);
+                relax(x, y + 1, z);
+                relax(x, y - 1, z);
+                relax(x, y, z + 1);
+                relax(x, y, z - 1);
+            }
+        }
+
+        // 只缓存已加载的非实心格；实心块的不透明度由 sky_light 的邻面查询体现。
+        self.sky_light_cache = levels.into_iter().collect();
     }
 }
 
@@ -418,7 +655,7 @@ mod tests {
             (BlockId::Plank, 1.0),
             (BlockId::Cobble, 2.0),
             (BlockId::Sand, 0.5),
-            (BlockId::Water, 0.2),
+            (BlockId::Water, 0.0),
             (BlockId::OreIron, 2.5),
             (BlockId::OreCopper, 2.5),
             (BlockId::OreCoal, 2.0),
@@ -445,7 +682,7 @@ mod tests {
             (BlockId::Plank, true),
             (BlockId::Cobble, true),
             (BlockId::Sand, true),
-            (BlockId::Water, true),
+            (BlockId::Water, false),
             (BlockId::OreIron, true),
             (BlockId::OreCopper, true),
             (BlockId::OreCoal, true),
@@ -475,5 +712,192 @@ mod tests {
         assert_eq!(w.modified_chunks().count(), 1);
         assert!(w.remove_chunk(ChunkPos::new(0, 0, 0)).is_some());
         assert_eq!(w.loaded_chunk_count(), 0);
+    }
+
+    #[test]
+    fn open_sky_returns_max_level() {
+        let mut w = VoxelWorld::new();
+        w.set_block(0, 2, 0, BlockId::Grass);
+        w.refresh_sky_light();
+        assert_eq!(w.sky_light(0, 3, 0), SKY_LIGHT_MAX);
+        assert_eq!(w.sky_light(0, 2, 0), SKY_LIGHT_MAX);
+        // 未加载格子不 panic，按开放天空返回 15。
+        assert_eq!(w.sky_light(999, 10, -999), SKY_LIGHT_MAX);
+    }
+
+    #[test]
+    fn solid_roof_decays_sky_light_by_distance() {
+        let mut w = VoxelWorld::new();
+        // 全部 y=0..=9 填实心石，仅在 x=-3,z=0 挖一条直通天空的竖井，
+        // 并在 y=5 从竖井底向东挖横向通道；天光沿通道每步衰减 1。
+        for x in -30..=30 {
+            for z in -30..=30 {
+                for y in 0..=9 {
+                    w.set_block(x, y, z, BlockId::Stone);
+                }
+            }
+        }
+        for y in 5..=48 {
+            w.set_block(-3, y, 0, BlockId::Air);
+        }
+        for x in -3..=2 {
+            w.set_block(x, 5, 0, BlockId::Air);
+        }
+        w.refresh_sky_light();
+        assert_eq!(w.sky_light(-3, 5, 0), SKY_LIGHT_MAX, "open sky shaft bottom");
+        assert_eq!(w.sky_light(-2, 5, 0), 14, "one step inside the roofed corridor");
+        assert_eq!(w.sky_light(-1, 5, 0), 13);
+        assert_eq!(w.sky_light(0, 5, 0), 12);
+        assert_eq!(w.sky_light(2, 5, 0), 10, "deepest corridor cell stays dim");
+        // 顶盖朝露天 → 15；实心块不接收也不传播天光：内部全实心格 → 0。
+        assert_eq!(w.sky_light(0, 10, 0), SKY_LIGHT_MAX);
+        assert_eq!(w.sky_light(0, 6, 2), 0, "solid block beneath roof stays dark");
+    }
+
+    #[test]
+    fn enclosed_cave_is_dark() {
+        let mut w = VoxelWorld::new();
+        // 9x9x7 石壳完全封闭于 4x4 区块加载区内，中间掏出 3x3x3 洞穴；
+        // 任何方向光线都需穿透 ≥3 格实心石壁，天光衰减到 0。
+        for x in -30..=30 {
+            for z in -30..=30 {
+                for y in 0..=6 {
+                    if (-4..=4).contains(&x) && (-4..=4).contains(&z) {
+                        w.set_block(x, y, z, BlockId::Stone);
+                    }
+                }
+            }
+        }
+        for x in -1..=1 {
+            for z in -1..=1 {
+                for y in 1..=3 {
+                    w.set_block(x, y, z, BlockId::Air);
+                }
+            }
+        }
+        w.refresh_sky_light();
+        assert_eq!(w.sky_light(0, 2, 0), 0);
+        assert_eq!(w.sky_light(1, 3, 1), 0);
+        // 洞穴顶面实心块暴露于全暗空气 → 0，不 panic。
+        assert_eq!(w.sky_light(0, 4, 0), 0);
+        // 外壳顶面朝露天 → 15（供渲染采样可见块）。
+        assert_eq!(w.sky_light(0, 6, 0), SKY_LIGHT_MAX);
+    }
+
+    #[test]
+    fn takes_max_across_six_faces_side_opening_brighter_than_deep_hole() {
+        let mut w = VoxelWorld::new();
+        // 全部 y=0..=13 填实心石，y=5 有两条不同长度的侧向开口通道，
+        // 分别连到 x=-7 与 z=6 的露天竖井：
+        // -X 开口到 (0,5,0) 距 7 步（亮度 8），+Z 开口距 6 步（亮度 9），
+        // 验证同一格按六面传入取最大值。
+        for x in -30..=30 {
+            for z in -30..=30 {
+                for y in 0..=13 {
+                    w.set_block(x, y, z, BlockId::Stone);
+                }
+            }
+        }
+        for y in 5..=48 {
+            w.set_block(-7, y, 0, BlockId::Air);
+            w.set_block(0, y, 6, BlockId::Air);
+        }
+        // 西侧长通道：-X 开口 x=-6 到 (0,5,0)
+        for x in -7..=0 {
+            w.set_block(x, 5, 0, BlockId::Air);
+        }
+        // 南侧短通道：+Z 开口 z=6 到 (0,5,0)
+        for z in 0..=6 {
+            w.set_block(0, 5, z, BlockId::Air);
+        }
+        w.refresh_sky_light();
+        assert_eq!(w.sky_light(-7, 5, 0), SKY_LIGHT_MAX, "west sky shaft");
+        assert_eq!(w.sky_light(0, 5, 0), 9, "max of west (8) vs south (9)");
+        assert_eq!(w.sky_light(0, 5, 3), 12, "short south channel decays 1 per step");
+        assert_eq!(w.sky_light(-3, 5, 0), 11, "west channel four steps from shaft");
+    }
+
+    #[test]
+    fn water_adds_extra_decay() {
+        let mut w = VoxelWorld::new();
+        // 全部 y=0..=13 填实心石，x=-3,z=0 竖井直通天空；
+        // y=7 挖出两条同等长度的侧向通道：z=-1 为空气，z=1 为 Water。
+        for x in -30..=30 {
+            for z in -30..=30 {
+                for y in 0..=13 {
+                    w.set_block(x, y, z, BlockId::Stone);
+                }
+            }
+        }
+        for y in 7..=48 {
+            w.set_block(-3, y, 0, BlockId::Air);
+        }
+        for x in -3..=2 {
+            w.set_block(x, 7, -1, BlockId::Air);
+            w.set_block(x, 7, 1, BlockId::Water);
+        }
+        w.refresh_sky_light();
+        assert_eq!(w.sky_light(0, 7, -1), 11, "air corridor decays 1 per step");
+        assert_eq!(w.sky_light(-3, 7, 1), 12, "first water cell: -1 -2 from 15");
+        assert_eq!(w.sky_light(-2, 7, 1), 9, "water steps add -2 each");
+        assert_eq!(w.sky_light(-1, 7, 1), 6);
+        assert_eq!(w.sky_light(0, 7, 1), 3, "deeper water cell is dimmer");
+    }
+
+    #[test]
+    fn digging_roof_raises_sky_light_and_placing_solid_lowers_it() {
+        let mut w = VoxelWorld::new();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                w.set_block(x, 8, z, BlockId::Stone);
+            }
+        }
+        w.refresh_sky_light();
+        let before = w.sky_light(0, 7, 0);
+        assert!(before < SKY_LIGHT_MAX, "roofed cell starts dim");
+        w.set_block(0, 8, 0, BlockId::Air);
+        w.refresh_sky_light();
+        assert_eq!(w.sky_light(0, 7, 0), SKY_LIGHT_MAX, "digging roof restores full sky light");
+        w.set_block(0, 8, 0, BlockId::Stone);
+        w.refresh_sky_light();
+        assert_eq!(w.sky_light(0, 7, 0), before, "placing solid roof dims again");
+    }
+
+    #[test]
+    fn refresh_sky_light_is_idempotent() {
+        let mut w = VoxelWorld::new();
+        w.set_block(0, 5, 0, BlockId::Stone);
+        w.refresh_sky_light();
+        let before: Vec<_> = w.sky_light_cache.iter().map(|(k, v)| (*k, *v)).collect();
+        w.refresh_sky_light();
+        w.refresh_sky_light();
+        assert_eq!(w.sky_light_cache.len(), before.len());
+        assert_eq!(w.sky_light_cache.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(), before);
+        assert!(!w.sky_light_dirty);
+    }
+
+    #[test]
+    fn sky_light_works_across_negative_chunk_borders() {
+        let mut w = VoxelWorld::new();
+        // 全部 y=0..=9 填实心石，x=-3,z=0 竖井直通天空，
+        // y=5 横向通道横跨 x=-1 与 x=0 区块边界，检查负坐标侧逐格衰减与实心内部全暗。
+        for x in -30..=30 {
+            for z in -30..=30 {
+                for y in 0..=9 {
+                    w.set_block(x, y, z, BlockId::Stone);
+                }
+            }
+        }
+        for y in 5..=48 {
+            w.set_block(-3, y, 0, BlockId::Air);
+        }
+        for x in -3..=2 {
+            w.set_block(x, 5, 0, BlockId::Air);
+        }
+        w.refresh_sky_light();
+        assert_eq!(w.sky_light(-2, 5, 0), 14);
+        assert_eq!(w.sky_light(-1, 5, 0), 13);
+        assert_eq!(w.sky_light(0, 5, 0), 12);
+        assert_eq!(w.sky_light(-1, 7, 2), 0, "negative-chunk solid interior stays dark");
     }
 }

@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn drop_distance_uses_player_foot_center() {
-        let mut world = floor_world();
+        let world = floor_world();
         let mut d = DropItem::spawn(&world, BlockId::Stone, [2, 5, 0], 1);
         d.vel = [0.0, 0.0, 0.0];
         for _ in 0..120 {

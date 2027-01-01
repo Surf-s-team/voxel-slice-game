@@ -1,5 +1,7 @@
 # 决策记录：以玩家平面为起点的投影、雾化与剖开面
 
+> **历史决策（第十一轮已取代部分内容）**：本文件记录当时结论；与第十一轮（`docs/decisions-round11.md`）冲突之处以第十一轮为准——垂直剖开层向内变黑（`cutout_manhattan_distance` / `cutout_depth_shade`）已废弃、改由 MC 式天光 + 台阶侧壁带/接触 AO 承担；倒角合并只看邻格 `is_solid()`；旧 `draw_outline*`、`selection_color*`、程序化图集等 API 已删除。
+
 状态：第四轮已实现并验证（2026-12-30，细问两轮；103 passed）；第五轮按 `docs/decisions-settings-zoom.md` 覆盖默认雾曲线与透明块命中，当前实测 `cargo test --workspace` 125 passed。
 
 ## 已确定

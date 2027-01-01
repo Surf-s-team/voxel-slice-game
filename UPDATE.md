@@ -1,5 +1,26 @@
 # 更新记录
 
+## 2027-01-01 · 第十一轮：透水交互、连续浮点运动、MC 天光、台阶侧壁 + 接触 AO、死代码清理
+
+- **测试基线**：`cargo test --workspace --offline` → **165 passed / 0 failed**（`core_gen` 13、`core_slice` 23、`core_world` 15、`game` 74、`platform` 2、`render_wgpu` 36、`ui` 2）；`cargo check --workspace --all-targets --offline` 0 warning；`cargo build -p game --offline` 成功
+- **改动的 crate**：`core_world`、`core_slice`、`render_wgpu`、`game`（含 `settings.rs`/`main.rs`/`drop.rs`）、根 `Cargo.toml`/`Cargo.lock`
+- **完整决策与实测**：`docs/decisions-round11.md`
+
+### 一、改动概览
+
+1. **透水交互**：渲染仍命中水面（`is_projection_hit` = `id != Air`），交互侧新增 `is_interaction_hit`（排除 `Air`/`Water`）与 `sample_interaction`——沿视线跳过水取下一块；`Water` 硬度保持 `0.0` 不可挖，但不再挡住其后的方块；选中图标（左锤右块）与左键/右键/`F`/`G` 全部改用交互采样，视线一致。
+2. **连续浮点运动**：玩家物理从「整数格单列占格 + 落地吸附」改为连续浮点 AABB（宽 0.6、高 1.0）。新增 `step_rise: f32`：水平移动先按 `step_rise.min(0.1)` 抬升并用 `sweep_axis` 校验；受阻时 `try_step_up`（`RISE_STEP=0.025`、`RISE_PER_TICK_MAX=0.25`）产生平滑的非整格抬升；`tick_dt` 在 `step_rise > 0` 时每 tick 释放 0.1 屏蔽重力，否则 `apply_gravity(dt)` 扫掠并贴平顶面；起跳清 `step_rise`；`has_foot_support` 判定 0.02 格内任一实心。渲染层玩家矩形同步为连续 AABB 投影（水平中心 ±0.3；垂直宽 0.6、高 1.0），实机水平帧 28×28 px、垂直帧 28×48 px（tile 48）。
+3. **MC 式天光**：`core_world::VoxelWorld::sky_light(x,y,z) -> u8` 以降序桶 BFS 计算（`SKY_LIGHT_MAX=15`、`SKY_LIGHT_TOP=48`、露天段恒 15、六邻每步 −1、穿 `Water` 额外 −2、实心不传播、未加载区块返回 15）；`set_block`/`ensure_chunk`/`insert_chunk`/`remove_chunk` 置脏，`refresh_sky_light()` 仅脏时整片重算。`core_slice::Sample` 新增 `sky_light: u8`，`sample`/`sample_interaction`/`visible_block_in_column` 改 `&mut VoxelWorld`。渲染层 `sky_light_shade(level) = 0.35 + 0.65*level/15` 调制地形；玩家标记与选中图标不受影响。垂直剖开面不再按曼哈顿距离向内涂黑。
+4. **台阶侧壁带 + 接触 AO**：`draw_slice_with_visual` 第 5 步 `apply_step_sidewall_and_ao(&mut rgb, w, h, cols, rows, tile, sx, sy, &hits)`（写 `rgb` 之后、画玩家矩形之前）。只取 `hits` 第一命中 `is_solid()`：邻格更远（`d > cur_depth`）→ `step_sidewall_band(d − cur_depth, tile)` 在对应边画 3px 受光/背光带（顶/左亮、底/右暗）；邻格更近（`d < cur_depth`）→ `contact_ao_factor([ao_top, ao_right, ao_bottom, ao_left], max_nearer)` 压暗边内 3px（`gain == 1.0` 时）。倒角只负责轮廓：实心邻格一律合并，不再与侧壁带重复。实机水平陆地顶缘 3px 高亮 `(151,132,106)/(127,110,88)`、右缘阴影 `(93,82,66)`。
+5. **死代码与依赖清理**：`render_wgpu` 删 `CUTOUT_LINE_GAIN`、`cutout_fade_px`、`plus_mark_spacing`、`HATCH_COLOR`、`fog_alpha(depth:i32)`、`fog_sigma(depth:i32)`、`cutout_line_width`、`hatch_spacing`、`hatch_width`、`build_atlas_rgba_procedural`、`draw_outline`/`draw_outline_hatched`/`draw_outline_marked` 及对应旧测试；`game` 删 `selection_color`、`selection_color_for_state`、`SELECTION_IN_REACH`/`SELECTION_OUT_OF_REACH`（测试改用 `screen_selection_state`/`can_operate`）；`FogCurve` 只留 `render_wgpu` 一份，`game::settings` 以 `pub use render_wgpu::FogCurve` 复用并委托 `fog_alpha_curve`；根 `Cargo.toml` 删 `wgpu`/`rayon`/`rkyv`/`license`，`game` 不再依赖 `ui` crate。**注意**：`UPDATE.md` 下方 2026-12-31 的 Anima 条目中「旧程序化图集 `build_atlas_rgba_procedural()` 保留」「同 `BlockId` 且同深度合并」为当时状态，已分别被本轮批 4（删除程序化图集）与第十轮/第十一轮（合并只看 `is_solid()`）取代。
+
+### 二、验证
+
+- 单测：`core_world` 15 项（原 7 + 新 8 天光 BFS 测试）、`render_wgpu` 36 项（新增侧壁带/AO helper 测试，`transparent_blocks_at_cutout_layer_draw_atlas_without_black_or_bright_edges` 校准为实测 `water_sky = 12`）、`game` 74 项（连续运动/台阶/跳跃/透水交互）、`core_slice` 23 项。
+- 实机：`VOXEL_M0_DEMO=1 VOXEL_NO_LOAD=1 VOXEL_CAPTURE_DIR=shots\\tmp-run11 VOXEL_CAPTURE_CURSOR=600,360` 启动 `target\\debug\\game.exe` → `m1-horizontal-3.ppm`、`m1-horizontal-8.ppm`、`m1-vertical-41.ppm`，转 PNG 逐张查看：水平水面整片蓝、陆地整片棕灰（相邻实心合并无格线）、玩家 28×28 px 黄色小方块、红锤/绿方块图标正常；垂直剖开面不再向内变黑、草/土/树/水正常、玩家竖矩形 28×48 px。
+
+---
+
 ## 2026-12-31 · Anima 材质包接入 + 运行时倒角边缘与同种方块合并
 
 - **分支**：`feat/anima-texture-bevel-merge`（基于 `main` `5e3bbb3`）

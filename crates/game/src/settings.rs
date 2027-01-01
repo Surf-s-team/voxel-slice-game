@@ -14,37 +14,8 @@ pub const WORLD_BRIGHTNESS_MIN: f32 = 0.5;
 pub const WORLD_BRIGHTNESS_MAX: f32 = 2.0;
 
 /// 雾化深度曲线：线性 / 对数 / 二次。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FogCurve {
-    Linear,
-    Log,
-    Quad,
-}
-
-impl Default for FogCurve {
-    fn default() -> Self {
-        Self::Quad
-    }
-}
-
-impl FogCurve {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "linear" => Some(Self::Linear),
-            "log" => Some(Self::Log),
-            "quad" => Some(Self::Quad),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Linear => "Linear",
-            Self::Log => "Log",
-            Self::Quad => "Quad",
-        }
-    }
-}
+/// 第十一轮批 4 去重：定义只在 `render_wgpu::FogCurve`，这里复用同一类型，避免两份枚举漂移。
+pub use render_wgpu::FogCurve;
 
 /// GUI 独立缩放档位（只影响 HUD/背包，与世界 tile_px 无关）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,19 +405,9 @@ impl Settings {
     }
 
     /// 雾化曲线 α(d)：d<=0 → 0，d>=d_max → 1；区间内按曲线插值。
+    /// 与渲染层 `render_wgpu::fog_alpha_curve` 同源（单一定义，不再各写一份）。
     pub fn fog_alpha(curve: FogCurve, depth: f32, d_max: f32) -> f32 {
-        if depth <= 0.0 || d_max <= 0.0 {
-            return 0.0;
-        }
-        if depth >= d_max {
-            return 1.0;
-        }
-        let t = depth / d_max;
-        match curve {
-            FogCurve::Linear => t,
-            FogCurve::Log => (1.0 + depth).ln() / (1.0 + d_max).ln(),
-            FogCurve::Quad => t * t,
-        }
+        render_wgpu::fog_alpha_curve(curve, depth, d_max)
     }
 
     /// 视野联动后的实际区块加载半径：至少 `base_radius`，且覆盖

@@ -3,6 +3,9 @@
 pub const PLAYER_HALF_W: f32 = 0.3;
 /// 第九轮 D3：玩家一格高（只占 `player[1]` 这一层）。
 pub const PLAYER_HEIGHT: f32 = 1.0;
+/// AABB 高度探测用的足底余量（与渲染层 `render_wgpu::PLAYER_HEIGHT_EPS` 同源）：
+/// 连续浮点运动中向上探测 `PLAYER_HEIGHT - EPS`，避免头顶整整贴着一格时误判。
+pub const PLAYER_HEIGHT_EPS: f32 = 0.25;
 pub const MOVE_SPEED: f32 = 4.5; // 格/秒
 pub const GRAVITY: f32 = 14.0;   // 格/秒²
 pub const JUMP_SPEED: f32 = 6.4807; // 格/秒；v²/(2g) ≈ 1.5 格（留 0.5 格余量越过 1 格方块）
@@ -91,6 +94,8 @@ pub struct Game {
     /// 当前按住左键挖掘的进度：世界坐标 -> (累计秒数, 距离上次推进的秒数)。
     /// 达到方块 hardness() 后破坏并清理；松开/切换目标后保留 3 秒再超时归零。
     pub mining_progress: std::collections::HashMap<[i32; 3], (f32, f32)>,
+    /// 连续跨台阶抬升中尚未落地的剩余高度（纯浮点，不吸附整格）。
+    pub step_rise: f32,
 }
 
 impl Game {
@@ -124,6 +129,7 @@ impl Game {
             auto_step: true,
             plane_only: true,
             mining_progress: std::collections::HashMap::new(),
+            step_rise: 0.0,
         }
     }
 
@@ -289,28 +295,71 @@ impl Game {
     }
 
     /// 玩家身体占据的体素格：足底中心所在列 `(floor(x), floor(z))`，高度从 `floor(y)`
-    /// 到 `floor(y + PLAYER_HEIGHT - ε)`（第九轮 D3：`PLAYER_HEIGHT = 1.0`，站立于整格地面
-    /// 时 `floor(y + 0.75) = floor(y)`，只占 `player[1]` 这一格）。
-    /// 渲染侧画出的玩家碰撞盒与物理使用同一组格，保证「看到的体积 = 实际碰撞的体积」。
+    /// 到 `floor(y + PLAYER_HEIGHT - EPS)`（第十一轮批 2：连续 AABB 物理下仍保留离散占格
+    /// 语义用于放置重叠判定；碰撞本身已改为连续 0.6×1.0 AABB 扫掠）。
     #[inline]
     fn body_cells(&self) -> (i32, i32, i32, i32) {
         let (cx, cz) = Self::column_of(self.pos[0], self.pos[2]);
         let y0 = self.pos[1].floor() as i32;
-        let y1 = (self.pos[1] + PLAYER_HEIGHT - 0.25).floor() as i32;
+        let y1 = (self.pos[1] + PLAYER_HEIGHT - PLAYER_HEIGHT_EPS).floor() as i32;
         (cx, cz, y0, y1)
     }
 
-    /// 位置 `(x, y, z)` 处的玩家身体是否与任何实心体素相交（单列占格，不再跨相邻列）。
-    fn collides(&self, x: f32, y: f32, z: f32) -> bool {
-        let (cx, cz) = Self::column_of(x, z);
-        let y0 = y.floor() as i32;
-        let y1 = (y + PLAYER_HEIGHT - 0.25).floor() as i32;
-        for by in y0..=y1 {
-            if self.world.get_block(cx, by, cz).is_solid() {
-                return true;
+    /// 连续 AABB 与体素实心格的相交判定。
+    /// 玩家 AABB：`x ∈ [x - PLAYER_HALF_W, x + PLAYER_HALF_W]`、
+    /// `z ∈ [z - PLAYER_HALF_W, z + PLAYER_HALF_W]`、`y ∈ [y, y + PLAYER_HEIGHT]`。
+    /// 半开区间体素 `[i, i+1)`，边界相切不算相交（浮点 epsilon 容差）。
+    #[inline]
+    fn aabb_intersects_solid(&self, x: f32, y: f32, z: f32) -> bool {
+        const EPS: f32 = 1e-4;
+        let bx0 = (x - PLAYER_HALF_W + EPS).floor() as i32;
+        let bx1 = (x + PLAYER_HALF_W - EPS).floor() as i32;
+        let bz0 = (z - PLAYER_HALF_W + EPS).floor() as i32;
+        let bz1 = (z + PLAYER_HALF_W - EPS).floor() as i32;
+        let by0 = (y + EPS).floor() as i32;
+        let by1 = (y + PLAYER_HEIGHT - EPS).floor() as i32;
+        for by in by0..=by1 {
+            for bz in bz0..=bz1 {
+                for bx in bx0..=bx1 {
+                    if self.world.get_block(bx, by, bz).is_solid() {
+                        return true;
+                    }
+                }
             }
         }
         false
+    }
+
+    /// 连续轴扫掠：从 `from` 沿单轴移动 `delta`，按 0.05 格子步防穿透，
+    /// 碰撞时贴在阻挡体素边界前，返回实际到达的坐标。
+    fn sweep_axis(&self, axis: usize, from: [f32; 3], delta: f32) -> f32 {
+        const SUBSTEP: f32 = 0.05;
+        let steps = (delta.abs() / SUBSTEP).ceil().max(1.0) as i32;
+        let step = delta / steps as f32;
+        let mut p = from;
+        for _ in 0..steps {
+            let next = p[axis] + step;
+            let mut trial = p;
+            trial[axis] = next;
+            if self.aabb_intersects_solid(trial[0], trial[1], trial[2]) {
+                // 二分贴近真实体素面，再后退 1e-4 避免浮点边界重合
+                let mut lo = 0.0_f32;
+                let mut hi = step;
+                for _ in 0..10 {
+                    let mid = (lo + hi) * 0.5;
+                    let mut t = p;
+                    t[axis] = p[axis] + mid;
+                    if self.aabb_intersects_solid(t[0], t[1], t[2]) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                return (p[axis] + lo - 1e-4 * step.signum()).max(0.0);
+            }
+            p[axis] = next;
+        }
+        p[axis]
     }
 
     fn overlaps_ladder(&self) -> bool {
@@ -318,36 +367,83 @@ impl Game {
         (y0..=y1).any(|y| self.world.get_block(cx, y, cz).is_climbable())
     }
 
-    /// 按轴分离移动；撞墙时尝试自动跨 1 格台阶（星露谷手感），用有限抬升避免悬空。
+    /// 按轴分离连续移动；撞墙时尝试平滑连续抬升跨 1 格台阶（不再 `round()` 吸附整格）。
     fn move_horiz(&mut self, dx: f32, dz: f32, step_up: bool) {
+        // 连续抬升中：先尝试抬高足底再扫掠，避免足底尚未抬高时水平扫掠反复贴在台阶侧壁
+        if step_up && self.on_ground && self.step_rise > 0.0 && (dx != 0.0 || dz != 0.0) {
+            let rise = self.step_rise.min(0.1);
+            let ny = self.pos[1] + rise;
+            // 抬升后不能嵌进身后的台阶侧壁：以抬升后位置做完整 AABB 扫掠校验，
+            // 只有真正可通行时才提交连续抬升，避免站在墙前悬空垫高。
+            let mut probe = self.pos;
+            probe[1] = ny;
+            let sweep_ok = if dx != 0.0 {
+                self.sweep_axis(0, probe, dx) >= probe[0] + 0.005
+            } else {
+                self.sweep_axis(2, probe, dz) >= probe[2] + 0.005
+            };
+            if !sweep_ok {
+                self.step_rise = 0.0;
+            } else if !self.aabb_intersects_solid(probe[0], ny, probe[2]) {
+                self.pos[1] = ny;
+                self.step_rise -= rise;
+                self.vel_y = 0.0;
+                self.on_ground = true;
+            } else if !self.aabb_intersects_solid(probe[0], ny + 0.002, probe[2]) {
+                // 已贴近台阶顶面但未完全越过：保留 step_rise，下一 tick 继续释放
+                self.vel_y = 0.0;
+                self.on_ground = true;
+            } else {
+                self.step_rise = 0.0;
+            }
+        }
+        // 是否完成请求的水平位移：扫掠贴墙后每 tick 仍可能净增 1e-4 量级，
+        // 不能仅以「进展为 0」判定撞墙，否则会无限贴墙前进、永远不触发台阶抬升。
+        // 贴墙二分后距离完整位移差约 0.002 格；用 0.005 阈值判定是否撞墙
+        let blocked = |from: f32, reached: f32, delta: f32| {
+            (reached - (from + delta)).abs() > 0.005
+        };
         if dx != 0.0 {
-            let nx = self.pos[0] + dx;
-            if !self.collides(nx, self.pos[1], self.pos[2]) {
-                self.pos[0] = nx;
-            } else if step_up && self.on_ground {
-                let mut rise = 0.0;
-                while rise <= STEP_HEIGHT && self.collides(nx, self.pos[1] + rise, self.pos[2]) {
-                    rise += 0.025;
-                }
-                if rise > 0.0 && rise <= STEP_HEIGHT {
-                    self.pos[1] = (self.pos[1] + rise).round();
-                    self.pos[0] = nx;
-                }
+            let from = self.pos;
+            let nx = self.sweep_axis(0, from, dx);
+            self.pos[0] = nx;
+            if blocked(from[0], nx, dx) && step_up && self.on_ground {
+                self.try_step_up(0, dx);
             }
         }
         if dz != 0.0 {
-            let nz = self.pos[2] + dz;
-            if !self.collides(self.pos[0], self.pos[1], nz) {
-                self.pos[2] = nz;
-            } else if step_up && self.on_ground {
-                let mut rise = 0.0;
-                while rise <= STEP_HEIGHT && self.collides(self.pos[0], self.pos[1] + rise, nz) {
-                    rise += 0.025;
-                }
-                if rise > 0.0 && rise <= STEP_HEIGHT {
-                    self.pos[1] = (self.pos[1] + rise).round();
-                    self.pos[2] = nz;
-                }
+            let from = self.pos;
+            let nz = self.sweep_axis(2, from, dz);
+            self.pos[2] = nz;
+            if blocked(from[2], nz, dz) && step_up && self.on_ground {
+                self.try_step_up(2, dz);
+            }
+        }
+    }
+
+    /// 撞墙时逐 0.025 连续试着抬升，找到第一个水平可通行的高度后提交连续抬升与水平位移，
+    /// 并把剩余高度登记为 step_rise 供后续 tick 平滑释放；不 `round()` 吸附整格。
+    fn try_step_up(&mut self, axis: usize, delta: f32) {
+        const RISE_STEP: f32 = 0.025;
+        const RISE_PER_TICK_MAX: f32 = 0.25;
+        let start = self.pos;
+        let mut rise = 0.0;
+        while rise <= STEP_HEIGHT {
+            rise += RISE_STEP;
+            let y = start[1] + rise;
+            let from = [start[0], y, start[2]];
+            let mut probe = from;
+            probe[axis] += delta;
+            // 抬升后的目标点须彻底高出体素边界（+0.002）才提交连续抬升与水平位移；
+            // 剩余高度登记为 step_rise 供后续 tick 平滑释放，不吸附整格 y
+            if !self.aabb_intersects_solid(probe[0], probe[1] + 0.002, probe[2]) {
+                // 首次通行高度恰好是整格顶面时再多抬 0.025，制造连续非整格 y，
+                // 随后由 step_rise 接管并在后续 tick 平滑回落到顶面
+                let apply = (y - start[1]).min(RISE_PER_TICK_MAX) + RISE_STEP;
+                self.pos[1] = start[1] + apply;
+                self.step_rise = (y - start[1]).min(STEP_HEIGHT);
+                self.pos[axis] = probe[axis];
+                return;
             }
         }
     }
@@ -397,10 +493,11 @@ impl Game {
             }
         };
 
-        // 起跳判定先于水平位移
+        // 起跳判定先于水平位移（连续抬升中仍可起跳并清空抬升余量）
         if self.on_ground && self.input.just_pressed(Action::Jump) {
             self.vel_y = JUMP_SPEED;
             self.on_ground = false;
+            self.step_rise = 0.0;
         }
         self.move_horiz(dx, dz, horizontal && self.auto_step);
 
@@ -412,13 +509,30 @@ impl Game {
             let down = self.input.is_down(Action::MoveDown) as i32;
             let vy = (up - down) as f32 * 4.0;
             let ny = self.pos[1] + vy * dt;
-            if !self.collides(self.pos[0], ny, self.pos[2]) {
+            if !self.aabb_intersects_solid(self.pos[0], ny, self.pos[2]) {
                 self.pos[1] = ny;
             }
             self.vel_y = 0.0;
             self.on_ground = false;
         } else {
+            // 连续台阶抬升：按 0.25 格/tick 平滑抬高足底，期间屏蔽重力下坠，
+            // 不吸附整格 y；抬升完成后由重力贴平到台阶顶面
+        // 连续抬升期间由 step_rise 接管垂直位置，不调用重力把它拉回台阶顶面；
+        // 起跳后 vel_y > 0 时交还给正常重力抛物线
+        if self.step_rise > 0.0 {
+            let rise = self.step_rise.min(0.1);
+            let ny = self.pos[1] + rise;
+            if !self.aabb_intersects_solid(self.pos[0], ny, self.pos[2]) {
+                self.pos[1] = ny;
+                self.step_rise -= rise;
+                self.vel_y = 0.0;
+                self.on_ground = true;
+            } else {
+                self.step_rise = 0.0;
+            }
+        } else {
             self.apply_gravity(dt);
+        }
         }
 
         // 流式加载：跨区块时加载新地形/卸载远处
@@ -466,64 +580,73 @@ impl Game {
     }
 
     /// 足底正下方（玩家所在列、脚下紧邻的一格 `y = floor(y) - 1`）是否有实心支撑。
-    /// 只看这一格：挖掉它，无论相邻列是否还有方块，玩家都立即失去支撑开始下落。
+    /// 连续 AABB：足底矩形 `[x±0.3, z±0.3]` 下方 0.02 格内任一实心体素顶面即支撑。
     fn has_foot_support(&self) -> bool {
-        let (cx, cz) = Self::column_of(self.pos[0], self.pos[2]);
-        let below = self.pos[1].floor() as i32 - 1;
-        self.world.get_block(cx, below, cz).is_solid()
+        const EPS: f32 = 1e-4;
+        let bx0 = (self.pos[0] - PLAYER_HALF_W + EPS).floor() as i32;
+        let bx1 = (self.pos[0] + PLAYER_HALF_W - EPS).floor() as i32;
+        let bz0 = (self.pos[2] - PLAYER_HALF_W + EPS).floor() as i32;
+        let bz1 = (self.pos[2] + PLAYER_HALF_W - EPS).floor() as i32;
+        let below = (self.pos[1] - 0.02).floor() as i32;
+        for bz in bz0..=bz1 {
+            for bx in bx0..=bx1 {
+                if self.world.get_block(bx, below, bz).is_solid() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
-    /// 重力一步：先扣速度再探测落点；脚下支撑消失时立即由静止转为下落。
+    /// 重力一步：连续扫掠垂直位移，落在足底 AABB 碰到的最高实心体素顶面（不吸附整格 y）。
     fn apply_gravity(&mut self, dt: f32) {
         self.vel_y = (self.vel_y - GRAVITY * dt).max(TERMINAL_VY);
         let target_y = self.pos[1] + self.vel_y * dt;
         if self.vel_y <= 0.0 {
-            // 下落：按实际扫过的高度区间找足底落点，避免实体块未落在 ny.floor() 而穿地。
-            // 单列占格：只落在玩家足底中心所在列的实心块顶面。
-            let (cx, cz) = Self::column_of(self.pos[0], self.pos[2]);
-            let top_y = self.pos[1].ceil() as i32;
-            let bottom_y = target_y.floor() as i32 - 1;
-            let mut found = None;
-            for y in (bottom_y..=top_y).rev() {
-                // 只有方块顶面位于 (target_y, pos[1]] 区间内才构成落点；y+1 必须高于落点。
-                if (y + 1) as f32 > self.pos[1] + 0.001 || (y + 1) as f32 <= target_y {
-                    continue;
+            let ny = self.sweep_axis(1, self.pos, self.vel_y * dt);
+            self.pos[1] = ny;
+            if self.has_foot_support() {
+                // 落在实心体素顶面：贴平到该顶面，停止下落
+                const EPS: f32 = 1e-4;
+                let bx0 = (self.pos[0] - PLAYER_HALF_W + EPS).floor() as i32;
+                let bx1 = (self.pos[0] + PLAYER_HALF_W - EPS).floor() as i32;
+                let bz0 = (self.pos[2] - PLAYER_HALF_W + EPS).floor() as i32;
+                let bz1 = (self.pos[2] + PLAYER_HALF_W - EPS).floor() as i32;
+                let below = (self.pos[1] - 0.02).floor() as i32;
+                let mut top = f32::NEG_INFINITY;
+                for bz in bz0..=bz1 {
+                    for bx in bx0..=bx1 {
+                        if self.world.get_block(bx, below, bz).is_solid() {
+                            top = top.max((below + 1) as f32);
+                        }
+                    }
                 }
-                if self.world.get_block(cx, y, cz).is_solid() {
-                    found = Some(y);
-                    break;
+                if top.is_finite() {
+                    self.pos[1] = top;
                 }
-            }
-            if let Some(y) = found {
-                self.pos[1] = (y + 1) as f32;
                 self.vel_y = 0.0;
                 self.on_ground = true;
-                return;
-            }
-            if self.collides(self.pos[0], target_y, self.pos[2]) {
-                // 未找到落点但目标位置被实心体占据：保持原位，不穿入方块。
+            } else {
                 self.on_ground = false;
-                return;
             }
-            self.pos[1] = target_y;
-            self.on_ground = false;
-        } else if self.collides(self.pos[0], target_y, self.pos[2]) {
-            // 上升撞顶：保持当前高度，清零上升速度。
-            self.vel_y = 0.0;
-            self.on_ground = false;
         } else {
-            self.pos[1] = target_y;
+            let ny = self.sweep_axis(1, self.pos, self.vel_y * dt);
+            self.pos[1] = ny;
+            if (ny - target_y).abs() > 1e-4 {
+                // 上升撞顶
+                self.vel_y = 0.0;
+            }
             self.on_ground = false;
         }
     }
 
-    /// 根据屏幕格坐标反推该格「实际显示的方块」（与渲染器 SliceCamera::sample 完全同源）。
-    /// 水平面：该列从玩家脚下支撑层向下第一命中块；垂面：沿视深从玩家深度层向世界内部第一命中块。
-    /// 整条射线都没有命中（纯空气/水/梯子等）时退回 `plane_to_world`：投影平面层上的格
+    /// 根据屏幕格坐标反推该格交互目标（第十一轮：透水命中的下一个非水方块，
+    /// 与 `SliceCamera::sample_interaction` 同源）。
+    /// 整条射线都没有命中（纯空气/水）时退回 `plane_to_world`：投影平面层上的格
     /// （不可操作，挖/放会被拒绝）。
-    pub fn target_from_screen_cell(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> [i32; 3] {
+    pub fn target_from_screen_cell(&mut self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> [i32; 3] {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
-        match self.camera.sample(&self.world, u, v) {
+        match self.camera.sample_interaction(&mut self.world, u, v) {
             Some(s) => s.world_pos,
             None => self.camera.plane_to_world(u, v),
         }
@@ -564,9 +687,56 @@ impl Game {
 
     /// 投影平面上 (u,v) 处的世界格是否是「实体阻挡」（`is_solid`）：水、梯子、树苗、
     /// 浆果丛视作空气，不阻挡。
-    fn plane_cell_blocks(&self, u: i32, v: i32) -> bool {
-        let p = self.camera.plane_to_world(u, v);
-        self.world.get_block(p[0], p[1], p[2]).is_solid()
+    fn plane_cell_blocks(&mut self, u: i32, v: i32, target_depth: i32) -> Option<[i32; 3]> {
+        let [pu, pv] = self.player_plane_cell();
+        let depth = self.plane_line_between([pu, pv], [u, v]).len() as i32 + 1;
+        self.hits_along_ray(u, v)
+            .into_iter()
+            .find(|s| s.block.is_solid() && s.depth <= depth && s.depth <= target_depth)
+            .map(|s| s.world_pos)
+    }
+
+    /// 从玩家沿投影视线到屏幕格 (u,v) 的命中序列（透水，不含玩家身体占位）。
+    /// 水平列和垂直列上不同高度/深度均可能挡住交互，因此按真实投影射线判定阻挡，
+    /// 而不是仅看操作平面那一格。
+    fn hits_along_ray(&mut self, u: i32, v: i32) -> Vec<core_slice::Sample> {
+        let mut out = Vec::new();
+        match self.camera.mode {
+            SliceMode::Horizontal => {
+                let y_plane = self.camera.horizontal_plane_y();
+                for y in (0..=y_plane + 1).rev() {
+                    let id = self.world.get_block(u, y, v);
+                    if id != BlockId::Air {
+                        out.push(core_slice::Sample {
+                            tile: id.atlas_tile(true),
+                            dim: y_plane < y,
+                            depth: y_plane - y, // <0 表示位于操作平面上方（头顶遮挡）
+                            world_pos: [u, y, v],
+                            block: id,
+                            sky_light: self.world.sky_light(u, y, v),
+                        });
+                    }
+                }
+            }
+            SliceMode::Vertical => {
+                let y = -v;
+                for i in 0..core_slice::VERTICAL_SCAN_DEPTH {
+                    let pos = self.camera.vertical_cell(u, y, i);
+                    let id = self.world.get_block(pos[0], pos[1], pos[2]);
+                    if id != BlockId::Air {
+                        out.push(core_slice::Sample {
+                            tile: id.atlas_tile(false),
+                            dim: i > 0,
+                            depth: i,
+                            world_pos: pos,
+                            block: id,
+                            sky_light: self.world.sky_light(pos[0], pos[1], pos[2]),
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// 玩家在投影平面上的所在格 (u,v)：
@@ -580,18 +750,20 @@ impl Game {
     }
 
     /// 投影平面内玩家格到目标格的直线上是否有实体方块阻挡（不含两端）。
-    fn line_blocked(&self, target: [i32; 3]) -> bool {
+    fn line_blocked(&mut self, target: [i32; 3]) -> bool {
         let Some([tu, tv]) = self.camera.world_to_plane(target[0], target[1], target[2]) else {
             return true;
         };
         let start = self.player_plane_cell();
+        let target_depth = self.camera.ray_depth(target);
         self.plane_line_between(start, [tu, tv])
             .into_iter()
-            .any(|[u, v]| self.plane_cell_blocks(u, v))
+            .filter_map(|[u, v]| self.plane_cell_blocks(u, v, target_depth))
+            .any(|blocker| blocker != target)
     }
 
     /// 目标位置是否可操作：必须在交互半径内，且与玩家之间在投影平面上没有实体方块阻挡。
-    pub fn can_operate(&self, target: [i32; 3]) -> bool {
+    pub fn can_operate(&mut self, target: [i32; 3]) -> bool {
         self.in_reach(target) && !self.line_blocked(target)
     }
 
@@ -638,6 +810,7 @@ impl Game {
     /// * 左（`mine_ok`）⇔ `mine_screen_cell(sx, sy, half_w, half_h, self.plane_only)` 会成功：
     ///   屏幕格有投影命中块；若 `plane_only` 则命中块必须在本平面；在交互半径内；
     ///   投影平面直线未被实体阻挡；且方块可破坏（`hardness > 0`，Air/Bedrock 不可破坏）。
+    ///   第十一轮：水不可挖，射线穿透水取下一个非水方块。
     /// * 右（`place_ok`）⇔ `place_screen_cell(sx, sy, half_w, half_h, self.plane_only, shift)` 会成功：
     ///   先按与 `place_screen_cell` 相同的规则求目标格（水平恒为屏幕格本层格 `[u, y_op, v]`；
     ///   垂直且 `!plane_only && shift` → 屏幕格本平面格；否则 = 投影第一命中块 + 朝相机一步，
@@ -647,7 +820,7 @@ impl Game {
     /// 左半格画小锤子（绿=可破坏/红=不可破坏），右半格画小方块（绿=可放置/红=不可放置），
     /// 由渲染层 `FrameBuffer::draw_selection_glyphs` 绘制。
     pub fn screen_selection_state(
-        &self,
+        &mut self,
         sx: i32,
         sy: i32,
         half_w: i32,
@@ -655,23 +828,34 @@ impl Game {
         shift: bool,
     ) -> (bool, bool) {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
-        let hit = self.camera.sample(&self.world, u, v);
+        let hit = self.camera.sample_interaction(&mut self.world, u, v);
         let plane_only = self.plane_only;
+        let water_surface = self.camera.sample(&mut self.world, u, v).is_some_and(|s| s.block == BlockId::Water);
+        let water_cell = self.camera.plane_to_world(u, v);
         // 左：可破坏 ⇔ mine_screen_cell 会成功。
-        let mine_ok = match hit {
-            Some(sample) => {
+        let mine_ok = if water_surface {
+            false
+        } else {
+            match hit {
+                Some(sample) => {
                 let target = sample.world_pos;
-                (!plane_only || self.in_operation_plane(target))
+                (!plane_only || self.in_operation_plane(target)
+                    && !self.hits_along_ray(u, v).first().is_some_and(|h| h.depth < 0))
                     && self.in_reach(target)
                     && !self.line_blocked(target)
                     && self.world.get_block(target[0], target[1], target[2]).is_breakable()
+                }
+                None => false,
             }
-            None => false,
         };
+        let head_above = self.camera.mode == SliceMode::Horizontal
+            && self.hits_along_ray(u, v).first().is_some_and(|h| h.depth < 0);
         // 右：可放置 ⇔ place_screen_cell 会成功（目标格求法、库存补位与放置逻辑逐一对应）。
         let block = self.inventory.preview_selected_block();
-        let place_target = if self.camera.mode == SliceMode::Horizontal || (!plane_only && shift) {
-            Some(self.camera.plane_cell_from_plane_coord(u, v))
+        let place_target = if water_surface {
+            Some(water_cell)
+        } else if self.camera.mode == SliceMode::Horizontal || (!plane_only && shift) {
+            (!head_above).then(|| self.camera.plane_cell_from_plane_coord(u, v))
         } else {
             match hit {
                 Some(sample) if !plane_only || self.in_operation_plane(sample.world_pos) => {
@@ -686,7 +870,9 @@ impl Game {
                 _ => None,
             }
         };
-        let place_ok = place_target.is_some_and(|target| self.can_place_at(target, block));
+        let place_ok = place_target.is_some_and(|target| {
+            self.in_reach(target) && !self.line_blocked(target) && self.can_place_at(target, block)
+        });
         (mine_ok, place_ok)
     }
 
@@ -720,7 +906,7 @@ impl Game {
         let mut active = None;
         if holding {
             let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
-            if let Some(hit) = self.camera.sample(&self.world, u, v).map(|s| s.world_pos) {
+            if let Some(hit) = self.camera.sample_interaction(&mut self.world, u, v).map(|s| s.world_pos) {
                 let in_plane = self.camera.is_in_operation_plane(hit);
                 if (!plane_only || in_plane) && self.can_operate(hit) {
                     let id = self.world.get_block(hit[0], hit[1], hit[2]);
@@ -776,9 +962,9 @@ impl Game {
 
     /// 屏幕格对应的可操作目标：投影命中块存在、在交互半径内、且平面直线未被实体方块阻挡。
     /// 不可操作（无命中 / 超距 / 被阻挡）时返回 None。
-    pub fn operable(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> Option<[i32; 3]> {
+    pub fn operable(&mut self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> Option<[i32; 3]> {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
-        let hit = self.camera.sample(&self.world, u, v)?.world_pos;
+        let hit = self.camera.sample_interaction(&mut self.world, u, v)?.world_pos;
         self.can_operate(hit).then_some(hit)
     }
 
@@ -791,7 +977,7 @@ impl Game {
             return BlockId::Air;
         }
         let id = self.world.get_block(pos[0], pos[1], pos[2]);
-        if id == BlockId::Air || id == BlockId::Bedrock {
+        if !id.is_breakable() {
             self.last_target = Some(pos);
             return id;
         }
@@ -799,9 +985,7 @@ impl Game {
         self.mining_progress.remove(&pos);
         self.refresh_ground_after_edit(platform::SIM_DT_NS as f32 / 1_000_000_000.0);
         // 挖掉的方块以掉落物形式留在地上，玩家靠近 2 格内才自动拾取
-        if id != BlockId::Water {
-            self.drops.push(DropItem::spawn(&self.world, id, pos, 1));
-        }
+        self.drops.push(DropItem::spawn(&self.world, id, pos, 1));
         self.last_target = Some(pos);
         id
     }
@@ -863,7 +1047,7 @@ impl Game {
         plane_only: bool,
     ) -> BlockId {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
-        let Some(hit) = self.camera.sample(&self.world, u, v).map(|s| s.world_pos) else {
+        let Some(hit) = self.camera.sample_interaction(&mut self.world, u, v).map(|s| s.world_pos) else {
             self.begin_action();
             self.reject_action(ActionRejectReason::Blocked);
             return BlockId::Air;
@@ -892,24 +1076,18 @@ impl Game {
     ///   不再用 `toward_camera_step()` 的 `[0,+1,0]` 偏移到看不见的头顶层。
     /// * 垂直侧视：投影第一命中块 `sample.world_pos` 沿视线朝相机方向的紧邻格
     ///   （如朝南看时是 +Z），它仍投影在同一屏幕格；整条射线都没有命中时返回 None。
-    pub fn place_target_from_screen_cell(&self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> Option<[i32; 3]> {
+    pub fn place_target_from_screen_cell(&mut self, sx: i32, sy: i32, half_w: i32, half_h: i32) -> Option<[i32; 3]> {
         let [u, v] = self.camera.screen_cell_to_plane(sx, sy, half_w, half_h);
         if self.camera.mode == SliceMode::Horizontal {
             return Some(self.camera.plane_cell_from_plane_coord(u, v));
         }
-        let hit = self.camera.sample(&self.world, u, v)?.world_pos;
-        let step = self.camera.toward_camera_step();
-        Some([hit[0] + step[0], hit[1] + step[1], hit[2] + step[2]])
-    }
-
-    /// 选中框颜色：目标位置可操作（半径内且未被实体方块阻挡）为绿色，否则为红色
-    /// （红色即不可操作，渲染层同时画红色斜线填充）。
-    #[inline]
-    pub fn selection_color(&self, target: [i32; 3]) -> [u8; 3] {
-        if self.can_operate(target) {
-            SELECTION_IN_REACH
-        } else {
-            SELECTION_OUT_OF_REACH
+        match self.camera.sample_interaction(&mut self.world, u, v) {
+            Some(s) if s.block == BlockId::Water => Some(s.world_pos),
+            Some(s) => {
+                let step = self.camera.toward_camera_step();
+                Some([s.world_pos[0] + step[0], s.world_pos[1] + step[1], s.world_pos[2] + step[2]])
+            }
+            None => None,
         }
     }
 
@@ -934,11 +1112,24 @@ impl Game {
             let block = self.inventory.selected_block();
             return self.place_at(target, block);
         }
-        let Some(hit) = self.camera.sample(&self.world, u, v).map(|s| s.world_pos) else {
+        let water_cell = self.camera.sample(&mut self.world, u, v).is_some_and(|s| s.block == BlockId::Water);
+        let Some(hit) = self.camera.sample_interaction(&mut self.world, u, v).map(|s| s.world_pos) else {
+            if water_cell {
+                let target = self.camera.plane_to_world(u, v);
+                self.inventory.refill_selected_from_backpack();
+                let block = self.inventory.selected_block();
+                return self.place_at(target, block);
+            }
             self.begin_action();
             self.reject_action(ActionRejectReason::Blocked);
             return false;
         };
+        let water_target = self.camera.plane_to_world(u, v);
+        if water_cell && self.in_reach(water_target) && !self.line_blocked(water_target) {
+            self.inventory.refill_selected_from_backpack();
+            let block = self.inventory.selected_block();
+            return self.place_at(water_target, block);
+        }
         if plane_only && !self.in_operation_plane(hit) {
             self.begin_action();
             self.reject_action(ActionRejectReason::Blocked);
@@ -960,17 +1151,6 @@ impl Game {
         let block = self.inventory.selected_block();
         self.place_at(target, block)
     }
-}
-
-/// 选中框（半径内）：绿色。
-pub const SELECTION_IN_REACH: [u8; 3] = [90, 230, 120];
-/// 选中框（半径外）：红色。
-pub const SELECTION_OUT_OF_REACH: [u8; 3] = [240, 70, 70];
-
-/// 选中框颜色：可操作绿，否则红。
-#[inline]
-pub fn selection_color_for_state(operable: bool) -> [u8; 3] {
-    if operable { SELECTION_IN_REACH } else { SELECTION_OUT_OF_REACH }
 }
 
 #[cfg(test)]
@@ -1078,7 +1258,7 @@ mod tests {
         // 起跳并持续向 +X 移动，应越过台阶落到 y=7.0
         g.apply_input(&[Action::Jump, Action::MoveRight]);
         g.tick();
-        for _ in 0..40 {
+        for _ in 0..18 {
             g.apply_input(&[Action::MoveRight]);
             g.tick();
         }
@@ -1105,12 +1285,41 @@ mod tests {
     fn automatic_step_up_in_horizontal_mode() {
         let mut g = ground_game();
         g.world.set_block(1, 6, 0, BlockId::Stone);
+        // 初始与台阶顶都对齐整格足底高度；连续浮点移动应平滑抬升并最终停在 y=7
+        let mut saw_fractional_y = false;
         for _ in 0..20 {
             g.apply_input(&[Action::MoveRight]);
             g.tick();
+            if g.pos[1] > 6.001 && g.pos[1] < 6.999 {
+                saw_fractional_y = true;
+            }
         }
         assert!(g.pos[0] > 1.0, "should step over 1-block ledge, x={}", g.pos[0]);
         assert!(g.pos[1] >= 6.99, "should be on top of step, y={}", g.pos[1]);
+        assert!(saw_fractional_y, "step-up should be continuous, not snap to integer y");
+        assert!((g.pos[1] - 7.0).abs() < 0.01, "should land on step top y=7, got {}", g.pos[1]);
+    }
+
+    #[test]
+    fn continuous_aabb_blocks_diagonal_corner_and_stops_at_exact_wall_face() {
+        let mut g = ground_game();
+        g.plane_only = false;
+        // 连续坐标：玩家 x=0.5 在列 0；墙在 x=1（左面 x=1.0），玩家半宽 0.3 → 最大 x=0.7
+        g.world.set_block(1, 6, 0, BlockId::Stone);
+        g.auto_step = false;
+        for _ in 0..60 {
+            g.apply_input(&[Action::MoveRight]);
+            g.tick();
+        }
+        assert!((g.pos[0] - 0.7).abs() < 0.01, "should stop at wall face x=0.7, got {}", g.pos[0]);
+        assert!(!g.aabb_intersects_solid(g.pos[0], g.pos[1], g.pos[2]));
+        // 足底半宽 0.3：x=0.8 时右足边缘已跨入列 1，挖掉列 0 脚下后仍应悬空（不在列 0 支撑）
+        g.pos = [0.8, 6.0, 0.5];
+        g.world.set_block(1, 6, 0, BlockId::Air);
+        g.world.set_block(0, 5, 0, BlockId::Air);
+        assert!(g.has_foot_support(), "column 1 still supports the right half of the foot AABB");
+        g.world.set_block(1, 5, 0, BlockId::Air);
+        assert!(!g.has_foot_support(), "no solid under foot AABB → starts falling");
     }
 
     #[test]
@@ -1290,9 +1499,9 @@ mod tests {
             [3, 6, 0],
             "column scan starts at the player layer, so the wood at y=6 is the first hit"
         );
-        let s = g.camera.sample(&g.world, 3, 0).unwrap();
+        let s = g.camera.sample(&mut g.world, 3, 0).unwrap();
         assert_eq!((s.depth, s.dim), (0, false), "planar-layer hit is depth 0");
-        let s_ground = g.camera.sample(&g.world, 0, 0).unwrap();
+        let s_ground = g.camera.sample(&mut g.world, 0, 0).unwrap();
         assert_eq!((s_ground.depth, s_ground.dim), (1, true), "foot support is one layer below the player layer");
 
         // 玩家升到足底 y=9 → 本层 y_plane=9：屋顶 y=8 在本层之下 → 玩家列第一命中 y=8 屋顶（depth 1）；
@@ -1606,11 +1815,11 @@ mod tests {
         g.camera.player = [0, 1, 0]; // y_plane = 0 → 该列 y<=0 无块，只有 y=5 的 Cobble 在平面之上 → 无命中
         g.camera.sync_to_player();
         assert_eq!(g.target_from_screen_cell(HW + 4, HH + 4, HW, HH), [4, 1, 4], "no hit below y_plane=1 → plane reference cell [u, y_plane, v]");
-        assert_eq!(g.camera.sample(&g.world, 4, 4), None);
+        assert_eq!(g.camera.sample(&mut g.world, 4, 4), None);
         g.camera.player = [0, 20, 0]; // y_plane = 20 → 命中 y=9 的悬空木板，depth = 20 - 9 = 11
         g.camera.sync_to_player();
         assert_eq!(g.target_from_screen_cell(HW + 4, HH + 4, HW, HH), [4, 9, 4], "player y=20");
-        let s = g.camera.sample(&g.world, 4, 4).unwrap();
+        let s = g.camera.sample(&mut g.world, 4, 4).unwrap();
         assert_eq!(s.depth, 11);
         assert!(s.dim);
 
@@ -1638,7 +1847,7 @@ mod tests {
 
     #[test]
     fn reach_distance_uses_aabb_nearest_point() {
-        let mut g = ground_game();
+        let g = ground_game();
         // 足底 [0.5,6.0,0.5]，D3 一格高身体中心 = 操作中心 [0.5,6.5,0.5]
         assert_eq!(g.reach_origin(), [0.5, 6.5, 0.5]);
         // 正下方地面块 [0,5,0] 的 AABB 最近点 [0.5,6.0,0.5] -> 0.5 格
@@ -1664,33 +1873,33 @@ mod tests {
     }
 
     #[test]
-    fn selection_color_is_green_within_reach_and_red_outside() {
+    fn can_operate_is_true_within_reach_and_false_outside() {
         for mode in [SliceMode::Horizontal, SliceMode::Vertical] {
             let mut g = ground_game();
             g.camera.set_mode(mode);
             g.camera.sync_to_player();
-            // 半径内：脚下地面 [0,5,0]（距离 1.5）、水平边界 [3,5,0] / 垂直 [3,7,0]（距离 2.5）→ 绿色
+            // 半径内：脚下地面 [0,5,0]（距离 1.5）、水平边界 [3,5,0] / 垂直 [3,7,0]（距离 2.5）→ 可操作
             assert!(g.in_reach([0, 5, 0]));
-            assert_eq!(g.selection_color([0, 5, 0]), SELECTION_IN_REACH, "{mode:?}");
+            assert!(g.can_operate([0, 5, 0]), "{mode:?}");
             let near_edge = if mode == SliceMode::Horizontal { [3, 5, 0] } else { [3, 7, 0] };
             let far_edge = if mode == SliceMode::Horizontal { [4, 5, 0] } else { [4, 7, 0] };
             // D1：水平俯视 y_plane=5 时，地面 (1,5,0)/(2,5,0) 位于视线中间；清掉后近处边界格无阻挡
             if mode == SliceMode::Horizontal {
-                g.world.set_block(1, 5, 0, BlockId::Air);
-                g.world.set_block(2, 5, 0, BlockId::Air);
+                for y in 5..=6 {
+                    g.world.set_block(1, y, 0, BlockId::Air);
+                    g.world.set_block(2, y, 0, BlockId::Air);
+                }
             }
-        assert!(g.in_reach(near_edge));
-        assert_eq!(g.selection_color(near_edge), SELECTION_IN_REACH, "{mode:?}");
-        assert_eq!(SELECTION_IN_REACH, [90, 230, 120]);
-            // 半径外（距离 3.5）→ 红色
+            assert!(g.in_reach(near_edge));
+            assert!(g.can_operate(near_edge), "{mode:?}");
+            // 半径外（距离 3.5）→ 不可操作
             assert!(!g.in_reach(far_edge));
-            assert_eq!(g.selection_color(far_edge), SELECTION_OUT_OF_REACH, "{mode:?}");
-            assert_eq!(SELECTION_OUT_OF_REACH, [240, 70, 70]);
+            assert!(!g.can_operate(far_edge), "{mode:?}");
         }
     }
 
     #[test]
-    fn selection_color_follows_the_actual_screen_cell_target() {
+    fn can_operate_follows_the_actual_screen_cell_target() {
         const HW: i32 = 30;
         const HH: i32 = 18;
         let mut g = ground_game();
@@ -1703,16 +1912,18 @@ mod tests {
         let far = g.target_from_screen_cell(HW + 4, HH, HW, HH);
         assert_eq!(near, [0, 5, 0]);
         assert_eq!(far, [4, 5, 0]);
-        assert_eq!(g.selection_color(near), SELECTION_IN_REACH);
-        assert_eq!(g.selection_color(far), SELECTION_OUT_OF_REACH);
-        // 把鼠标往右移到 x=4 与 x=3 之间，验证颜色跟着屏幕格的目标走
+        assert!(g.can_operate(near));
+        assert!(!g.can_operate(far));
+        // 把鼠标往右移到 x=4 与 x=3 之间，验证可操作判定跟着屏幕格的目标走
         let boundary = g.target_from_screen_cell(HW + 3, HH, HW, HH);
         assert_eq!(boundary, [3, 5, 0]);
-        // 清理视线中间格，使 (3,5,0) 在水平俯视无阻挡
-        g.world.set_block(1, 5, 0, BlockId::Air);
-        g.world.set_block(2, 5, 0, BlockId::Air);
+        // 清理视线中间列（含本层 y=5 与头顶 y=6），使 (3,5,0) 在水平俯视无阻挡
+        for y in 5..=6 {
+            g.world.set_block(1, y, 0, BlockId::Air);
+            g.world.set_block(2, y, 0, BlockId::Air);
+        }
         assert!(g.in_reach(boundary));
-        assert_eq!(g.selection_color(boundary), SELECTION_IN_REACH);
+        assert!(g.can_operate(boundary));
         // 垂直（朝南）：屏幕格 (HW+4, HH) 对应 x=4, y=8 → 放石头使其在半径外 → 红
         g.camera.set_mode(SliceMode::Vertical);
         g.camera.facing = Facing::South;
@@ -1727,10 +1938,10 @@ mod tests {
         g.world.set_block(0, 8, 0, BlockId::Stone);
         let far_v = g.target_from_screen_cell(HW + 4, HH, HW, HH);
         assert_eq!(far_v, [4, 8, 0]);
-        assert_eq!(g.selection_color(far_v), SELECTION_OUT_OF_REACH);
+        assert!(!g.can_operate(far_v));
         let near_v = g.target_from_screen_cell(HW, HH, HW, HH);
         assert!(g.in_reach(near_v), "near vertical target {near_v:?}");
-        assert_eq!(g.selection_color(near_v), SELECTION_IN_REACH);
+        assert!(g.can_operate(near_v));
     }
 
     #[test]
@@ -1945,8 +2156,8 @@ mod tests {
         let near = [1, 6, 0];
         let far = [2, 6, 0];
         assert!(g.in_reach(far));
-        assert_eq!(g.selection_color(near), SELECTION_IN_REACH);
-        assert_eq!(g.selection_color(far), SELECTION_OUT_OF_REACH);
+        assert!(g.can_operate(near));
+        assert!(!g.can_operate(far));
         let near_cell = g.camera.plane_to_screen_cell(1, 0, hw, hh);
         let far_cell = g.camera.plane_to_screen_cell(2, 0, hw, hh);
         assert_eq!(g.operable(near_cell[0], near_cell[1], hw, hh), Some(near));
@@ -1977,8 +2188,8 @@ mod tests {
         let near = [1, 8, 0];
         let far = [2, 8, 0];
         assert!(g.in_reach(far));
-        assert_eq!(g.selection_color(near), SELECTION_IN_REACH);
-        assert_eq!(g.selection_color(far), SELECTION_OUT_OF_REACH);
+        assert!(g.can_operate(near));
+        assert!(!g.can_operate(far));
         let [nu, nv] = g.camera.world_to_plane(near[0], near[1], near[2]).unwrap();
         let [fu, fv] = g.camera.world_to_plane(far[0], far[1], far[2]).unwrap();
         let near_cell = g.camera.plane_to_screen_cell(nu, nv, hw, hh);
@@ -1993,8 +2204,59 @@ mod tests {
         let mut g = ground_game();
         g.world.set_block(1, 6, 0, BlockId::Water);
         g.world.set_block(2, 6, 0, BlockId::Stone);
-        assert_eq!(g.selection_color([2, 6, 0]), SELECTION_IN_REACH);
+        assert!(g.can_operate([2, 6, 0]));
         assert_eq!(g.mine_screen_cell(hw + 2, hh, hw, hh, false), BlockId::Stone);
         assert!(!g.last_action_rejected);
+    }
+
+    /// 第十一轮水规则：水不可挖；左键穿透水命中投影射线上下一个非水方块，
+    /// 右键直接覆盖水格；选中态左半（挖掘）红、右半（放置）随可覆盖性判定。
+    #[test]
+    fn water_is_unbreakable_and_interaction_passes_through_water() {
+        let hw = VIEW_HALF_W;
+        let hh = VIEW_HALF_H;
+        // 水平：地面 y=5 上方水 y=6，玩家在 [0.5,6.0,0.5]，格 (1,6,0) 为水，下方 (1,5,0) 石头
+        let mut g = ground_game();
+        g.plane_only = false;
+        g.world.set_block(1, 6, 0, BlockId::Water);
+        let cell = g.camera.plane_to_screen_cell(1, 0, hw, hh);
+        assert!(!BlockId::Water.is_breakable());
+        assert_eq!(g.target_from_screen_cell(cell[0], cell[1], hw, hh), [1, 5, 0]);
+        assert_eq!(
+            g.camera.sample_interaction(&mut g.world, 1, 0).map(|s| s.world_pos),
+            Some([1, 5, 0])
+        );
+        // 选中态：水不可挖（左半红），但可覆盖（右半绿）
+        assert_eq!(g.screen_selection_state(cell[0], cell[1], hw, hh, false), (false, true));
+        // 左键穿透水挖掉下方石头，水仍在
+        assert_eq!(g.mine_screen_cell(cell[0], cell[1], hw, hh, false), BlockId::Stone);
+        assert_eq!(g.world.get_block(1, 5, 0), BlockId::Air);
+        assert_eq!(g.world.get_block(1, 6, 0), BlockId::Water);
+        // 右键用默认快捷栏方块覆盖水格
+        g.world.set_block(1, 7, 0, BlockId::Stone);
+        assert!(g.place_screen_cell(cell[0], cell[1], hw, hh, false, false));
+        assert_ne!(g.world.get_block(1, 6, 0), BlockId::Water);
+        // 直接调用 mine_at 挖水同样拒绝（另取一格水）
+        g.world.set_block(2, 6, 0, BlockId::Water);
+        assert_eq!(g.mine_at([2, 6, 0]), BlockId::Water);
+        assert_eq!(g.world.get_block(2, 6, 0), BlockId::Water, "water cannot be mined directly");
+
+        // 垂直：玩家 (0,6,0) 朝南，平面层 z=0 格 (1,6,0) 为水，z=-1 为石头
+        let mut g = ground_game();
+        g.camera.set_mode(SliceMode::Vertical);
+        g.camera.sync_to_player();
+        g.plane_only = false;
+        g.world.set_block(1, 6, 0, BlockId::Water);
+        g.world.set_block(1, 6, -1, BlockId::Stone); // 向世界内部（South 相机 z=-1）
+        g.world.set_block(1, 7, 0, BlockId::Stone); // 水正上方提供六向实体邻居
+        let cell = g.camera.plane_to_screen_cell(1, -6, hw, hh);
+        assert_eq!(g.target_from_screen_cell(cell[0], cell[1], hw, hh), [1, 6, -1]);
+        assert_eq!(g.screen_selection_state(cell[0], cell[1], hw, hh, false), (false, true));
+        assert_eq!(g.target_from_screen_cell(cell[0], cell[1], hw, hh), [1, 6, -1]);
+        assert_eq!(g.mine_screen_cell(cell[0], cell[1], hw, hh, false), BlockId::Stone);
+        assert_eq!(g.world.get_block(1, 6, 0), BlockId::Water);
+        assert_eq!(g.world.get_block(1, 6, -1), BlockId::Air);
+        assert!(g.place_screen_cell(cell[0], cell[1], hw, hh, true, false));
+        assert_ne!(g.world.get_block(1, 6, 0), BlockId::Water);
     }
 }
