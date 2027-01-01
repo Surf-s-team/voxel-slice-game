@@ -12,3 +12,6 @@
 /settings.toml
 target-ao-check/
 shots/tmp-run11*/
+
+# example scratch traces
+crates/game/examples/

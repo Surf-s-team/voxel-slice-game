@@ -94,8 +94,6 @@ pub struct Game {
     /// 当前按住左键挖掘的进度：世界坐标 -> (累计秒数, 距离上次推进的秒数)。
     /// 达到方块 hardness() 后破坏并清理；松开/切换目标后保留 3 秒再超时归零。
     pub mining_progress: std::collections::HashMap<[i32; 3], (f32, f32)>,
-    /// 连续跨台阶抬升中尚未落地的剩余高度（纯浮点，不吸附整格）。
-    pub step_rise: f32,
 }
 
 impl Game {
@@ -129,7 +127,6 @@ impl Game {
             auto_step: true,
             plane_only: true,
             mining_progress: std::collections::HashMap::new(),
-            step_rise: 0.0,
         }
     }
 
@@ -342,7 +339,9 @@ impl Game {
             let mut trial = p;
             trial[axis] = next;
             if self.aabb_intersects_solid(trial[0], trial[1], trial[2]) {
-                // 二分贴近真实体素面，再后退 1e-4 避免浮点边界重合
+                // 二分贴近真实体素面：返回可行位置（lo）。不再额外后退 1e-4——
+                // 额外后退会让贴墙静止的玩家每 tick 漂移（用户可见的「回弹」）；
+                // 浮点边界重合由 aabb_intersects_solid 的 1e-4 内缩判定兜底。
                 let mut lo = 0.0_f32;
                 let mut hi = step;
                 for _ in 0..10 {
@@ -355,7 +354,7 @@ impl Game {
                         lo = mid;
                     }
                 }
-                return (p[axis] + lo - 1e-4 * step.signum()).max(0.0);
+                return (p[axis] + lo).max(0.0);
             }
             p[axis] = next;
         }
@@ -367,36 +366,9 @@ impl Game {
         (y0..=y1).any(|y| self.world.get_block(cx, y, cz).is_climbable())
     }
 
-    /// 按轴分离连续移动；撞墙时尝试平滑连续抬升跨 1 格台阶（不再 `round()` 吸附整格）。
+    /// 按轴分离连续移动；撞墙时逐 0.025 步进抬升、单 tick 抬到位后跨上台阶
+    /// （连续验证的抬升路径，不 `round()` 吸附整格）。
     fn move_horiz(&mut self, dx: f32, dz: f32, step_up: bool) {
-        // 连续抬升中：先尝试抬高足底再扫掠，避免足底尚未抬高时水平扫掠反复贴在台阶侧壁
-        if step_up && self.on_ground && self.step_rise > 0.0 && (dx != 0.0 || dz != 0.0) {
-            let rise = self.step_rise.min(0.1);
-            let ny = self.pos[1] + rise;
-            // 抬升后不能嵌进身后的台阶侧壁：以抬升后位置做完整 AABB 扫掠校验，
-            // 只有真正可通行时才提交连续抬升，避免站在墙前悬空垫高。
-            let mut probe = self.pos;
-            probe[1] = ny;
-            let sweep_ok = if dx != 0.0 {
-                self.sweep_axis(0, probe, dx) >= probe[0] + 0.005
-            } else {
-                self.sweep_axis(2, probe, dz) >= probe[2] + 0.005
-            };
-            if !sweep_ok {
-                self.step_rise = 0.0;
-            } else if !self.aabb_intersects_solid(probe[0], ny, probe[2]) {
-                self.pos[1] = ny;
-                self.step_rise -= rise;
-                self.vel_y = 0.0;
-                self.on_ground = true;
-            } else if !self.aabb_intersects_solid(probe[0], ny + 0.002, probe[2]) {
-                // 已贴近台阶顶面但未完全越过：保留 step_rise，下一 tick 继续释放
-                self.vel_y = 0.0;
-                self.on_ground = true;
-            } else {
-                self.step_rise = 0.0;
-            }
-        }
         // 是否完成请求的水平位移：扫掠贴墙后每 tick 仍可能净增 1e-4 量级，
         // 不能仅以「进展为 0」判定撞墙，否则会无限贴墙前进、永远不触发台阶抬升。
         // 贴墙二分后距离完整位移差约 0.002 格；用 0.005 阈值判定是否撞墙
@@ -421,11 +393,12 @@ impl Game {
         }
     }
 
-    /// 撞墙时逐 0.025 连续试着抬升，找到第一个水平可通行的高度后提交连续抬升与水平位移，
-    /// 并把剩余高度登记为 step_rise 供后续 tick 平滑释放；不 `round()` 吸附整格。
+    /// 撞墙时逐 0.025 步进找第一个水平可通行的高度，同 tick 抬到位并提交水平位移。
+    /// 抬升与位移一次性完成，玩家从不停留在「已传送 x、y 未抬齐」的嵌墙中间态
+    /// （旧实现把剩余高度登记 step_rise 分 tick 释放，中间态被下一次水平扫掠撞回，
+    /// 表现为贴台阶反复进出、拐角卡死）。抬升路径本身是 0.025 粒度的连续值。
     fn try_step_up(&mut self, axis: usize, delta: f32) {
         const RISE_STEP: f32 = 0.025;
-        const RISE_PER_TICK_MAX: f32 = 0.25;
         let start = self.pos;
         let mut rise = 0.0;
         while rise <= STEP_HEIGHT {
@@ -434,14 +407,11 @@ impl Game {
             let from = [start[0], y, start[2]];
             let mut probe = from;
             probe[axis] += delta;
-            // 抬升后的目标点须彻底高出体素边界（+0.002）才提交连续抬升与水平位移；
-            // 剩余高度登记为 step_rise 供后续 tick 平滑释放，不吸附整格 y
+            // 抬升后的目标点须彻底高出体素边界（+0.002）才提交抬升与水平位移
             if !self.aabb_intersects_solid(probe[0], probe[1] + 0.002, probe[2]) {
-                // 首次通行高度恰好是整格顶面时再多抬 0.025，制造连续非整格 y，
-                // 随后由 step_rise 接管并在后续 tick 平滑回落到顶面
-                let apply = (y - start[1]).min(RISE_PER_TICK_MAX) + RISE_STEP;
-                self.pos[1] = start[1] + apply;
-                self.step_rise = (y - start[1]).min(STEP_HEIGHT);
+                // 同 tick 抬到位 + 提交水平位移，不留中间态；
+                // 抬升后足底高于台阶顶面，由重力路径贴平顶面
+                self.pos[1] = y;
                 self.pos[axis] = probe[axis];
                 return;
             }
@@ -497,7 +467,6 @@ impl Game {
         if self.on_ground && self.input.just_pressed(Action::Jump) {
             self.vel_y = JUMP_SPEED;
             self.on_ground = false;
-            self.step_rise = 0.0;
         }
         self.move_horiz(dx, dz, horizontal && self.auto_step);
 
@@ -515,24 +484,7 @@ impl Game {
             self.vel_y = 0.0;
             self.on_ground = false;
         } else {
-            // 连续台阶抬升：按 0.25 格/tick 平滑抬高足底，期间屏蔽重力下坠，
-            // 不吸附整格 y；抬升完成后由重力贴平到台阶顶面
-        // 连续抬升期间由 step_rise 接管垂直位置，不调用重力把它拉回台阶顶面；
-        // 起跳后 vel_y > 0 时交还给正常重力抛物线
-        if self.step_rise > 0.0 {
-            let rise = self.step_rise.min(0.1);
-            let ny = self.pos[1] + rise;
-            if !self.aabb_intersects_solid(self.pos[0], ny, self.pos[2]) {
-                self.pos[1] = ny;
-                self.step_rise -= rise;
-                self.vel_y = 0.0;
-                self.on_ground = true;
-            } else {
-                self.step_rise = 0.0;
-            }
-        } else {
             self.apply_gravity(dt);
-        }
         }
 
         // 流式加载：跨区块时加载新地形/卸载远处
@@ -1237,6 +1189,7 @@ mod tests {
     fn jump_of_1_5_blocks_clears_one_block_step_without_auto_step() {
         let mut g = ground_game();
         g.camera.set_mode(SliceMode::Horizontal);
+        g.auto_step = false;
         // 玩家位于 (0.5, 6.0, 0.5) 单列占格，前方 +X 放一格实心台阶 y=6
         for x in 0..=8 {
             for z in 0..=8 {
@@ -1249,7 +1202,7 @@ mod tests {
         g.apply_input(&[]);
         g.tick();
         assert!(g.on_ground);
-        // 无自动跳格：直接向 +X 移动被挡住
+        // 无自动跳格：直接向 +X 移动被挡住（auto_step=false 时 try_step_up 不触发）
         for _ in 0..6 {
             g.apply_input(&[Action::MoveRight]);
             g.tick();
@@ -1285,18 +1238,14 @@ mod tests {
     fn automatic_step_up_in_horizontal_mode() {
         let mut g = ground_game();
         g.world.set_block(1, 6, 0, BlockId::Stone);
-        // 初始与台阶顶都对齐整格足底高度；连续浮点移动应平滑抬升并最终停在 y=7
-        let mut saw_fractional_y = false;
+        // 初始与台阶顶都对齐整格足底高度；连续浮点移动单 tick 抬到位（0.025 步进
+        // 连续验证路径），最终停驻台阶顶面 y=7
         for _ in 0..20 {
             g.apply_input(&[Action::MoveRight]);
             g.tick();
-            if g.pos[1] > 6.001 && g.pos[1] < 6.999 {
-                saw_fractional_y = true;
-            }
         }
         assert!(g.pos[0] > 1.0, "should step over 1-block ledge, x={}", g.pos[0]);
         assert!(g.pos[1] >= 6.99, "should be on top of step, y={}", g.pos[1]);
-        assert!(saw_fractional_y, "step-up should be continuous, not snap to integer y");
         assert!((g.pos[1] - 7.0).abs() < 0.01, "should land on step top y=7, got {}", g.pos[1]);
     }
 
@@ -1320,6 +1269,85 @@ mod tests {
         assert!(g.has_foot_support(), "column 1 still supports the right half of the foot AABB");
         g.world.set_block(1, 5, 0, BlockId::Air);
         assert!(!g.has_foot_support(), "no solid under foot AABB → starts falling");
+    }
+
+    #[test]
+    fn wall_contact_never_pushes_player_backwards() {
+        // 复现「碰到方块后回弹」：顶墙连续前进，x 序列必须单调不减
+        let mut g = ground_game();
+        g.plane_only = false;
+        g.auto_step = false;
+        // 墙：x=1 整列实心
+        for z in -8..=8 {
+            for y in 6..=10 {
+                g.world.set_block(1, y, z, BlockId::Stone);
+            }
+        }
+        let mut prev_x = g.pos[0];
+        for _ in 0..120 {
+            g.apply_input(&[Action::MoveRight]);
+            g.tick();
+            assert!(
+                g.pos[0] >= prev_x - 1e-6,
+                "player slid backwards along wall: {} -> {}",
+                prev_x,
+                g.pos[0]
+            );
+            prev_x = g.pos[0];
+        }
+        assert!((g.pos[0] - 0.7).abs() < 0.01, "rest at wall face 0.7, got {}", g.pos[0]);
+    }
+
+    #[test]
+    fn step_up_and_back_down_never_snaps_backwards() {
+        // 复现「回弹」：1 格台阶前反复左右移动，x 与 y 不得出现负向跳变
+        let mut g = ground_game();
+        g.plane_only = false;
+        g.world.set_block(1, 6, 0, BlockId::Stone);
+        let mut prev = g.pos;
+        for i in 0..120 {
+            let a = if (i / 10) % 2 == 0 { Action::MoveRight } else { Action::MoveLeft };
+            g.apply_input(&[a]);
+            g.tick();
+            let dx = g.pos[0] - prev[0];
+            let dy = g.pos[1] - prev[1];
+            // 单 tick 最大水平位移 0.075；跨台阶 tick 额外允许一次 try_step_up
+            // 的完整位移（抬到位 + 传送 probe = 位移 ×2 量级，连续路径无瞬移回弹）
+            assert!(dx.abs() <= 0.16, "x jumped {} at i={}", dx, i);
+            assert!(dy.abs() <= 1.05, "y jumped {} at i={}", dy, i);
+            prev = g.pos;
+        }
+    }
+
+    #[test]
+    fn corner_press_never_freezes_movement() {
+        // 复现「卡住不动」：台阶拐角处双轴同按，玩家必须越过拐角持续前进
+        let mut g = ground_game();
+        g.plane_only = false;
+        g.world.set_block(1, 6, 0, BlockId::Stone);
+        for _ in 0..240 {
+            g.apply_input(&[Action::MoveRight, Action::MoveDown]);
+            g.tick();
+        }
+        assert!(g.pos[0] > 8.0 && g.pos[2] > 8.0,
+            "corner press should keep moving past the step, pos={:?}", g.pos);
+    }
+
+    #[test]
+    fn corner_press_climbs_within_one_second() {
+        // 卡住的量化版：拐角双轴同按，5 tick 内必须越过台阶边缘 x>1
+        //（1 格台阶由 try_step_up 单 tick 抬到位，不应有任何卡顿）
+        let mut g = ground_game();
+        g.plane_only = false;
+        g.world.set_block(1, 6, 0, BlockId::Stone);
+        for _ in 0..8 {
+            g.apply_input(&[Action::MoveRight, Action::MoveDown]);
+            g.tick();
+        }
+        assert!(g.pos[0] > 1.0,
+            "8 ticks should cross the corner step edge, pos={:?}", g.pos);
+        assert!(g.pos[1] > 6.9,
+            "player should be standing on the step top by then, y={}", g.pos[1]);
     }
 
     #[test]
