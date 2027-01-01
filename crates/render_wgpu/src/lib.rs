@@ -1033,9 +1033,12 @@ impl FrameBuffer {
         // （`p[0] ± 0.3`、`p[2] ± 0.3`）、高 `PLAYER_HEIGHT = 1.0` 格（`[p[1], p[1] + 1.0]`）；
         // 不再按整格中心/整格底边吸附。坐标换算与 `core_slice::SliceCamera::world_to_plane` 一致：
         // * 水平俯视：平面坐标 `(u, v) = (x, z)` 直接取 `p[0]`、`p[2]`；
-        // * 垂直侧视：平面格 `(u, v) = (x, -y)`（South）或 `(z, -y)`（West），水平中心取
-        //   `p[0]`（South）或 `p[2]`（West），脚底 `v = -p[1]`、上界 `v = -(p[1] + H)`；
-        //   因屏幕 y 向下递增，`v_to_px(v_top) < v_to_px(v_bot)`，故脚底在下、头顶在上。
+        // * 垂直侧视：屏幕格 sy 对应平面 v = -y；**地形格 y 的像素带是
+        //   [v_to_px(-y), v_to_px(-y) + tile)**（`draw_slice_with_visual` 第 1-4 步按离散约定把
+        //   世界格 y 画在该带）。玩家身体占用物理格 [py, py+1)，即世界格 `y = py`（足底格），
+        //   因此垂直矩形画在世界格 py 的像素带：v_top = -py、v_bot = -py + H。
+        //   （若沿用连续区间 [-(py+H), -py]，矩形会落在地形格 py 的上一格像素带，
+        //   视觉上「高出一格」——这正是第十一轮批 4 前的老 bug。）
         // 玩家永远在最前层：恒为亮黄色 `[255,220,80]` 实心，不受昼夜/亮度影响。
         if let Some(p) = player {
             let half = PLAYER_WIDTH * 0.5;
@@ -1056,7 +1059,10 @@ impl FrameBuffer {
                         core_slice::Facing::South => p[0],
                         core_slice::Facing::West => p[2],
                     };
-                    (axis, 0.0, -(py + PLAYER_HEIGHT), -py)
+                    // 地形格 y 的像素带为 [v_to_px(-y), v_to_px(-y)+tile)；玩家身体格是
+                    // 足底格 y=py（连续区间 [py, py+1)），故 v_top=-py、v_bot=-py+H
+                    // 恰好落回世界格 py 的像素带，与地形/物理采样约定对齐。
+                    (axis, 0.0, -py, -py + PLAYER_HEIGHT)
                 }
             };
             let (x0, x1, y0, y1) = match camera.mode {
@@ -1957,14 +1963,15 @@ mod tests {
         let cell = vcam.plane_to_screen_cell(0, -6, 8, 6);
         assert_eq!(cell, [8, 8]);
         fb.draw_slice_with_marker(&mut vworld, &vcam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
-        // 第九轮 D3：H=1.0，竖矩形画满 [py, py+H] = [6.0, 7.0]；相机中心 v=-(py+2)=-8，tile_px=32，
-        // 脚底屏幕 y=(-6+8+6)*32=256，上界 y=(-7+8+6)*32=224 → 竖矩形画 y=224..255；
-        // y=223 是上边界外第一行，y=256 是脚底外第一行。
-        for y in 224..256 {
+        // 第十一轮批 4 修正：地形格 y 的像素带是 [v_to_px(-y), v_to_px(-y)+tile)；玩家身体
+        // 占用物理格 [py, py+1) = 世界格 y=6（足底格）。相机中心 v=-(py+2)=-8，tile_px=32，
+        // 该格像素带 y=[f(-6), f(-5)) = [(-6+8+6)*32, (-5+8+6)*32) = 256..288；
+        // y=255 是带外第一行，y=288 是足底格带下边界。
+        for y in 256..288 {
             assert_eq!(fb_px(&fb, 8 * t + t / 2, y), [255, 220, 80], "vertical player body y={y}");
         }
-        assert_ne!(fb_px(&fb, 8 * t + t / 2, 223), [255, 220, 80], "top edge at py + H exactly");
-        assert_ne!(fb_px(&fb, 8 * t + t / 2, 256), [255, 220, 80], "bottom edge aligned to foot");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, 255), [255, 220, 80], "no band above foot cell");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, 288), [255, 220, 80], "no pixel below foot band");
         // 竖矩形宽度 0.6 格：格内距中心 0.4*t 处（x=0.1*t）在碰撞体外
         assert_ne!(fb_px(&fb, 8 * t + t / 10, 240), [255, 220, 80]);
     }
@@ -2443,26 +2450,28 @@ mod tests {
         let atlas = build_atlas_rgba();
         let mut world = VoxelWorld::new();
         let mut cam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
-        cam.center[1] = -6; // 令玩家脚底 v=-6 恰好落在屏幕中心格，便于核对上下边界
+        cam.center[1] = -6; // 令玩家足底格 y=6 恰好落在屏幕中心格，便于核对上下边界
         let t = MIN_TILE_PX as usize;
         let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         let py = 6.0f32;
         fb.draw_slice_with_marker(&mut world, &cam, 8, 6, &atlas, Some([0.5, py, 0.5]), None);
-        // 中心格 sy=6 对应平面 v=-6，故脚底 v=-py=-6 → 格 6 上边界 y=6*t；
-        // 第九轮 D3：竖矩形画满 [py, py+H]（H=1.0，不再减 eps）→ 上界 v=-(py+1)=-7 → 屏幕 y=6*t - t = 160。
-        let foot_y = ((-py - cam.center[1] as f32 + 6.0) * t as f32).round() as usize;
-        let head_y = ((-(py + PLAYER_HEIGHT) - cam.center[1] as f32 + 6.0) * t as f32).round() as usize;
-        assert_eq!(foot_y, 6 * t);
-        assert_eq!(head_y, 160);
+        // 地形格 y 的像素带是 [v_to_px(-y), v_to_px(-y)+tile)；玩家身体占用物理格
+        // [py, py+1) 即世界格 y=py（足底格），矩形应画在该格的像素带：
+        // head_y = v_to_px(-py) = (-py - center + half_h)*t = 6*t = 192，
+        // foot_y = v_to_px(-py + H) = 7*t = 224。
+        let head_y = ((-py - cam.center[1] as f32 + 6.0) * t as f32).round() as usize;
+        let foot_y = ((-py + PLAYER_HEIGHT - cam.center[1] as f32 + 6.0) * t as f32).round() as usize;
+        assert_eq!(head_y, 6 * t);
+        assert_eq!(foot_y, 7 * t);
         for y in head_y..foot_y {
             assert_eq!(fb_px(&fb, 8 * t + t / 2, y), [255, 220, 80], "y={y}");
         }
-        assert_ne!(fb_px(&fb, 8 * t + t / 2, foot_y), [255, 220, 80], "no pixel below foot");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, foot_y), [255, 220, 80], "no pixel below foot band");
         assert_ne!(fb_px(&fb, 8 * t + t / 2, head_y - 1), [255, 220, 80], "no extra height above H");
         // 水平偏移正确：列中心 (cx+0.5) 对齐屏幕格中心（宽 0.6 格）
-        assert_eq!(fb_px(&fb, 8 * t + t / 2, 180), [255, 220, 80]);
-        assert_ne!(fb_px(&fb, 8 * t + t / 10, 180), [255, 220, 80]);
-        assert_ne!(fb_px(&fb, 8 * t + t - t / 10, 180), [255, 220, 80]);
+        assert_eq!(fb_px(&fb, 8 * t + t / 2, 200), [255, 220, 80]);
+        assert_ne!(fb_px(&fb, 8 * t + t / 10, 200), [255, 220, 80]);
+        assert_ne!(fb_px(&fb, 8 * t + t - t / 10, 200), [255, 220, 80]);
     }
 
     #[test]
