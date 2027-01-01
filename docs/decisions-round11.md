@@ -70,3 +70,15 @@
 | 4 | 冲突审计与死代码清理 | `render_wgpu` 删除：`CUTOUT_LINE_GAIN`、`cutout_fade_px`、`plus_mark_spacing`、`HATCH_COLOR`、`hatch_spacing`、`hatch_width`、`cutout_line_width`、`fog_alpha(i32)`/`fog_sigma(i32)` 旧包装、`build_atlas_rgba_procedural`（旧程序化图集）、`draw_outline`/`draw_outline_hatched`/`draw_outline_marked` 及 2 个旧 outline 测试；`FogCurve` 去重：唯一定义在 `render_wgpu::FogCurve`，`game::settings` 改 `pub use render_wgpu::FogCurve`，`Settings::fog_alpha` 委托 `render_wgpu::fog_alpha_curve`，`main.rs::fog_params` 直接赋值不再手工映射；`game` 删除 `selection_color` / `selection_color_for_state` / `SELECTION_IN_REACH` / `SELECTION_OUT_OF_REACH`（颜色只留 `render_wgpu::GLYPH_GREEN/GLYPH_RED`，选中态统一由 `screen_selection_state` 返回 `(mine_ok, place_ok)`）；清理未用依赖：根 `Cargo.toml` 删 `license`/`rayon`/`rkyv`，`wgpu` 从 `render_wgpu`/根依赖移除（当前呈现为 CPU `FrameBuffer` + `softbuffer`，`TileInstance` 32 字节布局与着色器源码保留作后续 GPU 接入预留）；`game/Cargo.toml` 删 `ui`；修 `unused mut` 2 处 | `cargo check --workspace --all-targets --offline` 0 warning；`cargo test --workspace --offline` 165 passed；`cargo build -p game --offline` 成功 |
 
 实机验证命令（本机）：`VOXEL_M0_DEMO=1 VOXEL_NO_LOAD=1 VOXEL_CAPTURE_DIR=shots\tmp-run11b VOXEL_CAPTURE_CURSOR=600,360` 启动 `target\debug\game.exe`，约 9 秒后结束进程，产出 `m1-horizontal-3.ppm`、`m1-horizontal-8.ppm`、`m1-vertical-41.ppm`（960×576，tile 48）。水平帧：水面整片蓝、陆地整片棕灰（相邻实心合并无格线）、陆地边缘 3px 侧壁带；垂直帧：剖开面不再向内变黑，树/草/土/水材质正常，玩家黄色竖矩形 28×48 px，选中图标红锤/绿方块正常。
+
+## 六、用户三点实机反馈（2027-01-02 落地）
+
+用户试玩后提出三点反馈，全部修复并本地提交（不推远端）：
+
+| # | 反馈 | 根因 | 修复 | 提交 |
+|---|---|---|---|---|
+| ① | 撞墙后往回弹一下 | `sweep_axis` 扫掠受阻后回退 1e-4 格 + `try_step_up` 跨 tick 二次位移叠加，把「贴墙静止」变成「先顶进再弹出」的抖动 | 删除 1e-4 回退（扫掠结果即最终位置）；`try_step_up` 的抬升在同一 tick 内一次性完成（`RISE_PER_TICK_MAX`/`step_rise` 每 tick 释放机制整体移除），垂直段不再有残余抬升 | `1470191` fix(game): eliminate wall-bounce jitter and corner step deadlock in swept AABB movement |
+| ② | 全遮蔽处仍偏亮、「黑暗不可知」 | `SKY_LIGHT_BASE = 0.35`：sky=0 的洞穴/剖开暗处仍保留 35% 亮度 | 降到 `SKY_LIGHT_BASE = 0.03`（保留 3% 让洞穴轮廓勉强可辨，与「未加载=15」区分）；文档与端点测试同步 | `680212f` feat(render): sky-light shade floor 0.35 -> 0.03, fully occluded caves render near-black |
+| ③ | 相机/掉落物/缩放锚点随玩家整格跳动 | 相机 `center:[i32;2]` 离散锚定玩家格；掉落物 `plane_to_screen_cell` 取整格；`center_for_zoom_anchor` 在整数格域换算 | 相机加连续 `center_f:[f32;2]`（`sync_to_player` 直接写玩家连续坐标，渲染/鼠标换算全部改读 center_f）；掉落物投影改连续浮点；zoom 锚点连续化并重写 `zoom_anchor_keeps_pointed_cell_stable` 为连续断言（<1e-4） | `16f7f53` feat(render,game): continuous camera center_f, float drop projection and float zoom anchor |
+
+验证：三点修复后 `cargo test --workspace --offline` **169 passed / 0 failed**（game 78、其余不变），`cargo check --workspace --all-targets --offline` 0 warning；实机 `shots/tmp-run11c`（反馈③：连续相机无跳变、图标/掉落物正常）、`shots/tmp-run11d`（反馈②：垂直帧原剖开暗区像素实测 `(2,1,1)`≈纯黑，露天与水面亮度无回归）截图确认。
