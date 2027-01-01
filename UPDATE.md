@@ -1,5 +1,24 @@
 # 更新记录
 
+## 2027-01-02 · 第十一轮实机反馈修复：撞墙回弹、全遮蔽纯黑、相机连续化
+
+用户实机试玩提出三点反馈，全部修复（测试 165 → **169 passed**，game 74→78）。
+
+### 一、改动概览
+
+1. **撞墙回弹抖动消除**（`1470191`）：根因是 `sweep_axis` 扫掠受阻后回退 1e-4 格 + `try_step_up` 跨 tick 二次位移叠加，「贴墙静止」变成「先顶进再弹出」。修复：删除 1e-4 回退（扫掠结果即最终位置）；`try_step_up` 抬升同 tick 一次完成，`step_rise`/`RISE_PER_TICK_MAX` 每 tick 释放机制整体移除，垂直段不再有残余抬升。
+2. **全遮蔽区接近纯黑**（`680212f`）：`render_wgpu::SKY_LIGHT_BASE` 0.35 → **0.03**，`sky_light_shade(level) = 0.03 + 0.97 × level/15`。sky=0 的洞穴/剖开暗区实测像素 `(2,1,1)`≈纯黑；保留 3% 让洞穴轮廓勉强可辨、与「未加载=15」区分。露天与水面亮度无回归。
+3. **相机/掉落物/缩放锚点连续化**（`16f7f53`）：`SliceCamera` 新增连续中心 `center_f:[f32;2]`，`sync_to_player` 直接写玩家连续坐标（原 `center:[i32;2]` 随玩家整格跳动）；渲染、鼠标拾取换算、掉落物投影（`plane_to_screen_cell` 取整格 → 连续浮点）、`center_for_zoom_anchor` 缩放锚点全部改连续；`zoom_anchor_keeps_pointed_cell_stable` 重写为连续断言（<1e-4）。
+4. **文档**（`6389dce` + `c6fcabd`）：`docs/decisions-round11.md` 新增第六节反馈表（根因/修复/提交号/实测）；README 验证基线与投影视图/玩家物理条目同步。
+
+### 二、验证
+
+- `cargo test --workspace --offline`：**169 passed / 0 failed**（`core_gen` 13、`core_slice` 23、`core_world` 15、`game` 78、`platform` 2、`render_wgpu` 36、`ui` 2）；`cargo check --workspace --all-targets --offline` 0 warning。
+- 实机截图（`shots/tmp-run11c`、`shots/tmp-run11d`，临时目录已删）：连续相机移动无跳变、图标/掉落物正常；垂直帧暗区近纯黑，露天与水面无回归。
+- 提交链：`c6fcabd` → `6389dce` → `680212f` → `16f7f53` → `1470191`（第十一轮本体）。
+
+---
+
 ## 2027-01-01 · 第十一轮：透水交互、连续浮点运动、MC 天光、台阶侧壁 + 接触 AO、死代码清理
 
 - **测试基线**：`cargo test --workspace --offline` → **165 passed / 0 failed**（`core_gen` 13、`core_slice` 23、`core_world` 15、`game` 74、`platform` 2、`render_wgpu` 36、`ui` 2）；`cargo check --workspace --all-targets --offline` 0 warning；`cargo build -p game --offline` 成功
