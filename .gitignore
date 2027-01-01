@@ -15,3 +15,7 @@ shots/tmp-run11*/
 
 # example scratch traces
 crates/game/examples/
+
+# cargo local cache created by CARGO_HOME misconfig
+.cargo/
+shots/tmp-run12*

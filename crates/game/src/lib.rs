@@ -354,7 +354,10 @@ impl Game {
                         lo = mid;
                     }
                 }
-                return (p[axis] + lo).max(0.0);
+                // 注意：不得用 .max(0.0) 截断——那会把负坐标区（x<0/z<0）撞墙的
+                // 玩家直接拉到坐标 0（表现为跨多格瞬移；若落点嵌在实心里则永久卡死）。
+                // 世界坐标全轴均可为负，此处必须原样返回二分结果。
+                return p[axis] + lo;
             }
             p[axis] = next;
         }
@@ -1300,6 +1303,86 @@ mod tests {
             prev_x = g.pos[0];
         }
         assert!((g.pos[0] - 0.7).abs() < 0.01, "rest at wall face 0.7, got {}", g.pos[0]);
+    }
+
+    #[test]
+    fn negative_coordinate_wall_contact_never_teleports_to_origin() {
+        // 复现「往左一直走撞方块就瞬移」：负坐标区撞墙时，sweep_axis 不得把
+        // 坐标截断到 0（历史遗留的 .max(0.0) 会把 x=-5.x 直接拉到 x=0）。
+        let mut g = ground_game();
+        g.plane_only = false;
+        g.auto_step = false;
+        // 把玩家放到负坐标区并搭一条 y=6 的行走地面（足底站 y=7 顶面）
+        g.pos = [-5.5, 7.0, 0.5];
+        for x in -9..=-4 {
+            g.world.set_block(x, 6, 0, BlockId::Stone);
+        }
+        // 墙：x=-7 整列实心（从玩家右侧挡住向左的移动）
+        for y in 6..=10 {
+            g.world.set_block(-7, y, 0, BlockId::Stone);
+        }
+        g.on_ground = true;
+        let mut prev_x = g.pos[0];
+        for _ in 0..120 {
+            g.apply_input(&[Action::MoveLeft]);
+            g.tick();
+            assert!(
+                g.pos[0] <= prev_x + 1e-6 && g.pos[0] <= -5.5,
+                "negative-coordinate wall contact must never teleport: {} -> {}",
+                prev_x,
+                g.pos[0]
+            );
+            assert!(
+                !g.aabb_intersects_solid(g.pos[0], g.pos[1], g.pos[2]),
+                "player must never end up inside a solid block, pos={:?}",
+                g.pos
+            );
+            prev_x = g.pos[0];
+        }
+        // 墙在 x=-7 列，其右面 x=-6.0；玩家半宽 0.3 → 应停在 x=-5.7（原样负坐标，
+        // 而不是被 .max(0.0) 截断到 x=0）
+        assert!(
+            (g.pos[0] - (-5.7)).abs() < 0.01,
+            "should rest at wall face x=-5.7, got {}",
+            g.pos[0]
+        );
+    }
+
+    #[test]
+    fn negative_coordinate_rest_at_wall_is_stable_and_unstuck() {
+        // 瞬移落点若嵌在实心里（x=0 地形）会永久卡死——负坐标贴墙静止后
+        // 挖掉墙必须能继续移动（不产生「卡进方块里无法动弹」）。
+        let mut g = ground_game();
+        g.plane_only = false;
+        g.auto_step = false;
+        g.pos = [-5.5, 7.0, 0.5];
+        for x in -9..=-4 {
+            g.world.set_block(x, 6, 0, BlockId::Stone);
+        }
+        for y in 6..=10 {
+            g.world.set_block(-7, y, 0, BlockId::Stone);
+        }
+        g.on_ground = true;
+        for _ in 0..60 {
+            g.apply_input(&[Action::MoveLeft]);
+            g.tick();
+        }
+        let rest_x = g.pos[0];
+        assert!((rest_x - (-5.7)).abs() < 0.01, "must rest in negative coordinates, got {}", rest_x);
+        // 挖掉墙后应能继续向左前进（不再被任何残留状态卡死）
+        for y in 6..=10 {
+            g.world.set_block(-7, y, 0, BlockId::Air);
+        }
+        for _ in 0..30 {
+            g.apply_input(&[Action::MoveLeft]);
+            g.tick();
+        }
+        assert!(
+            g.pos[0] < rest_x - 0.5,
+            "after wall removed the player must keep moving left: {} -> {}",
+            rest_x,
+            g.pos[0]
+        );
     }
 
     #[test]
