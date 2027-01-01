@@ -7,8 +7,8 @@
 //!
 //! `FrameBuffer` 的绘制流程（「以玩家平面为起点的投影、雾化与剖开面」）：
 //! 1. 所有命中块的天光亮度来自 `core_world::VoxelWorld::sky_light`（MC 式 BFS，0..=15），
-//!    调制系数 `sky_light_shade = 0.35 + 0.65 * (level / 15)`（`SKY_LIGHT_BASE = 0.35`：
-//!    露天 15 → 1.0，最暗 0 → 0.35）；先乘图集材质色与倒角，再乘 `OFF_PLANE_SHADE = 0.55`
+//!    调制系数 `sky_light_shade = 0.03 + 0.97 * (level / 15)`（`SKY_LIGHT_BASE = 0.03`：
+//!    露天 15 → 1.0，全遮蔽 0 → 接近纯黑 0.03）；先乘图集材质色与倒角，再乘 `OFF_PLANE_SHADE = 0.55`
 //!    （depth != 0）和纵深雾化。第十一轮废弃并移除垂直侧视剖开实心块的曼哈顿距离向内变黑
 //!    （`cutout_depth_shade` / `cutout_manhattan_distance`），剖开面与俯视面同用天光公式；
 //!    剖开层实心块一律按邻接关系画倒角；
@@ -77,8 +77,9 @@ pub const WORLD_BRIGHTNESS_MIN: f32 = 0.5;
 pub const WORLD_BRIGHTNESS_MAX: f32 = 2.0;
 /// 第十一轮 Q3 方案 B：MC 式天光亮度调制的下限系数。
 /// `sky_light_shade(level) = SKY_LIGHT_BASE + (1.0 - SKY_LIGHT_BASE) * (level / 15)`，
-/// 即 `0.35 + 0.65 * (level / 15)`；`level = 15` 露天为 1.0，`level = 0` 全遮蔽为 0.35。
-pub const SKY_LIGHT_BASE: f32 = 0.35;
+/// 即 `0.03 + 0.97 * (level / 15)`；`level = 15` 露天为 1.0，`level = 0` 全遮蔽接近纯黑
+/// （保留 3% 亮度让洞穴轮廓勉强可辨——完全 0 会让玩家无法区分「这里黑」与「这里没加载」）。
+pub const SKY_LIGHT_BASE: f32 = 0.03;
 
 /// 天光亮度级上限（与 `core_world::SKY_LIGHT_MAX` 一致）。
 pub const SKY_LIGHT_LEVELS: u8 = 15;
@@ -678,7 +679,7 @@ impl FrameBuffer {
     ///
     /// 绘制流程（「以玩家平面为起点的投影、雾化与剖开面」）：
     /// 1. 每格取 `camera.sample` 的命中块与其 `sky_light`（MC 式天光 BFS，0..=15）。
-    ///    地形颜色统一乘 `sky_light_shade(level) = 0.35 + 0.65 * (level / 15)`，
+    ///    地形颜色统一乘 `sky_light_shade(level) = 0.03 + 0.97 * (level / 15)`，
     ///    再乘倒角与 `OFF_PLANE_SHADE`（`depth != 0` 为 0.55）后进入纵深雾化；
     ///    第十一轮废弃并移除垂直侧视剖开实心块的曼哈顿距离向内变黑，剖开面与俯视面同用天光公式；
     ///    实心块仍按邻接关系画倒角（邻格第一命中 `is_solid()` 则合并，否则露边画倒角）；
@@ -2379,10 +2380,10 @@ mod tests {
         }
         assert_eq!(world.sky_light(-6, 6, 0), 15, "open sky column keeps level 15");
         assert!(world.sky_light(4, 6, 0) < 15, "roofed column has weaker sky light");
-        // 天光调制端点：露天=1.0，全遮蔽=0.35，中间线性。
+        // 天光调制端点：露天=1.0，全遮蔽=SKY_LIGHT_BASE=0.03（接近纯黑），中间线性。
         assert!((sky_light_shade(15) - 1.0).abs() < 1e-6);
-        assert!((sky_light_shade(0) - 0.35).abs() < 1e-6);
-        assert!((sky_light_shade(7) - (0.35 + 0.65 * 7.0 / 15.0)).abs() < 1e-6);
+        assert!((sky_light_shade(0) - SKY_LIGHT_BASE).abs() < 1e-6);
+        assert!((sky_light_shade(7) - (SKY_LIGHT_BASE + (1.0 - SKY_LIGHT_BASE) * 7.0 / 15.0)).abs() < 1e-6);
     }
 
     #[test]
