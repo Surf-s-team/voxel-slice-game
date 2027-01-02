@@ -79,10 +79,12 @@ pub struct SliceCamera {
     pub facing: Facing,
     /// 玩家世界位置（格坐标，足底）
     pub player: [i32; 3],
-    /// 屏幕中心对应的平面格坐标：水平 = [px, pz]；垂直 = [u_p, -(py+2)]（玩家头部的投影）
+    /// 屏幕中心对应的平面格坐标（整数格，恒为 `center_f` 的 floor）：水平 = [px, pz]；
+    /// 垂直 = [u_axis, floor(-py + 0.5)]（玩家身体中心所在格带，旧头部锚点已取消）
     pub center: [i32; 2],
     /// 屏幕中心的连续平面坐标（浮点）：跟随玩家连续位置，渲染/拾取换算用它避免
-    /// 玩家在格内移动时的整格步进抖动。`center` 恒为其四舍五入（兼容旧 i32 消费方）。
+    /// 玩家在格内移动时的整格步进抖动。`center` 恒为其 floor（屏幕格 sx 覆盖平面区间
+    /// `[center_f + sx - half_w, +1)`，其整数格 = floor(center_f) + 偏移）。
     pub center_f: [f32; 2],
     /// 玩家头顶是否被不透明方块覆盖（地下 / 山洞 / 建筑内），仅作提示信息。
     /// 仅在水平模式结合世界数据更新；垂面模式恒为 false。不改变任何采样结果。
@@ -113,22 +115,37 @@ impl SliceCamera {
         self.sync_to_player();
     }
 
-    /// 相机中心跟随玩家；`facing` 改变后也应调用以刷新垂直投影的 u 轴。
+    /// 相机中心跟随玩家（整数格近似：直接取整数格坐标，等价于格内无小数偏移）；
+    /// `facing` 改变后也应调用。与 `sync_to_player_f` 同一锚点语义（水平=玩家所在格、
+    /// 垂直=玩家身体中心），只是输入只有整数格——`tick` 等有连续位置的调用方应优先用
+    /// `sync_to_player_f`，否则格内小数位置会丢失、画面整格跳。
     pub fn sync_to_player(&mut self) {
+        let p = self.player;
+        self.sync_to_player_f([p[0] as f32, p[1] as f32, p[2] as f32]);
+    }
+
+    /// 连续相机（2027-01-02 反馈）：直接以玩家连续浮点位置为锚，每 tick 无整格吸附。
+    /// * 水平：中心 = `[pos[0], pos[2]]`（玩家碰撞块中心，恒在屏幕正中）；
+    /// * 垂直：中心 = `[axis, -pos[1] + 0.5]` —— 玩家矩形 v 区间为 [-py, -py+H]
+    ///   （离散格带约定，见 render_wgpu 第 6 步注释），其中心 v = -py + 0.5，
+    ///   以此为屏幕中心即玩家身体严格居中；旧「头部余量 +2」锚点取消。
+    /// `center`（i32）写为 `center_f` 的 **floor**：屏幕格 sx 覆盖平面区间
+    /// [center_f + sx - half_w, +1)，其整数格 = floor(center_f) + 偏移；
+    /// 用 round 会在半格锚点（如 pos.x=0.5）时整体偏一格，导致拾取/交互与画面错位。
+    pub fn sync_to_player_f(&mut self, pos: [f32; 3]) {
         match self.mode {
             SliceMode::Horizontal => {
-                self.center_f = [self.player[0] as f32, self.player[2] as f32];
+                self.center_f = [pos[0], pos[2]];
             }
             SliceMode::Vertical => {
-                // 垂面屏幕坐标 v = -world_y，统一由 world_to_plane 求相机中心，
-                // 保证玩家头部始终落在屏幕正中且朝向翻转后不镜像错位。
-                let c = self
-                    .world_to_plane(self.player[0], self.player[1] + 2, self.player[2])
-                    .unwrap_or([self.player[0], -(self.player[1] + 2)]);
-                self.center_f = [c[0] as f32, c[1] as f32];
+                let axis = match self.facing {
+                    Facing::South => pos[0],
+                    Facing::West => pos[2],
+                };
+                self.center_f = [axis, -pos[1] + 0.5];
             }
         }
-        self.center = [self.center_f[0].round() as i32, self.center_f[1].round() as i32];
+        self.center = [self.center_f[0].floor() as i32, self.center_f[1].floor() as i32];
         self.cave_mode = false;
     }
 
@@ -550,11 +567,13 @@ mod tests {
         assert_eq!(Facing::South.next_facing(), Facing::West);
         assert_eq!(Facing::West.next_facing(), Facing::South);
 
-        // 切到 West 后相机中心 = 玩家头部投影 [pz, -(py+2)]，向 +X 扫视，u=+z。
+        // 切到 West 后相机中心 = 玩家身体中心投影 [pz, -py+0.5]（2027-01-02 反馈：
+        // 玩家严格居中，旧「头部余量 +2」锚点取消），向 +X 扫视，u=+z。
+        // 整数格近似：sync_to_player 以格中心 (+0.5) 为连续位置 → center = floor(-4+0.5) = -4。
         cam.facing = cam.facing.next_facing();
         cam.sync_to_player();
         assert_eq!(cam.facing, Facing::West);
-        assert_eq!(cam.center, [5, -6]);
+        assert_eq!(cam.center, [5, -4]);
         assert_eq!(cam.vertical_plane_t(), 3);
         assert_eq!(cam.toward_camera_step(), [-1, 0, 0]);
         // West 平面 x=3、视线 +X：plane_to_world(u,v) = [3, -v, u]，u=+z、v=-y。
@@ -563,11 +582,11 @@ mod tests {
         assert_eq!(cam.world_to_plane(3 + 2, 5, 1), Some([1, -5]));
         assert_eq!(cam.ray_depth([3 + 2, 5, 1]), 2);
 
-        // 再切回 South：中心 = [px, -(py+2)]，向 -Z 扫视，u=+x。
+        // 再切回 South：中心 = [px+0.5 取整, -py+0.5 取整]，向 -Z 扫视，u=+x。
         cam.facing = cam.facing.next_facing();
         cam.sync_to_player();
         assert_eq!(cam.facing, Facing::South);
-        assert_eq!(cam.center, [3, -6]);
+        assert_eq!(cam.center, [3, -4]);
         assert_eq!(cam.vertical_plane_t(), 5);
         assert_eq!(cam.toward_camera_step(), [0, 0, 1]);
         // South 平面 z=5、视线 -Z：plane_to_world(u,v) = [u, -v, 5]，u=+x、v=-y。
@@ -881,24 +900,35 @@ mod tests {
     fn mode_switch_keeps_player_centered() {
         let mut cam = SliceCamera::new(SliceMode::Horizontal, [12, 6, -8]);
         assert_eq!(cam.center, [12, -8]);
-        cam.set_mode(SliceMode::Vertical); // 默认 South：center = [px, -(py+2)] = [12, -8]
-        assert_eq!(cam.center, [12, -8]);
+        // 垂直锚点已改为玩家身体中心（-py+0.5，格中心近似取整 -6）：
+        // 模式切换保持玩家居中、不跳变。
+        cam.set_mode(SliceMode::Vertical);
+        assert_eq!(cam.center, [12, -6]);
         cam.set_mode(SliceMode::Horizontal);
         assert_eq!(cam.center, [12, -8]);
     }
 
     #[test]
     fn vertical_center_maps_headroom_to_screen_center() {
+        // 2027-01-02 反馈：垂直相机锚 = 玩家身体中心（v = -py + 0.5），玩家方块
+        // 严格居中——身体中心落在屏幕中心格；足底格在中心下一格、头顶格在上一格。
         for facing in [Facing::South, Facing::West] {
             let mut cam = SliceCamera::new(SliceMode::Vertical, [12, 6, -8]);
             cam.facing = facing;
             cam.sync_to_player();
-            let head = cam.world_to_plane(12, 8, -8).unwrap();
-            assert_eq!(cam.center, head, "{facing:?}");
-            assert_eq!(cam.plane_to_screen_cell(head[0], head[1], 30, 18), [30, 18], "{facing:?}");
-            // 足底投影在屏幕中心下方 2 格（v = -y，y 越大 v 越小 → 足底在更下方）。
+            // West 时 u 轴 = +z，u 锚取 pos.z = -8；South 时 u 锚取 pos.x = 12。v 锚同为 -6。
+            let body_center = match facing {
+                Facing::South => [12, -6],
+                Facing::West => [-8, -6],
+            };
+            assert_eq!(cam.center, body_center, "{facing:?}");
+            assert_eq!(cam.plane_to_screen_cell(body_center[0], body_center[1], 30, 18), [30, 18], "{facing:?}");
+            // 足底格与身体中心格同格带（v_foot = -6 = center，格中心近似下同为 -6）；
+            // 身体顶格 v = -7 在中心上方 1 格。
             let foot = cam.world_to_plane(12, 6, -8).unwrap();
-            assert_eq!(cam.plane_to_screen_cell(foot[0], foot[1], 30, 18), [30, 20], "{facing:?}");
+            assert_eq!(cam.plane_to_screen_cell(foot[0], foot[1], 30, 18), [30, 18], "{facing:?}");
+            let head = cam.world_to_plane(12, 7, -8).unwrap();
+            assert_eq!(cam.plane_to_screen_cell(head[0], head[1], 30, 18), [30, 17], "{facing:?}");
         }
     }
 
@@ -1085,6 +1115,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 连续相机（2027-01-02 反馈）：sync_to_player_f 直接以玩家连续坐标定锚，
+    /// `center` 恒为 `center_f` 的 floor（含负数与半格锚点），屏幕格换算与 floor 网格严格互逆。
+    #[test]
+    fn continuous_camera_anchor_tracks_float_position_and_floors_center() {
+        // 水平：中心 = [pos.x, pos.z]，与足底 y 无关。
+        let mut cam = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
+        for pos in [[0.5f32, 6.0, 0.5], [0.9, 6.0, -0.1], [-0.25, 6.0, 0.0], [-3.7, 6.0, -0.001], [12.0, 6.0, -8.0]] {
+            cam.sync_to_player_f(pos);
+            assert_eq!(cam.center_f, [pos[0], pos[2]], "horizontal center_f follows float position");
+            assert_eq!(cam.center, [pos[0].floor() as i32, pos[2].floor() as i32], "center = floor(center_f)");
+            // 屏幕格 ↔ 整数平面格严格互逆（含负格）。
+            for (sx, sy) in [(0, 0), (30, 18), (59, 35), (7, 12)] {
+                let plane = cam.screen_cell_to_plane(sx, sy, 30, 18);
+                assert_eq!(cam.plane_to_screen_cell(plane[0], plane[1], 30, 18), [sx, sy]);
+            }
+        }
+        // 垂直：中心 = [axis, -pos.y + 0.5]；半格锚点 -5.5 → center -6。
+        let mut vcam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
+        vcam.facing = Facing::West;
+        vcam.sync_to_player_f([0.5, 6.0, -3.5]);
+        assert_eq!(vcam.center_f, [-3.5, -5.5], "West axis = z; body-center v = -py + 0.5");
+        assert_eq!(vcam.center, [-4, -6], "floor of half-cell anchors");
+        vcam.sync_to_player_f([0.5, 5.75, -3.5]);
+        assert_eq!(vcam.center_f[1], -5.25);
+        assert_eq!(vcam.center[1], -6, "y is continuous: center stays floor until -5.0 is reached");
+        vcam.sync_to_player_f([0.5, 5.5, -3.5]);
+        assert_eq!(vcam.center_f[1], -5.0);
+        assert_eq!(vcam.center[1], -5);
+        // tick 用连续位置：同一整数格内的移动不再让相机整格停住。
+        let mut g = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
+        g.sync_to_player_f([0.5, 6.0, 0.5]);
+        let before = g.plane_to_screen_cell_f(2.0, 0.5, 30, 18);
+        g.sync_to_player_f([0.75, 6.0, 0.5]);
+        let after = g.plane_to_screen_cell_f(2.0, 0.5, 30, 18);
+        assert_eq!(g.center, [0, 0], "same integer cell");
+        assert!((after[0] - before[0] + 0.25).abs() < 1e-5, "screen position moves continuously with the player");
     }
 
     #[test]

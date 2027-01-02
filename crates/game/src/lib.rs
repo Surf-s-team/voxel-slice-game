@@ -492,10 +492,10 @@ impl Game {
 
         // 流式加载：跨区块时加载新地形/卸载远处
         self.stream_if_needed();
-        // 相机中心跟随玩家（水平 [px,pz]；垂直玩家头部投影居中），再刷新头顶遮挡提示
-        let cell = self.player_cell();
-        self.camera.player = cell;
-        self.camera.sync_to_player();
+        // 相机中心跟随玩家连续位置（2027-01-02 反馈：完全同步、无整格吸附；
+        // 玩家恒在屏幕正中），再刷新头顶遮挡提示
+        self.camera.player = self.player_cell();
+        self.camera.sync_to_player_f(self.pos);
         // 每帧根据头顶遮挡刷新洞穴模式，避免移动/挖掘/切换后状态滞留
         self.camera.update_cave_mode(&self.world);
         // 掉落物物理与 2 格内自动拾取
@@ -1578,8 +1578,8 @@ mod tests {
         g.apply_input(&[Action::ToggleSliceMode]);
         g.tick();
         assert_eq!(g.camera.mode, SliceMode::Vertical);
-        // 垂直投影：玩家头部 (0, 6+2, 0) 的平面投影 [u, v] = [0, -8] 落在屏幕中心
-        assert_eq!(g.camera.center, [0, -8]);
+        // 垂直投影（2027-01-02 反馈）：锚 = 玩家身体中心 v=-py+0.5，整数 center=[0,-6]（floor(-5.5)）
+        assert_eq!(g.camera.center, [0, -6]);
         assert_eq!(g.camera.player, [0, 6, 0]);
         assert!(!g.camera.cave_mode, "vertical mode never reports cave hint");
         // 松开一个 tick，让下一个 Tab 形成新的上升沿
@@ -1837,25 +1837,25 @@ mod tests {
                 // 两种模式都取屏幕中心附近、玩家 3 格操作半径内的可见格。
                 // 水平（D3）：屏幕格 (HW+1, HH) 对应列 (1,0)（玩家紧邻列；玩家自己那列 (0,0) 的本层格是身体，放置会被 PlayerOverlap 拒绝），
                 // 俯视从 y=6 向下命中顶层石头 y=5（depth 1）；
-                // 垂直：屏幕中心 v 对齐 headroom y+2=8，即世界 y=6（玩家头部高度），
-                // 该高度在纯空气地面上无命中，因此先在玩家身侧放一块石头作为第一命中块。
+                // 垂直：屏幕中心 v 对齐身体中心 v=-py+0.5（2027-01-02 反馈），center=floor(-py+0.5)=-6，
+                // 屏幕中心格 (HW,HH) 的整数格 v=center[1]=-6 → 世界 y=6（足底格带，玩家身体所在格），
+                // 中心上方一格 (HW,HH-1) → y=7。在 y=7 放石头作为第一命中，并在其身后 2 格再放一块（挖掉近块后的新命中）。
                 let (target, expect_y) = match mode {
                     SliceMode::Horizontal => (g.target_from_screen_cell(HW + 1, HH, HW, HH), 5),
                     SliceMode::Vertical => {
-                    // 垂直投影：屏幕中心 (HW,HH) 对应 u=0、v=-8 即世界 y=8（玩家 y=6 上方 2 格）。
-                        // 在玩家所在深度放一块石头（成为第一命中），并在其身后 2 格再放一块（挖掉近块后的新命中）。
                         let far = match facing {
-                            Facing::South => [0, 8, -2],
-                            Facing::West => [2, 8, 0],
+                            Facing::South => [0, 7, -2],
+                            Facing::West => [2, 7, 0],
                         };
                         g.world.set_block(far[0], far[1], far[2], BlockId::Stone);
-                        g.world.set_block(0, 8, 0, BlockId::Stone);
-                        ([0, 8, 0], 8)
+                        g.world.set_block(0, 7, 0, BlockId::Stone);
+                        ([0, 7, 0], 7)
                     }
                 };
                 let (sx, sy) = match mode {
                     SliceMode::Horizontal => (HW + 1, HH),
-                    SliceMode::Vertical => (HW, HH),
+                    // 垂直整数采样格以 floor(center_f) 为锚：y=7 在身体带上方一行。
+                    SliceMode::Vertical => (HW, HH - 1),
                 };
                 assert_eq!(g.target_from_screen_cell(sx, sy, HW, HH), target, "{mode:?} {facing:?}");
                 assert_eq!(target[1], expect_y, "{mode:?} {facing:?}: target at expected height");
@@ -2039,20 +2039,20 @@ mod tests {
         }
         assert!(g.in_reach(boundary));
         assert!(g.can_operate(boundary));
-        // 垂直（朝南）：屏幕格 (HW+4, HH) 对应 x=4, y=8 → 放石头使其在半径外 → 红
+        // 垂直（朝南）：屏幕格 (HW+4, HH) 对应 x=4, y=6（足底格带）→ 放石头使其在半径外 → 红
         g.camera.set_mode(SliceMode::Vertical);
         g.camera.facing = Facing::South;
         g.camera.sync_to_player();
-        // 清空 y=8 整层，避免远处生成地形的树叶/树干进入垂直射线
+        // 清空 y=6 整层，避免远处生成地形的树叶/树干进入垂直射线
         for x in -8..=8 {
             for z in -8..=8 {
-                g.world.set_block(x, 8, z, BlockId::Air);
+                g.world.set_block(x, 6, z, BlockId::Air);
             }
         }
-        g.world.set_block(4, 8, 0, BlockId::Stone);
-        g.world.set_block(0, 8, 0, BlockId::Stone);
+        g.world.set_block(4, 6, 0, BlockId::Stone);
+        g.world.set_block(0, 6, 0, BlockId::Stone);
         let far_v = g.target_from_screen_cell(HW + 4, HH, HW, HH);
-        assert_eq!(far_v, [4, 8, 0]);
+        assert_eq!(far_v, [4, 6, 0]);
         assert!(!g.can_operate(far_v));
         let near_v = g.target_from_screen_cell(HW, HH, HW, HH);
         assert!(g.in_reach(near_v), "near vertical target {near_v:?}");
@@ -2106,17 +2106,19 @@ mod tests {
             g.camera.sync_to_player();
             // 近处屏幕格（偏移 2 格，玩家头附近）：命中块在 3 格操作半径内，可挖
             let near_sx = VIEW_HALF_W + 2;
-            let near_pos = g.target_from_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
+            // 垂直：整数采样格锚定 floor(center_f)，屏幕中心行是足底格带 y=6，上方一行 (sy=HH-1) 才是 y=7。
+            let near_sy = if mode == SliceMode::Vertical { VIEW_HALF_H - 1 } else { VIEW_HALF_H };
+            let near_pos = g.target_from_screen_cell(near_sx, near_sy, VIEW_HALF_W, VIEW_HALF_H);
             if mode == SliceMode::Vertical {
-                // 垂直投影：屏幕中心行 v 对应世界 y=8（玩家头 6+2），先在该高度放石头作为第一命中
+                // 垂直投影：屏幕格 sy=HH-1 对应世界 y=7，在此放石头作为第一命中
                 let side = match g.camera.facing {
-                    Facing::South => [near_pos[0], 8, 0],
-                    Facing::West => [0, 8, near_pos[2]],
+                    Facing::South => [near_pos[0], 7, 0],
+                    Facing::West => [0, 7, near_pos[2]],
                 };
                 g.world.set_block(side[0], side[1], side[2], BlockId::Stone);
-                let near_pos = g.target_from_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
+                let near_pos = g.target_from_screen_cell(near_sx, near_sy, VIEW_HALF_W, VIEW_HALF_H);
                 assert!(g.in_reach(near_pos), "{mode:?} near hit {near_pos:?} should be in reach");
-                assert_eq!(g.mine_screen_cell(near_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Stone);
+                assert_eq!(g.mine_screen_cell(near_sx, near_sy, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Stone);
                 assert!(!g.last_action_rejected);
             } else {
                 // D1：水平俯视 y_plane=5；先清掉玩家与近处目标之间的平面阻挡
@@ -2129,16 +2131,16 @@ mod tests {
 
             // 偏移 6 格（屏幕半宽 30）：目标远超 3 格，挖/放均拒绝
             let far_sx = VIEW_HALF_W + 6;
-            let far_pos = g.target_from_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H);
+            let far_pos = g.target_from_screen_cell(far_sx, near_sy, VIEW_HALF_W, VIEW_HALF_H);
             assert!(!g.in_reach(far_pos), "{mode:?} far cell should be out of reach");
             g.world.set_block(far_pos[0], far_pos[1], far_pos[2], BlockId::Stone);
             let inv = hotbar_snapshot(&g);
-            assert_eq!(g.mine_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Air);
+            assert_eq!(g.mine_screen_cell(far_sx, near_sy, VIEW_HALF_W, VIEW_HALF_H, false), BlockId::Air);
             assert_eq!(g.world.get_block(far_pos[0], far_pos[1], far_pos[2]), BlockId::Stone);
             assert_eq!(hotbar_snapshot(&g), inv);
             assert!(g.last_action_rejected);
             assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
-            assert!(!g.place_screen_cell(far_sx, VIEW_HALF_H, VIEW_HALF_W, VIEW_HALF_H, false, false));
+            assert!(!g.place_screen_cell(far_sx, near_sy, VIEW_HALF_W, VIEW_HALF_H, false, false));
             assert_eq!(hotbar_snapshot(&g), inv);
             assert!(g.last_action_rejected);
             assert_eq!(g.last_reject_reason, Some(ActionRejectReason::OutOfReach));
@@ -2248,10 +2250,11 @@ mod tests {
         g.camera.set_mode(SliceMode::Vertical);
         g.camera.sync_to_player();
         let sx = VIEW_HALF_W;
+        // 中心上一格：v=-py-0.5 → 整数 v=-py-1 = -7，世界 y=7（悬空无六向邻居）
         let sy = VIEW_HALF_H - 1;
         // 悬空单元没有任何六向实体邻居
         let target = g.plane_cell_at_screen(sx, sy, VIEW_HALF_W, VIEW_HALF_H);
-        assert_eq!(target, [0, 9, 0], "one row above the old spot so the target stays inside reach");
+        assert_eq!(target, [0, 7, 0], "one row above the body-center band so the target stays inside reach");
         assert!(g.in_reach(target));
         g.inventory.hotbar[g.inventory.selected] = ItemStack::new(BlockId::Stone, 4);
         assert!(!g.place_screen_cell(sx, sy, VIEW_HALF_W, VIEW_HALF_H, false, true));

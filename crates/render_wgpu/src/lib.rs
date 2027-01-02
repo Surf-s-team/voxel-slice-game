@@ -591,7 +591,7 @@ pub fn cell_to_screen_pixel(sx: i32, sy: i32, tile_px: u32) -> (u32, u32) {
 
 /// 缩放时锚定某个像素点：先换算到世界平面连续坐标，再用新缩放让该点仍落在
 /// 同一像素位置，从而保证视野/指向不漂移。返回新的相机中心连续坐标 `[f32;2]`；
-/// 调用方负责据此回写 `SliceCamera::center_f` 与四舍五入的 `center`。
+/// 调用方负责据此回写 `SliceCamera::center_f` 与 floor 的 `center`。
 pub fn center_for_zoom_anchor(
     center_f: [f32; 2],
     half_w: i32,
@@ -626,11 +626,16 @@ pub struct FrameBuffer {
     pub height: u32,
     pub tile_px: u32,
     pub rgb: Vec<u8>,
-    /// 最近一次 `draw_slice_with_visual` 第 1 步采出的格网（行优先 cols×rows），
+    /// 最近一次 `draw_slice_with_visual` 第 1 步采出的采样格网（行优先 cols×rows，
+    /// 比可见视口格多右侧 1 列与下方 1 行，用于覆盖亚格平移后新露出的边缘），
     /// 供 `draw_layer_outline` 直接复用，保证轮廓与地形采样完全同源。
     pub last_hits: Vec<Option<core_slice::Sample>>,
     pub last_cols: i32,
     pub last_rows: i32,
+    /// 最近一次地形绘制时整格采样网格相对视口左上角的像素偏移 `[shift_x, shift_y]`（均 ≤ 0）。
+    /// 相机连续中心 `center_f` 的小数部分使整格网格整体平移，地形因此随玩家平滑移动；
+    /// 鼠标拾取、轮廓与选中图标都叠加同一偏移，保证它们与所指采样格像素级对齐。
+    pub view_shift_px: [i32; 2],
 }
 
 impl FrameBuffer {
@@ -648,6 +653,7 @@ impl FrameBuffer {
             last_hits: Vec::new(),
             last_cols: 0,
             last_rows: 0,
+            view_shift_px: [0, 0],
         }
     }
 
@@ -764,41 +770,47 @@ impl FrameBuffer {
         if cols == 0 || rows == 0 || w == 0 || h == 0 {
             return;
         }
+        // 连续相机（2027-01-02 反馈）：整格采样网格锚定在整数格 `camera.center`（= floor(center_f)），
+        // 相机连续中心的小数部分折算成整格网格的整体像素平移 `view_shift_px`（∈ (-tile, 0]）。
+        // 玩家在格内移动时网格平滑滚动、不再整格跳变；采样格仍与 `screen_cell_to_plane`
+        // （交互/轮廓/选中图标）完全同源。为覆盖平移后新露出的右/下边缘，多采 1 列与 1 行。
+        let frac_x = camera.center[0] as f32 - camera.center_f[0];
+        let frac_y = camera.center[1] as f32 - camera.center_f[1];
+        let shift_x = (frac_x * tile_px as f32).round() as i32;
+        let shift_y = (frac_y * tile_px as f32).round() as i32;
+        self.view_shift_px = [shift_x, shift_y];
+        let gcols = cols + 1;
+        let grows = rows + 1;
 
         // 第 1 步：逐屏幕格采样，收集命中块（图集 tile、纵深 d、天光亮度 sky_light）。
         // 像素画布只覆盖可见格区域；视口比 tile 网格大/小的边距像素保持 clear 的黑色。
         world.refresh_sky_light();
-        let cw = cols * tile;
-        let ch = rows * tile;
-        let mut hits: Vec<Option<core_slice::Sample>> = Vec::with_capacity(cols * rows);
-        for sy in 0..rows {
-            for sx in 0..cols {
-                // 相机中心取连续坐标 `center_f`：玩家在格内移动时画面平滑跟随，
-                // 采样仍在四舍五入后的整数平面格上进行（世界格本身离散）。
-                let [uf, vf] = camera.screen_cell_to_plane_f(sx as i32, sy as i32, half_w, half_h);
-                let (u, v) = (uf.round() as i32, vf.round() as i32);
+        let cw = gcols * tile;
+        let ch = grows * tile;
+        let mut hits: Vec<Option<core_slice::Sample>> = Vec::with_capacity(gcols * grows);
+        for sy in 0..grows {
+            for sx in 0..gcols {
+                let [u, v] = camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
                 hits.push(camera.sample(world, u, v));
             }
         }
         // 留存第 1 步格网供 `draw_layer_outline` 复用（与地形采样同源，见结构体字段注释）。
         self.last_hits = hits.clone();
-        self.last_cols = cols as i32;
-        self.last_rows = rows as i32;
+        self.last_cols = gcols as i32;
+        self.last_rows = grows as i32;
 
         // 第 1.5 步：平面层透明水下面的第一命中（d≥1）作为水的底色，提前收集，
         // 既供第 2 步叠色，也供倒角判邻（水下的地形同样要按自己的邻居决定是否合并）。
-        let mut bg_hits: Vec<Option<core_slice::Sample>> = vec![None; cols * rows];
-        for sy in 0..rows {
-            for sx in 0..cols {
-                let idx = sy * cols + sx;
+        let mut bg_hits: Vec<Option<core_slice::Sample>> = vec![None; gcols * grows];
+        for sy in 0..grows {
+            for sx in 0..gcols {
+                let idx = sy * gcols + sx;
                 if let Some(s) = hits[idx] {
                     if s.depth == 0
                         && !s.block.is_solid()
                         && s.block == core_world::BlockId::Water
                     {
-                        let [uf, vf] =
-                            camera.screen_cell_to_plane_f(sx as i32, sy as i32, half_w, half_h);
-                        let (u, v) = (uf.round() as i32, vf.round() as i32);
+                        let [u, v] = camera.screen_cell_to_plane(sx as i32, sy as i32, half_w, half_h);
                         bg_hits[idx] = deeper_hit(world, camera, u, v, 1);
                     }
                 }
@@ -811,11 +823,11 @@ impl FrameBuffer {
         // * `d>0`：所有命中块（含透明块）统一乘 `OFF_PLANE_SHADE = 0.55`、按纵深雾化并高斯模糊。
         // `front[idx] != 0` 表示该列有可见图集像素。
         let mut fogged: Vec<f32> = vec![0.0; cw * ch * 3];
-        let mut front: Vec<u8> = vec![0; cols * rows];
-        let mut blurred_mask: Vec<bool> = vec![false; cols * rows];
-        for sy in 0..rows {
-            for sx in 0..cols {
-                let idx = sy * cols + sx;
+        let mut front: Vec<u8> = vec![0; gcols * grows];
+        let mut blurred_mask: Vec<bool> = vec![false; gcols * grows];
+        for sy in 0..grows {
+            for sx in 0..gcols {
+                let idx = sy * gcols + sx;
                 let Some(s) = hits[idx] else { continue };
                 // 若平面层为透明水，先把后方第一命中（d>0）作为底色写入，再叠加水。
                 let background = bg_hits[idx];
@@ -855,10 +867,10 @@ impl FrameBuffer {
                     let solid_neighbor_at = |dx: i32, dy: i32| -> bool {
                         let nx = sx as i32 + dx;
                         let ny = sy as i32 + dy;
-                        if nx < 0 || nx >= cols as i32 || ny < 0 || ny >= rows as i32 {
+                        if nx < 0 || nx >= gcols as i32 || ny < 0 || ny >= grows as i32 {
                             return false;
                         }
-                        let ni = ny as usize * cols + nx as usize;
+                        let ni = ny as usize * gcols + nx as usize;
                         hits[ni].as_ref().is_some_and(|h| h.block.is_solid())
                     };
                     let top_open = !solid_neighbor_at(0, -1);
@@ -899,9 +911,9 @@ impl FrameBuffer {
         if any_blur {
             let mut tmp: Vec<f32> = vec![0.0; cw * ch * 3];
             // 水平遍：每个屏幕格按其纵深 d 对应的 σ 生成归一化 kernel，邻域可跨格取 `fogged`。
-            for sy in 0..rows {
-                for sx in 0..cols {
-                    let idx = sy * cols + sx;
+            for sy in 0..grows {
+                for sx in 0..gcols {
+                    let idx = sy * gcols + sx;
                     let Some(s) = hits[idx] else { continue };
                     if s.depth <= 0 {
                         continue;
@@ -949,9 +961,9 @@ impl FrameBuffer {
                 }
             }
             // 垂直遍：对 `tmp` 做同样处理，写回 `fogged` 后统一落盘。
-            for sy in 0..rows {
-                for sx in 0..cols {
-                    let idx = sy * cols + sx;
+            for sy in 0..grows {
+                for sx in 0..gcols {
+                    let idx = sy * gcols + sx;
                     let Some(s) = hits[idx] else { continue };
                     if s.depth <= 0 {
                         continue;
@@ -997,9 +1009,12 @@ impl FrameBuffer {
         // dist>=4 的实心剖开格与无命中格保持黑色。
         // D5 世界亮度乘在地形/雾色上并 clamp 255；玩家标记/选中框/掉落物在此之后绘制，不受影响。
         // D7 裂纹按该屏幕格命中块的世界坐标查进度 p，仅在该格内叠加黑色纹理，不参与第 3 步模糊。
-        for sy in 0..rows {
-            for sx in 0..cols {
-                let idx = sy * cols + sx;
+        // 先落到整格网格画布 `grid_rgb`（cw×ch），第 5 步侧壁/AO 也作用于它，
+        // 最后按 `view_shift_px` 平移 blit 到帧缓冲，实现连续相机下的亚格平滑滚动。
+        let mut grid_rgb: Vec<u8> = vec![0; cw * ch * 3];
+        for sy in 0..grows {
+            for sx in 0..gcols {
+                let idx = sy * gcols + sx;
                 if front[idx] == 0 {
                     continue;
                 }
@@ -1010,16 +1025,9 @@ impl FrameBuffer {
                 let stage = crack_stage(progress);
                 for dy in 0..tile {
                     let oy = sy * tile + dy;
-                    if oy >= h {
-                        continue;
-                    }
                     for dx in 0..tile {
                         let ox = sx * tile + dx;
-                        if ox >= w {
-                            continue;
-                        }
                         let o = (oy * cw + ox) * 3;
-                        let d = (oy * w + ox) * 3;
                         let mut rgb = [
                             (fogged[o] * light_gain).round().clamp(0.0, 255.0) as u8,
                             (fogged[o + 1] * light_gain).round().clamp(0.0, 255.0) as u8,
@@ -1032,18 +1040,37 @@ impl FrameBuffer {
                                 rgb[c] = ((rgb[c] as f32) * (1.0 - darkness)).round() as u8;
                             }
                         }
-                        self.rgb[d..d + 3].copy_from_slice(&rgb);
+                        grid_rgb[o..o + 3].copy_from_slice(&rgb);
                     }
                 }
             }
         }
 
         // 第 5 步：台阶侧壁高光/阴影带 + 接触 AO（第十一轮批 3，Q4/Q6 双模式启用）。
-        // 仅作用于已落到 RGB 缓冲的可见实心格边缘 1..=3px；玩家黄色矩形、选中图标、掉落物
+        // 仅作用于整格网格画布上可见实心格边缘 1..=3px；玩家黄色矩形、选中图标、掉落物
         // 均在之后绘制，不受影响。
-        for sy in 0..rows {
-            for sx in 0..cols {
-                apply_step_sidewall_and_ao(&mut self.rgb, w, h, cols, rows, tile, sx, sy, &hits);
+        for sy in 0..grows {
+            for sx in 0..gcols {
+                apply_step_sidewall_and_ao(&mut grid_rgb, cw, ch, gcols, grows, tile, sx, sy, &hits);
+            }
+        }
+
+        // 第 5.5 步：把整格网格画布按相机连续小数偏移 blit 到帧缓冲（越界部分裁剪）。
+        for gy in 0..ch {
+            let oy = gy as i32 + shift_y;
+            if oy < 0 || oy >= h as i32 {
+                continue;
+            }
+            let oy = oy as usize;
+            for gx in 0..cw {
+                let ox = gx as i32 + shift_x;
+                if ox < 0 || ox >= w as i32 {
+                    continue;
+                }
+                let ox = ox as usize;
+                let s = (gy * cw + gx) * 3;
+                let d = (oy * w + ox) * 3;
+                self.rgb[d..d + 3].copy_from_slice(&grid_rgb[s..s + 3]);
             }
         }
 
@@ -1132,24 +1159,27 @@ impl FrameBuffer {
         }
         let w = self.width as usize;
         let h = self.height as usize;
-        let x0 = sx as usize * tile;
-        let y0 = sy as usize * tile;
+        // 连续相机：整格网格已按 `view_shift_px` 平移，图标格随之平移（可为负 → 裁剪）。
+        let x0 = sx * tile as i32 + self.view_shift_px[0];
+        let y0 = sy * tile as i32 + self.view_shift_px[1];
         let mine_color = if mine_ok { GLYPH_GREEN } else { GLYPH_RED };
         let place_color = if place_ok { GLYPH_GREEN } else { GLYPH_RED };
         let half = (tile / 2).max(1);
         let t = TILE_PX as usize;
         for dy in 0..tile {
-            let y = y0 + dy;
-            if y >= h {
-                break;
+            let y = y0 + dy as i32;
+            if y < 0 || y >= h as i32 {
+                continue;
             }
+            let y = y as usize;
             let ty = (dy * t / tile).min(t - 1);
             let row_mask = HAMMER_MASK[ty];
             for dx in 0..tile {
-                let x = x0 + dx;
-                if x >= w {
-                    break;
+                let x = x0 + dx as i32;
+                if x < 0 || x >= w as i32 {
+                    continue;
                 }
+                let x = x as usize;
                 let color = if dx < half {
                     let tx = (dx * t / half).min(t - 1);
                     if row_mask & (1u16 << (t - 1 - tx)) == 0 {
@@ -1197,22 +1227,34 @@ impl FrameBuffer {
             return;
         }
         let w = self.width as usize;
-        let h = self.height as usize;
         let solid_at = |cx: usize, cy: usize| -> bool {
             hits[cy * cols + cx].as_ref().map(&hit_solid).unwrap_or(false)
         };
         // 边缘宽度：1px 已足够清晰；zoom 64 时可到 2px（与倒角宽度量级一致）。
-        let edge = (tile / 32).clamp(1, 2) as usize;
+        let edge = (tile / 32).clamp(1, 2) as i32;
+        let tile_i = tile as i32;
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        // 连续相机：地形整格网格已按 `view_shift_px` 平移，轮廓/鼠标框叠加同一偏移（负坐标裁剪）。
+        let [shift_x, shift_y] = self.view_shift_px;
+        let paint = |fb: &mut Self, px: i32, py: i32| {
+            if px >= 0 && py >= 0 && px < w_i && py < h_i {
+                let o = (py as usize * w + px as usize) * 3;
+                fb.rgb[o..o + 3].copy_from_slice(&OUTLINE_COLOR);
+            }
+        };
         // 鼠标方格框：空心 1px 矩形。
-        if sx >= 0 && sy >= 0 {
-            let x0 = sx as usize * tile;
-            let y0 = sy as usize * tile;
-            for d in 0..tile {
-                for (px, py) in [(x0 + d, y0), (x0 + d, y0 + tile - 1), (x0, y0 + d), (x0 + tile - 1, y0 + d)] {
-                    if px < w && py < h {
-                        let o = (py * w + px) * 3;
-                        self.rgb[o..o + 3].copy_from_slice(&OUTLINE_COLOR);
-                    }
+        {
+            let x0 = sx * tile_i + shift_x;
+            let y0 = sy * tile_i + shift_y;
+            for d in 0..tile_i {
+                for (px, py) in [
+                    (x0 + d, y0),
+                    (x0 + d, y0 + tile_i - 1),
+                    (x0, y0 + d),
+                    (x0 + tile_i - 1, y0 + d),
+                ] {
+                    paint(self, px, py);
                 }
             }
         }
@@ -1223,8 +1265,8 @@ impl FrameBuffer {
                 if !solid_at(cx, cy) {
                     continue;
                 }
-                let x0 = cx * tile;
-                let y0 = cy * tile;
+                let x0 = cx as i32 * tile_i + shift_x;
+                let y0 = cy as i32 * tile_i + shift_y;
                 let up = cy > 0 && solid_at(cx, cy - 1);
                 let down = cy + 1 < rows && solid_at(cx, cy + 1);
                 let left = cx > 0 && solid_at(cx - 1, cy);
@@ -1233,52 +1275,46 @@ impl FrameBuffer {
                 let up_right = up && right && cy > 0 && cx + 1 < cols && solid_at(cx + 1, cy - 1);
                 let down_left = down && left && cy + 1 < rows && cx > 0 && solid_at(cx - 1, cy + 1);
                 let down_right = down && right && cy + 1 < rows && cx + 1 < cols && solid_at(cx + 1, cy + 1);
-                let paint = |fb: &mut Self, px: usize, py: usize| {
-                    if px < fb.width as usize && py < fb.height as usize {
-                        let o = (py * fb.width as usize + px) * 3;
-                        fb.rgb[o..o + 3].copy_from_slice(&OUTLINE_COLOR);
-                    }
-                };
                 if !up {
                     for i in 0..edge {
-                        for x in 0..tile {
+                        for x in 0..tile_i {
                             paint(self, x0 + x, y0 + i);
                         }
                     }
                 }
                 if !down {
                     for i in 0..edge {
-                        for x in 0..tile {
-                            paint(self, x0 + x, y0 + tile - 1 - i);
+                        for x in 0..tile_i {
+                            paint(self, x0 + x, y0 + tile_i - 1 - i);
                         }
                     }
                 }
                 if !left {
                     for i in 0..edge {
-                        for y in 0..tile {
+                        for y in 0..tile_i {
                             paint(self, x0 + i, y0 + y);
                         }
                     }
                 }
                 if !right {
                     for i in 0..edge {
-                        for y in 0..tile {
-                            paint(self, x0 + tile - 1 - i, y0 + y);
+                        for y in 0..tile_i {
+                            paint(self, x0 + tile_i - 1 - i, y0 + y);
                         }
                     }
                 }
                 // 对角缝补笔：正邻全实心但对角是空气（八连通缺口）。
                 for (dx, dy, seam) in [
-                    (0usize, 0usize, !up_left && up && left),
-                    (tile - 1, 0, !up_right && up && right),
-                    (0, tile - 1, !down_left && down && left),
-                    (tile - 1, tile - 1, !down_right && down && right),
+                    (0i32, 0i32, !up_left && up && left),
+                    (tile_i - 1, 0, !up_right && up && right),
+                    (0, tile_i - 1, !down_left && down && left),
+                    (tile_i - 1, tile_i - 1, !down_right && down && right),
                 ] {
                     if seam {
                         for a in 0..edge {
                             for b in 0..edge {
-                                let px = if dx == 0 { x0 + a } else { x0 + tile - 1 - a };
-                                let py = if dy == 0 { y0 + b } else { y0 + tile - 1 - b };
+                                let px = if dx == 0 { x0 + a } else { x0 + dx - a };
+                                let py = if dy == 0 { y0 + b } else { y0 + dy - b };
                                 paint(self, px, py);
                             }
                         }
@@ -2057,26 +2093,32 @@ mod tests {
         let t = MIN_TILE_PX as usize;
         let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice(&mut world, &cam, 8, 6, &atlas);
-        // 相机中心 x=2、half_w=8：右边缘格 (3,6,0) -> 屏幕 (9,8)，暴露边界格 dist=0 保留纯材质色
-        assert_eq!(cam.plane_to_screen_cell(2, -6, 8, 6), [8, 8]);
-        assert_eq!(cam.plane_to_screen_cell(3, -6, 8, 6), [9, 8]);
+        // 连续相机（2027-01-02）：垂直锚点 center_f=[u, -py+0.5]=[2,-5.5]，整格采样网格以 floor
+        // 的 center=[2,-6] 为锚，故平面 (2,-6)→屏幕格 [8,6]；整格网格整体下移 shift_y=round(-0.5*t)=-16px
+        // 对齐到像素画布（`view_shift_px`）。相机中心 x=2、half_w=8：右边缘格 (3,6,0) -> 格 (9,6)。
+        assert_eq!(cam.plane_to_screen_cell(2, -6, 8, 6), [8, 6]);
+        assert_eq!(cam.plane_to_screen_cell(3, -6, 8, 6), [9, 6]);
+        let [shx, shy] = fb.view_shift_px;
+        let px_at = |sx: i32, sy: i32, dx: usize, dy: usize| -> (usize, usize) {
+            ((sx * t as i32 + dx as i32 + shx) as usize, (sy * t as i32 + dy as i32 + shy) as usize)
+        };
         assert_eq!(
-            fb_px(&fb, 9 * t + t / 2, 8 * t + t / 2),
+            { let (x, y) = px_at(9, 6, t / 2, t / 2); fb_px(&fb, x, y) },
             atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 8, 8),
             "exposed boundary cutout keeps atlas color"
         );
         assert_eq!(
-            fb_px(&fb, 9 * t + t - 1, 8 * t + t / 2),
+            { let (x, y) = px_at(9, 6, t - 1, t / 2); fb_px(&fb, x, y) },
             tinted(atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 15, 8), BEVEL_SHADOW),
             "right exposed edge shows shadowed bevel (round10: no dist==0 exemption)"
         );
         // 近墙之外 (x=5, y=6)：射线向 -Z 命中 z=-3 石墙，depth=3 → 雾化
         let [u, v] = cam.world_to_plane(5, 6, -3).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
-        assert_eq!(cell, [11, 8]);
+        assert_eq!(cell, [11, 6]);
         let stone = atlas_px(&atlas, BlockId::Stone.atlas_tile(false), 8, 8);
         assert_near(
-            fb_px(&fb, cell[0] as usize * t + t / 2, cell[1] as usize * t + t / 2),
+            { let (x, y) = px_at(cell[0], cell[1], t / 2, t / 2); fb_px(&fb, x, y) },
             fogged_pixel(stone, 3, &FogParams::default(), 15),
             3,
             "fogged stone at depth 3",
@@ -2084,7 +2126,7 @@ mod tests {
         // 完全没有命中的列 (x=7, y=6)：保持黑色
         let [u, v] = cam.world_to_plane(7, 6, -3).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
-        assert_eq!(fb_px(&fb, cell[0] as usize * t + t / 2, cell[1] as usize * t + t / 2), [0, 0, 0]);
+        assert_eq!({ let (x, y) = px_at(cell[0], cell[1], t / 2, t / 2); fb_px(&fb, x, y) }, [0, 0, 0]);
         assert_eq!(fb_px(&fb, 1, 1), [0, 0, 0]);
     }
 
@@ -2124,19 +2166,19 @@ mod tests {
         }
         let vcam = SliceCamera::new(SliceMode::Vertical, [0, 6, 0]);
         let cell = vcam.plane_to_screen_cell(0, -6, 8, 6);
-        assert_eq!(cell, [8, 8]);
+        assert_eq!(cell, [8, 6]);
         fb.draw_slice_with_marker(&mut vworld, &vcam, 8, 6, &atlas, Some([0.5, 6.0, 0.5]), None);
-        // 第十一轮批 4 修正：地形格 y 的像素带是 [v_to_px(-y), v_to_px(-y)+tile)；玩家身体
-        // 占用物理格 [py, py+1) = 世界格 y=6（足底格）。相机中心 v=-(py+2)=-8，tile_px=32，
-        // 该格像素带 y=[f(-6), f(-5)) = [(-6+8+6)*32, (-5+8+6)*32) = 256..288；
-        // y=255 是带外第一行，y=288 是足底格带下边界。
-        for y in 256..288 {
+        // 连续相机（2027-01-02）：垂直锚点 center_f=[0,-py+0.5]=[0,-5.5]，玩家身体
+        // 占用物理格 [py, py+1) = 世界格 y=6（足底格）。像素投影 v_to_px(v)=(v-center_f[1]+half_h)*tile，
+        // tile_px=32 时该格像素带 y=[f(-6), f(-5)) = [(-6+5.5+6)*32, (-5+5.5+6)*32) = 176..208；
+        // y=175 是带外第一行，y=208 是足底格带下边界。玩家恒在屏幕正中（半宽半高 8*32=256, 6*32=192）。
+        for y in 176..208 {
             assert_eq!(fb_px(&fb, 8 * t + t / 2, y), [255, 220, 80], "vertical player body y={y}");
         }
-        assert_ne!(fb_px(&fb, 8 * t + t / 2, 255), [255, 220, 80], "no band above foot cell");
-        assert_ne!(fb_px(&fb, 8 * t + t / 2, 288), [255, 220, 80], "no pixel below foot band");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, 175), [255, 220, 80], "no band above foot cell");
+        assert_ne!(fb_px(&fb, 8 * t + t / 2, 208), [255, 220, 80], "no pixel below foot band");
         // 竖矩形宽度 0.6 格：格内距中心 0.4*t 处（x=0.1*t）在碰撞体外
-        assert_ne!(fb_px(&fb, 8 * t + t / 10, 240), [255, 220, 80]);
+        assert_ne!(fb_px(&fb, 8 * t + t / 10, 192), [255, 220, 80]);
     }
 
     #[test]
@@ -2209,6 +2251,11 @@ mod tests {
         let t = MIN_TILE_PX as usize;
         let mut fb = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
         fb.draw_slice(&mut world, &cam, 8, 6, &atlas);
+        // 连续相机：整格网格按 `view_shift_px` 平移；下列读取都把格坐标换算到帧缓冲像素。
+        let [shx, shy] = fb.view_shift_px;
+        let at = |sx: usize, sy: usize, dx: usize, dy: usize| -> (i32, i32) {
+            ((sx * t + dx) as i32 + shx, (sy * t + dy) as i32 + shy)
+        };
 
         let [u, v] = cam.world_to_plane(0, 6, 0).unwrap();
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
@@ -2232,7 +2279,7 @@ mod tests {
             (water_shaded[2] as f32 * 0.65 + stone_behind[2] as f32 * 0.35).round() as u8,
         ];
         assert_near(
-            fb_px(&fb, cell[0] as usize * t + t / 2, cell[1] as usize * t + t / 2),
+            { let (x, y) = at(cell[0] as usize, cell[1] as usize, t / 2, t / 2); fb_px(&fb, x as usize, y as usize) },
             expected_water,
             4,
             "d=0 transparent water blends over fogged terrain behind, not black"
@@ -2240,7 +2287,7 @@ mod tests {
         let water_base = atlas_px(&atlas, BlockId::Water.atlas_tile(false), 8, 8);
         // 水材质左缘 0.65 叠加后方雾化石头；倒角受光系数上限 BEVEL_CORNER_HIGHLIGHT，
         // 不得超过「水原色按 0.65 叠加 + 倒角上限」的剖开块亮边阈值。
-        let water_edge = fb_px(&fb, cell[0] as usize * t, cell[1] as usize * t + t / 2);
+        let water_edge = { let (x, y) = at(cell[0] as usize, cell[1] as usize, 0, t / 2); fb_px(&fb, x as usize, y as usize) };
         let lit_max = tinted(water_base, BEVEL_CORNER_HIGHLIGHT);
         let expected_water_edge = [
             (lit_max[0] as f32 * 0.65 + stone_behind[0] as f32 * 0.35).round() as u8,
@@ -2259,7 +2306,7 @@ mod tests {
         let pcell = cam.plane_to_screen_cell(pu, pv, 8, 6);
         let plank_edge = atlas_px(&atlas, BlockId::Plank.atlas_tile(false), 15, 8);
         assert_eq!(
-            fb_px(&fb, pcell[0] as usize * t + t - 1, pcell[1] as usize * t + t / 2),
+            { let (x, y) = at(pcell[0] as usize, pcell[1] as usize, t - 1, t / 2); fb_px(&fb, x as usize, y as usize) },
             tinted(plank_edge, BEVEL_SHADOW),
             "solid cutout boundary cell facing water shows shadowed bevel"
         );
@@ -2288,8 +2335,12 @@ mod tests {
         let cell = cam.plane_to_screen_cell(u, v, 8, 6);
         let water = atlas_px(&atlas, BlockId::Water.atlas_tile(false), 8, 8);
         let expected = fogged_pixel(water, 24, &FogParams::default(), 15);
+        let [shx, shy] = fb.view_shift_px;
+        let wx = cell[0] as usize * t + t / 2;
+        let wy = cell[1] as usize * t + t / 2;
+        let (wx, wy) = ((wx as i32 + shx) as usize, (wy as i32 + shy) as usize);
         assert_near(
-            fb_px(&fb, cell[0] as usize * t + t / 2, cell[1] as usize * t + t / 2),
+            fb_px(&fb, wx, wy),
             expected,
             3,
             "d>0 transparent block is fogged like solid terrain",
@@ -2482,6 +2533,9 @@ mod tests {
         fb.draw_slice(&mut world, &cam, 8, 6, &atlas);
         let tile = BlockId::Stone.atlas_tile(false);
         let half_w = 8;
+        // 连续相机：整格网格按 `view_shift_px` 平移（垂直为半格），像素读取需叠加该偏移。
+        let [shx, shy] = fb.view_shift_px;
+        assert_eq!([shx, shy], [0, -16], "vertical half-cell anchor shifts the whole grid by half a tile");
         let cell_of = |x: i32, y: i32| -> (usize, usize) {
             let [sx, sy] = cam.plane_to_screen_cell(x, y, half_w, 6);
             (sx as usize, sy as usize)
@@ -2504,7 +2558,7 @@ mod tests {
                         open[2], open[3], open[0], open[1],
                     );
                     assert_eq!(
-                        fb_px(&fb, sx as usize * t + dx, sy as usize * t + dy),
+                        fb_px(&fb, ((sx * t + dx) as i32 + shx) as usize, ((sy * t + dy) as i32 + shy) as usize),
                         want,
                         "x={x} sky_light={level} px=({dx},{dy})"
                     );
@@ -2943,5 +2997,118 @@ mod tests {
             }
         }
         assert!(glyph_green > 0, "selection glyph must stay intact ({tile}px)");
+    }
+
+    /// 连续相机（2027-01-02 反馈）：玩家在格内移动时，整格采样网格锚定 floor(center_f)，
+    /// 小数部分折算为整格网格的整体像素平移 `view_shift_px`——地形随玩家亚格平滑滚动，
+    /// 不再整格跳变；且采样格与 `screen_cell_to_plane`（交互/轮廓/选中图标）完全同源。
+    #[test]
+    fn continuous_camera_fraction_shifts_grid_by_subtile_pixels() {
+        use core_slice::{SliceCamera, SliceMode};
+        use core_world::{BlockId, VoxelWorld};
+        let atlas = build_atlas_rgba();
+        let mut world = VoxelWorld::new();
+        for x in -20..=20 {
+            for z in -20..=20 {
+                world.set_block(x, 3, z, BlockId::Stone);
+                world.set_block(x, 4, z, BlockId::Stone);
+            }
+        }
+        let t = MIN_TILE_PX as usize;
+        let mut base = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
+        let cam0 = SliceCamera::new(SliceMode::Horizontal, [0, 6, 0]);
+        base.draw_slice(&mut world, &cam0, 8, 6, &atlas);
+        assert_eq!(base.view_shift_px, [0, 0], "integer center_f → zero shift");
+        // 采样网格比可见视口多 1 列 1 行（覆盖亚格平移后新露出的右/下边缘）。
+        assert_eq!((base.last_cols, base.last_rows), (16 + 1, 12 + 1));
+        assert_eq!(base.last_hits.len(), 17 * 13);
+
+        // 玩家在格内沿 +X 走了 0.25 格：center_f=[0.25, 0]，center=floor=[0, 0]，网格整体左移 0.25*t 像素。
+        let mut cam = cam0;
+        cam.center_f = [0.25, 0.0];
+        cam.center = [0, 0];
+        let mut moved = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
+        moved.draw_slice(&mut world, &cam, 8, 6, &atlas);
+        assert_eq!(moved.view_shift_px, [-((t / 4) as i32), 0]);
+        let sh = (-moved.view_shift_px[0]) as usize;
+        let w = moved.width as usize;
+        let h = moved.height as usize;
+        let mut compared = 0usize;
+        for y in 0..h {
+            for x in 0..(w - sh) {
+                let a = fb_px(&moved, x, y);
+                let b = fb_px(&base, x + sh, y);
+                assert_eq!(a, b, "sub-tile pan must be a pure pixel shift at ({x},{y})");
+                compared += 1;
+            }
+        }
+        assert!(compared > 0);
+        // 新露出的最右一列（宽 sh 像素）来自多采的第 17 列，不是黑边。
+        assert_ne!(fb_px(&moved, w - 1, h / 2), [0, 0, 0], "extra sampled column covers the newly exposed right edge");
+        // 采样格与整数换算同源：屏幕格 (0,0) 采到的世界格 = screen_cell_to_plane。
+        let [u, v] = cam.screen_cell_to_plane(0, 0, 8, 6);
+        assert_eq!(moved.last_hits[0].as_ref().map(|s| s.world_pos), Some([u, 4, v]));
+
+        // 负坐标同理：center_f=[-0.25, 0] → center=[-1, 0]（floor），frac = -0.75，网格左移 0.75*t。
+        let mut cam_neg = cam0;
+        cam_neg.center_f = [-0.25, 0.0];
+        cam_neg.center = [-1, 0];
+        let mut neg = FrameBuffer::with_tile_px(16 * MIN_TILE_PX, 12 * MIN_TILE_PX, MIN_TILE_PX);
+        neg.draw_slice(&mut world, &cam_neg, 8, 6, &atlas);
+        assert_eq!(neg.view_shift_px, [-((3 * t / 4) as i32), 0]);
+        // 与“世界整体右移 0.75 格”的整数画面一致：屏幕格 0 对应世界列 -1+0-8 = -9。
+        let [u_neg, _] = cam_neg.screen_cell_to_plane(0, 0, 8, 6);
+        assert_eq!(u_neg, -9);
+        assert_eq!(neg.last_hits[0].as_ref().map(|s| s.world_pos[0]), Some(-9));
+    }
+
+    /// 轮廓、鼠标方格框与左右选中图标都叠加 `view_shift_px`（随地形一起平移），负坐标安全裁剪。
+    #[test]
+    fn layer_outline_and_selection_glyphs_follow_view_shift() {
+        use core_slice::Sample;
+        use core_world::BlockId;
+        let cols = 3i32;
+        let rows = 2i32;
+        let tile = MIN_TILE_PX as usize;
+        let solid = Sample {
+            tile: 0,
+            dim: false,
+            depth: 0,
+            world_pos: [0, 0, 0],
+            block: BlockId::Stone,
+            sky_light: 15,
+        };
+        let hits = vec![Some(solid); (cols * rows) as usize];
+        let mut fb = FrameBuffer::with_tile_px(3 * MIN_TILE_PX, 2 * MIN_TILE_PX, MIN_TILE_PX);
+        fb.view_shift_px = [-16, -16];
+        // 鼠标落在网格格 (2,1)：像素原点 = 2*32-16=48, 1*32-16=16。
+        fb.draw_layer_outline(&hits, cols, rows, 2, 1, |s| s.depth == 0 && s.block.is_solid());
+        assert_eq!(fb_px(&fb, 48, 16), OUTLINE_COLOR, "mouse box follows the shifted grid");
+        assert_eq!(fb_px(&fb, 47, 16), [0, 0, 0], "no stale unshifted mouse box");
+        // 实心区域内部不描缝；外缘（左上角起于 -16,-16，已裁掉）在屏幕内的右/下边界仍在。
+        assert_eq!(fb_px(&fb, 79, 30), OUTLINE_COLOR, "solid region right edge at 3*32-16-1");
+        assert_eq!(fb_px(&fb, 30, 30), [0, 0, 0], "interior seam between solid cells is never stroked");
+        // 选中图标：右半格位于 [48,80) × [16,48)。
+        fb.draw_selection_glyphs(2, 1, true, true);
+        assert_eq!(fb_px(&fb, 48 + tile * 3 / 4, 16 + tile / 2), GLYPH_GREEN);
+        assert_eq!(fb_px(&fb, 84, 16 + tile / 2), [0, 0, 0], "glyph no longer drawn at the unshifted origin");
+        // 负像素原点（格 0 + 负偏移）不 panic，且可见部分正确裁剪绘制。
+        let mut clipped = FrameBuffer::with_tile_px(3 * MIN_TILE_PX, 2 * MIN_TILE_PX, MIN_TILE_PX);
+        clipped.view_shift_px = [-16, -16];
+        clipped.draw_layer_outline(&hits, cols, rows, 0, 0, |_| true);
+        // 格 (0,0) 的像素原点为 (-16,-16)：上/左两条边在屏外被裁掉，下边 (y=15) 与右边 (x=15) 仍可见。
+        assert_eq!(fb_px(&clipped, 0, 15), OUTLINE_COLOR, "bottom edge of a clipped mouse box still paints");
+        assert_eq!(fb_px(&clipped, 15, 0), OUTLINE_COLOR, "right edge of a clipped mouse box still paints");
+        clipped.draw_selection_glyphs(0, 0, true, true);
+        let mut lit = 0usize;
+        for y in 0..16 {
+            for x in 0..16 {
+                let p = fb_px(&clipped, x, y);
+                if p == GLYPH_GREEN || p == GLYPH_RED {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(lit > 0, "partially visible glyph at negative pixel origin still paints");
     }
 }

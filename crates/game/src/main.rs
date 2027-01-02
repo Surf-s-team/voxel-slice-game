@@ -354,7 +354,11 @@ fn main() {
                         // 当前层轮廓（2027-01-02 用户反馈）：连续外边缘 + 鼠标方格框，
                         // 与 draw_slice_with_visual 第 1 步采样格网同源（buffer.last_hits）。
                         let hits = buffer.last_hits.clone();
-                        buffer.draw_layer_outline(&hits, buffer.last_cols, buffer.last_rows, sx, sy, |s| s.block.is_solid());
+                        // 剖开层轮廓（2027-01-02 反馈）：只描 depth==0（当前剖开平面）
+                        // 的实心格外缘，背景/更深处的命中块一律不描。
+                        buffer.draw_layer_outline(&hits, buffer.last_cols, buffer.last_rows, sx, sy, |s| {
+                            s.depth == 0 && s.block.is_solid()
+                        });
                         // 选中光标（第九轮 D1）：左半格小锤子（绿=可破坏/红=不可破坏），
                         // 右半格小方块（绿=可放置/红=不可放置）；与左键挖掘/右键放置完全同源。
                         let (mine_ok, place_ok) = g.screen_selection_state(sx, sy, half_w, half_h, shift_down);
@@ -517,18 +521,25 @@ fn logical_cursor(position: winit::dpi::PhysicalPosition<f64>, scale_factor: f64
     (lp.x.max(0.0), lp.y.max(0.0))
 }
 
-/// 逻辑像素 -> 屏幕格坐标（与 FrameBuffer 的 `sx * tile_px` 绘制规则互逆），并钳制到可见格范围。
+/// 逻辑像素 -> 屏幕格坐标（与 FrameBuffer 的整格采样网格绘制规则互逆：先扣除相机连续偏移
+/// `view_shift_px`），并钳制到最近一次绘制的采样格范围（gcols × grows）。
 fn pointer_cell(
     mouse_pos: Option<(f64, f64)>,
     tile_px: u32,
     buffer: &render_wgpu::FrameBuffer,
 ) -> (i32, i32) {
     let (x, y) = mouse_pos.unwrap_or((0.0, 0.0));
-    let (sx, sy) = screen_pixel_to_cell(x, y, tile_px);
+    let (sx, sy) = screen_pixel_to_cell(
+        x - buffer.view_shift_px[0] as f64,
+        y - buffer.view_shift_px[1] as f64,
+        tile_px,
+    );
     let (hw, hh) = buffer.half_extents();
+    let max_x = if buffer.last_cols > 0 { buffer.last_cols - 1 } else { (hw * 2 - 1).max(0) };
+    let max_y = if buffer.last_rows > 0 { buffer.last_rows - 1 } else { (hh * 2 - 1).max(0) };
     (
-        sx.clamp(0, (hw * 2 - 1).max(0)),
-        sy.clamp(0, (hh * 2 - 1).max(0)),
+        sx.clamp(0, max_x),
+        sy.clamp(0, max_y),
     )
 }
 
@@ -555,7 +566,8 @@ fn sync_tile_px(
         next,
     );
     g.camera.center_f = cf;
-    g.camera.center = [cf[0].round() as i32, cf[1].round() as i32];
+    // 与 core_slice::SliceCamera::sync_to_player_f 同一约定：center 恒为 center_f 的 floor。
+    g.camera.center = [cf[0].floor() as i32, cf[1].floor() as i32];
     *tile_px = next;
     window.set_title(&title(settings, *tile_px));
     sync_load_radius(g, settings, buffer);
