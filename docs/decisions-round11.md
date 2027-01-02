@@ -82,3 +82,41 @@
 | ③ | 相机/掉落物/缩放锚点随玩家整格跳动 | 相机 `center:[i32;2]` 离散锚定玩家格；掉落物 `plane_to_screen_cell` 取整格；`center_for_zoom_anchor` 在整数格域换算 | 相机加连续 `center_f:[f32;2]`（`sync_to_player` 直接写玩家连续坐标，渲染/鼠标换算全部改读 center_f）；掉落物投影改连续浮点；zoom 锚点连续化并重写 `zoom_anchor_keeps_pointed_cell_stable` 为连续断言（<1e-4） | `16f7f53` feat(render,game): continuous camera center_f, float drop projection and float zoom anchor |
 
 验证：三点修复后 `cargo test --workspace --offline` **169 passed / 0 failed**（game 78、其余不变），`cargo check --workspace --all-targets --offline` 0 warning；实机 `shots/tmp-run11c`（反馈③：连续相机无跳变、图标/掉落物正常）、`shots/tmp-run11d`（反馈②：垂直帧原剖开暗区像素实测 `(2,1,1)`≈纯黑，露天与水面亮度无回归）截图确认。
+
+## 七、用户复查反馈收尾（2027-01-02）：剖开层外轮廓、玩家严格居中、连续相机落到渲染网格
+
+第一轮修复（`4634c3c` 起）后用户复查仍有三点不满：外轮廓应只描剖开层（`depth==0`）实心外缘；玩家必须恒在屏幕正中；相机随玩家连续同步、画面不能整格跳。逐项定位与最终落地如下。
+
+### 7.1 根因
+
+| # | 现象 | 根因 |
+|---|---|---|
+| ① | 轮廓描到雾化深处/非实心块 | `main.rs` 旧谓词只看 `s.block.is_solid()`，未限定 `depth == 0`；`4634c3c` 已改为 `s.depth == 0 && s.block.is_solid()`，本次保留并补负坐标裁剪与偏移对齐测试 |
+| ② | 玩家不居中 | `sync_to_player_f` 垂直锚取 `-pos[1]+0.5`（身体中点）本是对的，但 `sync_to_player()`（`set_mode`/`new`/测试路径）仍走旧 `+0.5` 格中心近似与 `world_to_plane(player+2)` 头部余量；`center` 用 `round(center_f)` 而非 floor，半格锚点（`pos.x=0.5`、垂直 `-5.5`）时整体偏一格，拾取/交互与画面错位；`main.rs::sync_tile_px` 也用 `round`，与 `core_slice` 的 `floor` 不一致 |
+| ③ | 相机连续化后画面仍整格跳 | 16f7f53 只把 `center_f` 写进相机，渲染第 1 步仍按 `screen_cell_to_plane_f + round` 逐格采样——玩家在格内移动时采到的仍是同一批整数世界格，画面整格不动、跨格瞬间跳一格；且 `round` 采样的格与整数 `screen_cell_to_plane`（交互/轮廓/图标）在亚格位置不同源 |
+
+### 7.2 最终设计（结论）
+
+- **单一真源**：屏幕格 → 世界格的采样、交互、轮廓、选中图标全部走整数 `SliceCamera::screen_cell_to_plane`（`= center + 屏幕偏移`，`center = floor(center_f)`）；`screen_cell_to_plane_f` 只服务需要连续量的地方（玩家矩形、掉落物投影、缩放锚点）。
+- **连续感来自网格整体平移**：`draw_slice_with_visual` 按 `(cols+1) × (rows+1)` 格采样（多采 1 列 1 行覆盖平移后新露出的右/下边缘），把 `center_f` 的小数部分折算成整像素偏移 `view_shift_px = round((center - center_f) × tile_px)`（∈ `(-tile, 0]`）；第 4 步地形色写入临时 `grid_rgb(cw×ch)`，第 5 步 `apply_step_sidewall_and_ao` 作用于 `grid_rgb`，再按 `view_shift_px` blit 到 `self.rgb`（越界裁剪）。水平整数中心偏移 0；垂直 `center_f[1] = -py + 0.5`、`center[1] = -py` → 偏移 `-tile/2`（tile 32/48/64 均为偶数，无舍入误差）。
+- **玩家矩形仍用 `center_f` 连续投影**（水平中心 `(p[0],p[2])`、垂直 `v ∈ [-py, -py+1]`，`[255,220,80]` 实心、恒在最前层），因此恒居中且随亚格移动平滑；垂直模式下地形格 `y=py` 的像素带 `[v_to_px(-py), +tile)` 与身体带严格重合。
+- **叠加层随网格一起平移**：`draw_selection_glyphs`、`draw_layer_outline` 像素原点改为 `i32` 并加 `view_shift_px`，越界用 `continue`/范围检查裁剪（负格、负像素原点不再直接 `return`）；`FrameBuffer` 新增 `pub view_shift_px: [i32; 2]`（构造时 `[0,0]`，每帧 `draw_slice_with_visual` 写入）。`main.rs::pointer_cell` 先扣 `view_shift_px` 再 `screen_pixel_to_cell`，上限取 `last_cols-1 / last_rows-1`（`last_cols = gcols`、`last_rows = grows`，`last_hits` 长度 `gcols*grows`）。
+- **锚点语义**：`sync_to_player_f(pos)` 水平 `center_f = [pos.x, pos.z]`、垂直 `center_f = [axis, -pos.y + 0.5]`（`axis = pos.x` South / `pos.z` West）；`center = [floor(center_f[0]), floor(center_f[1])]`。`sync_to_player()` 直接 `sync_to_player_f([p0,p1,p2] as f32)`（整数格近似，不再 `+0.5`/`+2`）；`game::tick` 每帧调 `sync_to_player_f(self.pos)`。`main.rs::sync_tile_px` 的 `center` 改 `floor`；`center_for_zoom_anchor` 注释更新为 floor 中心。
+
+### 7.3 测试与校准
+
+- 新增 `core_slice::tests::continuous_camera_anchor_tracks_float_position_and_floors_center`：水平多组浮点位置验证 `center_f`、`center = floor`、屏幕格↔平面格互逆（含负格）；垂直 West `[0.5,6.0,-3.5]` → `center_f=[-3.5,-5.5]`、`center=[-4,-6]`；`y=5.75 → -5.25` 时 `center[1]` 仍 -6、`y=5.5 → -5.0` 时变 -5；`plane_to_screen_cell_f` 随 `center_f` 连续变化。
+- 新增 `render_wgpu::tests::continuous_camera_fraction_shifts_grid_by_subtile_pixels`：Horizontal `[0,6,0]`、地面 y=3,4 Stone 铺满 -20..=20；整数中心 `view_shift_px=[0,0]`、`last_cols/last_rows=(17,13)`；`center_f=[0.25,0]` → `[-8,0]`，与基准逐像素对比为纯平移（覆盖 `w-sh` 列），新露最右列非黑（来自多采的第 17 列），`last_hits[0].world_pos == screen_cell_to_plane(0,0)` 采样到的世界格；负中心 `center_f=[-0.25,0]`、`center=[-1,0]` → `[-24,0]` 且第 0 行采到世界列 -9。
+- 新增 `render_wgpu::tests::layer_outline_and_selection_glyphs_follow_view_shift`：手工 `view_shift_px=[-16,-16]`、3×2 全实心 hits；鼠标格 `(2,1)` 像素 `(48,16)=OUTLINE_COLOR`、`(47,16)` 黑；实心区右缘 `(79,30)` 描线、内部 `(30,30)` 不描缝；选中图标右半格 `(72,32)=GLYPH_GREEN`、旧原点 `(84,32)` 黑；负像素原点格 `(0,0)` 不 panic，鼠标框下边 `(0,15)`/右边 `(15,0)` 仍绘制，图标可见部分仍有像素。
+- 既有测试校准：`mode_switch_keeps_player_centered`、`vertical_center_maps_headroom_to_screen_center` 等 `core_slice` 断言按新锚点（`center=[u,-py]`、足底格与身体中心格同格带、头顶格在上方 1 格）重写；`game` 垂直交互两测试（`screen_cell_mine_and_place_are_identical_in_both_modes_and_facings`、`reach_applies_in_both_slice_modes_for_screen_cells_and_keys`）改用 `sy = HH-1`（对应世界 y=7 的整数格）；`render_wgpu` 五个垂直测试期望格上移 2 行（`[8,8]→[8,6]` 等）、读取像素加 `view_shift_px`、marker 身体带改 `176..208`（`v_to_px(-6)=(-6+5.5+6)*32`）。
+
+### 7.4 验证结果
+
+- `cargo test --workspace --offline`：**174 passed / 0 failed**（`core_gen` 13、`core_slice` 24、`core_world` 15、`game` 80、`platform` 2、`render_wgpu` 38、`ui` 2）。
+- 实机无头截图（`VOXEL_M0_DEMO=1 VOXEL_NO_LOAD=1 VOXEL_CAPTURE_DIR=shots\round12`，带光标另设 `VOXEL_CAPTURE_CURSOR=500,300` → `shots\round12-cursor`；960×576、tile 48；验证后临时目录已删）：水平帧玩家黄块居中、地形整格正常；垂直帧黄矩形 28×48 px 居中于草带下方身体格带（y≈176..208）；带光标帧鼠标白框 + 左红锤/右绿方块图标与地形格对齐，轮廓只描 `depth==0` 实心外缘（水平帧描水面外缘，垂直帧描草带与石头剖开带），雾化深处不描线、无错位。
+
+### 7.5 经验
+
+- 「连续相机」不能只改相机数据结构：渲染采样若仍用 `round(center_f + 偏移)` 取整格，画面仍按整格跳；必须把小数部分显式变成整像素平移（`view_shift_px`），并多采 1 列 1 行覆盖新露出的边缘。
+- `center` 必须恒为 `center_f` 的 floor：半格锚点（`0.5`、`-5.5`）下 `round` 会整体偏一格，`main.rs` 与 `core_slice` 两处取整方式不一致会让交互/图标错位。
+- 给整格网格加像素偏移后，所有按格定位的叠加层（鼠标框、外轮廓、选中图标、拾取换算）必须用同一个 `view_shift_px`，并改 i32 坐标做负裁剪——原先 `sx < 0 return` 的写法会在负原点时吞掉本应可见的部分。

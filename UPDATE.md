@@ -1,5 +1,25 @@
 # 更新记录
 
+## 2027-01-02 · 第十一轮实机反馈收尾：剖开层外轮廓、玩家居中、连续相机落到渲染网格
+
+用户复查三点反馈（轮廓、居中、相机连续）后的第二轮修复。测试 169 → **174 passed / 0 failed**（`core_slice` +1、`render_wgpu` +2；game 两处垂直交互测试同步到新锚点）。
+
+### 一、改动概览
+
+1. **外轮廓只描剖开层实心外缘**（`main.rs`）：`draw_layer_outline` 的谓词改为 `s.depth == 0 && s.block.is_solid()`——只有剖开层（depth==0）的实心格参与外缘描线，雾化深处（depth>0）与空气/水/梯子/树苗/浆果丛一律不描；鼠标所在格的 1px 空心方格框保留。相邻实心格之间不画缝，八连通对角缺口补笔。
+2. **玩家恒在屏幕正中**（`core_slice`）：`sync_to_player_f(pos)` 直接以玩家连续坐标定锚——水平 `center_f = [pos.x, pos.z]`，垂直 `center_f = [axis, -pos.y + 0.5]`（身体中点），`center = floor(center_f)` 恒为 `center_f` 的 floor；`sync_to_player()` 不再加旧 `+2` 头部余量，整数格调用方（测试、`set_mode`、`new`）传 `[p0,p1,p2]` 即可。`game::tick` 每帧调 `sync_to_player_f(self.pos)`，玩家在格内移动时相机不再整格停住。
+3. **渲染网格与连续相机对齐**（`render_wgpu`）：`draw_slice_with_visual` 采样改用整数 `screen_cell_to_plane`（与交互/轮廓/选中图标同源），按 `(cols+1)×(rows+1)` 格采样；`center_f` 的小数部分折算为整格网格的整体像素平移 `view_shift_px = round((center - center_f) * tile_px)`（`FrameBuffer` 新增 `pub view_shift_px: [i32; 2]`）。第 4 步先写临时 `grid_rgb`，第 5 步侧壁/AO 作用于 `grid_rgb`，再按 `view_shift_px` blit 到 `self.rgb`（越界裁剪）；玩家矩形仍用 `center_f` 连续投影、`[255,220,80]` 实心、恒在最前层。垂直模式 `center_f[1] = -py + 0.5` → 偏移 `-tile/2`，地形格带与玩家身体带严格重合。
+4. **鼠标、选中图标与轮廓随网格平移**：`draw_selection_glyphs` / `draw_layer_outline` 的像素原点改为 `i32` 并叠加 `view_shift_px`，负坐标安全裁剪（不再出现负格/负原点直接 `return` 造成的图标丢失）；`main.rs::pointer_cell` 先扣掉 `view_shift_px` 再 `screen_pixel_to_cell`，上限用 `last_cols-1 / last_rows-1`（即 `gcols/grows`）；`sync_tile_px` 的 `center` 改为 `floor`（与 `core_slice` 一致）。
+5. **测试与文档**：新增 `core_slice::tests::continuous_camera_anchor_tracks_float_position_and_floors_center`、`render_wgpu::tests::continuous_camera_fraction_shifts_grid_by_subtile_pixels`、`layer_outline_and_selection_glyphs_follow_view_shift`；垂直相关既有测试的期望格/像素位置按新锚点（`center=[u,-py]`、`center_f=[u,-py+0.5]`、偏移 `-tile/2`）更新；`game` 垂直交互两测试改用 `sy = HH-1`。`docs/decisions-round11.md` 新增第七节。
+
+### 二、验证
+
+- `cargo test --workspace --offline`：**174 passed / 0 failed**（`core_gen` 13、`core_slice` 24、`core_world` 15、`game` 80、`platform` 2、`render_wgpu` 38、`ui` 2）。
+- 实机截图（`shots/round12`、`shots/round12-cursor`，临时目录验证后已删）：水平帧玩家黄块居中于屏幕正中、地形整格无错位；垂直帧黄矩形 28×48 px 居中于草带下方身体格带；带 `VOXEL_CAPTURE_CURSOR=500,300` 的帧显示鼠标白框 + 左红锤/右绿方块图标与地形格对齐，轮廓只描 `depth==0` 实心外缘（水平帧描水面外缘，垂直帧描草带与石头剖开带），雾化深处不再描线。
+- 新增测试实测：`center_f=[0.25,0]` → `view_shift_px=[-8,0]` 且整幅与基准为纯像素平移；`center_f=[-0.25,0]`、`center=[-1,0]` → `[-24,0]` 且第 0 行采样世界列为 -9；负像素原点下鼠标框/选中图标仍绘制可见部分。
+
+---
+
 ## 2027-01-02 · 第十一轮实机反馈修复：撞墙回弹、全遮蔽纯黑、相机连续化
 
 用户实机试玩提出三点反馈，全部修复（测试 165 → **169 passed**，game 74→78）。
